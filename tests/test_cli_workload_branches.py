@@ -717,7 +717,7 @@ def test_compile_keeps_one_output_per_record_when_stems_collide(tmp_path, stem):
         env={"COLUMNS": "220"},
     )
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 0, result.output or str(result.exception)
     # meta.json says which file holds which record: the names alone cannot.
     meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
     artifacts = meta["artifacts"]
@@ -732,6 +732,56 @@ def test_compile_keeps_one_output_per_record_when_stems_collide(tmp_path, stem):
         assert qpy.load(handle)[0].count_ops().get("x", 0) == 1
     with (out / artifacts["b"]).open("rb") as handle:
         assert qpy.load(handle)[0].count_ops().get("x", 0) == 0
+
+
+@pytest.mark.parametrize("stem", ["b" * 250, "😀" * 125], ids=["ascii", "utf16"])
+def test_compiled_artifact_shortens_overlong_windows_crt_filename(
+    tmp_path, monkeypatch, stem
+):
+    monkeypatch.setattr(cli, "sys", types.SimpleNamespace(platform="win32"))
+    path_type = type(tmp_path)
+    real_open = path_type.open
+    attempted = []
+
+    def windows_open(path, *args, **kwargs):
+        if path.parent == tmp_path:
+            attempted.append(path.name)
+            if len(path.name.encode("utf-16-le")) > 2 * 255:
+                raise OSError(errno.EINVAL, "Invalid argument", str(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(path_type, "open", windows_open)
+    used_outputs = {f"{stem}.qpy".casefold()}
+
+    name, handle = cli._open_compiled_artifact(tmp_path, stem, used_outputs)
+    handle.close()
+
+    assert attempted == [f"{stem}_1.qpy", name]
+    assert (tmp_path / name).is_file()
+    assert used_outputs == {f"{stem}.qpy".casefold(), name.casefold()}
+
+
+def test_compiled_artifact_propagates_windows_crt_invalid_short_filename(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(cli, "sys", types.SimpleNamespace(platform="win32"))
+    path_type = type(tmp_path)
+    real_open = path_type.open
+    attempted = []
+
+    def windows_open(path, *args, **kwargs):
+        if path.parent == tmp_path:
+            attempted.append(path.name)
+            raise OSError(errno.EINVAL, "Invalid argument", str(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(path_type, "open", windows_open)
+
+    with pytest.raises(OSError) as error:
+        cli._open_compiled_artifact(tmp_path, "bell", set())
+
+    assert error.value.errno == errno.EINVAL
+    assert attempted == ["bell.qpy"]
 
 
 def test_a_failed_compile_keeps_the_previous_output(tmp_path, monkeypatch):
@@ -1064,24 +1114,30 @@ def test_adjust_rejects_compile_cache_inside_output_before_work(
     assert not cache_root.exists()
 
 
-@pytest.mark.parametrize("indirect", [False, True])
+@pytest.mark.parametrize("route", ["direct", "indirect", "aliased-parent"])
 def test_adjust_refuses_output_that_would_remove_cache_path(
-    tmp_path, monkeypatch, indirect
+    tmp_path, monkeypatch, route
 ):
     from typer.testing import CliRunner
 
-    out = tmp_path / "balanced"
-    out.mkdir()
+    out = tmp_path / "output-parent" / "balanced"
+    out.mkdir(parents=True)
     prior = out / "prior-results.json"
     prior.write_text("{}", encoding="utf-8")
     external = tmp_path / "external-cache"
     external.mkdir()
     link = out / "cache-link"
-    cache_root = tmp_path / "cache-access" if indirect else link
     try:
         link.symlink_to(external, target_is_directory=True)
-        if indirect:
+        if route == "indirect":
+            cache_root = tmp_path / "cache-access"
             cache_root.symlink_to(link, target_is_directory=True)
+        elif route == "aliased-parent":
+            alias = tmp_path / "parent-alias"
+            alias.symlink_to(out.parent, target_is_directory=True)
+            cache_root = alias / out.name / link.name
+        else:
+            cache_root = link
     except (NotImplementedError, OSError):
         pytest.skip("symlinks are not available here")
 

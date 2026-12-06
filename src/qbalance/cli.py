@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import errno
 import json
+import sys
 from os.path import realpath
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional
@@ -110,6 +111,28 @@ def _check_dataset_overwrite(dataset: CircuitDataset, out: Path) -> None:
         raise typer.BadParameter(str(exc), param_hint="--out") from exc
 
 
+def _cache_path_overlaps_output(
+    cache_paths: list[Path], out: Path, *, replaces_existing: bool
+) -> bool:
+    """Check where the cache lives and which directories its access uses."""
+    if any(path.is_relative_to(out) for path in cache_paths):
+        return True
+    if not replaces_existing:
+        return False
+    # Compare each existing ancestor's identity. Resolving a link's full
+    # target can skip an intermediate directory, and Windows readlink results
+    # may use an extended path prefix that differs from the --out spelling.
+    ancestors = {ancestor for path in cache_paths for ancestor in (path, *path.parents)}
+    for ancestor in ancestors:
+        try:
+            if ancestor.samefile(out):
+                return True
+        except OSError:
+            # Some cache directories do not exist yet or are inaccessible.
+            continue
+    return False
+
+
 def _open_compiled_artifact(
     directory: Path, stem: str, used_outputs: set[str]
 ) -> tuple[str, BinaryIO]:
@@ -123,10 +146,18 @@ def _open_compiled_artifact(
             used_outputs.add(name.casefold())
             continue
         except OSError as exc:
-            # Windows reports ERROR_FILENAME_EXCED_RANGE as winerror 206.
+            winerror = getattr(exc, "winerror", None)
+            # The Windows CRT can report EINVAL instead of the Win32 length
+            # error. Only retry invalid-name errors for an oversized component.
+            windows_long_component = (
+                sys.platform == "win32"
+                and (exc.errno == errno.EINVAL or winerror == 123)
+                and len(name.encode("utf-16-le", "surrogatepass")) > 2 * 255
+            )
             if (
                 exc.errno != errno.ENAMETOOLONG
-                and getattr(exc, "winerror", None) != 206
+                and winerror != 206
+                and not windows_long_component
             ):
                 raise
             shortened = _sanitize_artifact_stem(stem, fallback="circuit")
@@ -272,7 +303,9 @@ def adjust_cmd(
         # The workload can compile when the platform cache is unavailable.
         pass
     output_path = Path(realpath(out))
-    if any(path.is_relative_to(output_path) for path in cache_paths):
+    if _cache_path_overlaps_output(
+        cache_paths, output_path, replaces_existing=replaces_existing
+    ):
         raise typer.BadParameter(
             "The compile cache would be inside --out or reached through a link "
             "inside it. Choose a --cache-root outside the output directory.",
