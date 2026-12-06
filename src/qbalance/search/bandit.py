@@ -51,6 +51,9 @@ def _featurize(spec: StrategySpec) -> np.ndarray:
 # Observation-noise variance assumed before two scores have been observed.
 _PRIOR_NOISE_VARIANCE = 1.0
 _MIN_NOISE_VARIANCE = 1e-6
+# A normal-equation precision can round away the prior along directions the
+# observed strategies do not span. Switch bases before approaching that limit.
+_MIN_RELATIVE_PRIOR = math.sqrt(np.finfo(float).eps)
 
 
 @dataclass
@@ -163,6 +166,51 @@ class BanditSearcher:
         std = 1.0 / self._inverse_noise_std()
         return std * std
 
+    def _draw_weights(self, z: np.ndarray) -> np.ndarray:
+        """Draw posterior weights, scaled when necessary to rank candidates."""
+        try:
+            with np.errstate(over="raise", invalid="raise"):
+                mean, precision = self._posterior()
+                largest_diagonal = float(np.max(np.diag(precision)))
+                if largest_diagonal * _MIN_RELATIVE_PRIOR < self.alpha:
+                    # If precision = L L.T, solve(L.T, z) has covariance
+                    # precision^-1 without explicitly inverting the matrix.
+                    chol = np.linalg.cholesky(precision)
+                    return mean + np.linalg.solve(chol.T, z)
+        except (FloatingPointError, np.linalg.LinAlgError):
+            pass
+
+        # In the right-singular basis the likelihood only contributes to
+        # observed directions. The other directions retain the original prior
+        # even when it is too small to survive addition to a dense precision.
+        X = np.vstack(self._X)
+        left, singular_values, right = np.linalg.svd(
+            X, full_matrices=X.shape[0] < X.shape[1]
+        )
+        resolution = np.finfo(float).eps * max(X.shape) * singular_values[0]
+        rank = int(np.count_nonzero(singular_values > resolution))
+        observed = singular_values[:rank]
+        prior_root = math.sqrt(self.alpha)
+        regularization = prior_root / self._inverse_noise_std()
+        posterior_root = np.hypot(observed, regularization)
+
+        y = np.asarray(self._y)
+        score_scale = float(np.max(np.abs(y))) or 1.0
+        prior_std = 1.0 / prior_root
+        scale = max(score_scale, prior_std)
+        draw = (right @ z) * (prior_std / scale)
+        if math.isfinite(regularization):
+            projected = left[:, :rank].T @ (y / score_scale)
+            # With r² = alpha * sigma², the posterior mean multiplier is
+            # s / (s² + r²), and the standard deviation relative to the
+            # prior is r / sqrt(s² + r²).
+            shrinkage = observed / posterior_root
+            draw[:rank] *= regularization / posterior_root
+            draw[:rank] += (projected * shrinkage / posterior_root) * (
+                score_scale / scale
+            )
+        return right.T @ draw
+
     def propose(
         self, candidates: Sequence[StrategySpec], rng: np.random.Generator
     ) -> StrategySpec:
@@ -181,12 +229,8 @@ class BanditSearcher:
         if not candidates:
             raise ValueError("candidates must contain at least one strategy")
 
-        mean, precision = self._posterior()
-        # Sample without materializing covariance: if precision = L L^T and
-        # z ~ N(0, I), then mean + solve(L^T, z) ~ N(mean, precision^{-1}).
-        chol = np.linalg.cholesky(precision)
         z = rng.standard_normal(self._feature_dim)
-        w = mean + np.linalg.solve(chol.T, z)
+        w = self._draw_weights(z)
 
         features = np.vstack([_featurize(c) for c in candidates])
         scores = features @ (w / (float(np.max(np.abs(w))) or 1.0))

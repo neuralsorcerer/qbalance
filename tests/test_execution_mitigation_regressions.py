@@ -1,3 +1,5 @@
+import json
+import sys
 from math import prod
 
 import numpy as np
@@ -5,6 +7,43 @@ import pytest
 
 from qbalance.execution.ensemble import instance_flip_maps, run_ensemble, split_shots
 from qbalance.mitigation.zne import zne_extrapolate_counts, zne_sampling_overhead
+
+
+@pytest.mark.parametrize("addon_available", [True, False])
+def test_narrow_dynamic_circuit_runs_uncut_in_matrix(
+    tmp_path, monkeypatch, addon_available
+):
+    pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    from qbalance import StrategySpec
+    from qbalance.benchmarking.matrix import run_matrix
+    from qbalance.dataset import save_dataset
+
+    if addon_available:
+        pytest.importorskip("qiskit_addon_cutting")
+    else:
+        monkeypatch.setitem(sys.modules, "qiskit_addon_cutting", None)
+    circuit = QuantumCircuit(1, 2, name="narrow_dynamic")
+    circuit.x(0)
+    circuit.measure(0, 0)
+    circuit.reset(0)
+    circuit.measure(0, 1)
+
+    source = tmp_path / "dataset"
+    save_dataset(source, [circuit])
+    result = run_matrix(
+        source,
+        ["aer:simulator"],
+        [StrategySpec(cutting=True, max_subcircuit_qubits=1)],
+        tmp_path / "matrix.json",
+        execute=True,
+        shots=8,
+    )
+    metrics = json.loads(result.read_text(encoding="utf-8"))["results"][0]["metrics"]
+    assert "cutting_error" not in metrics
+    assert metrics["cut_count"] == 0
+    assert metrics["counts"] == {"01": 8}
 
 
 def test_cut_partitions_use_independent_reproducible_samples():
@@ -73,6 +112,55 @@ def test_mthree_preserves_a_classically_stored_bit():
     assert result.mthree_probs == {"11": 1.0}
 
 
+@pytest.mark.parametrize("reader", ["condition", "nested-condition", "store"])
+def test_mthree_rejects_measurement_feedback_but_keeps_counts(reader):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(2, 3)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    if reader == "condition":
+        with circuit.if_test((circuit.clbits[0], 1)):
+            circuit.x(1)
+        circuit.measure(1, 1)
+    elif reader == "nested-condition":
+        with circuit.if_test((circuit.clbits[2], 0)):
+            with circuit.if_test((circuit.clbits[0], 1)):
+                circuit.x(1)
+        circuit.measure(1, 1)
+    else:
+        circuit.store(circuit.clbits[1], circuit.clbits[0])
+
+    result = run_ensemble(
+        aer.AerSimulator(), [circuit], {}, shots=8, seed=0, mthree=True
+    )
+    assert result.counts == {"011": 8}
+    assert result.mthree_probs is None
+    assert "measurement feedback" in result.mthree_error
+
+
+def test_mthree_allows_condition_using_a_bit_that_was_unconditionally_replaced():
+    pytest.importorskip("mthree")
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    circuit.store(circuit.clbits[0], False)
+    with circuit.if_test((circuit.clbits[0], 1)):
+        circuit.x(1)
+    circuit.measure([0, 1], [0, 1])
+
+    result = run_ensemble(
+        aer.AerSimulator(), [circuit], {}, shots=8, seed=0, mthree=True
+    )
+    assert result.counts == {"01": 8}
+    assert result.mthree_error is None
+    assert result.mthree_probs == {"01": 1.0}
+
+
 def test_mthree_rejects_a_lossy_projection():
     from qbalance.mitigation.mthree import _KeyLayout
 
@@ -116,13 +204,28 @@ def test_high_degree_zne_overhead_matches_interpolation_weights():
     }
 
 
-def test_zne_missing_parity_uses_observed_outcomes_and_preserves_fixed_bits():
-    # The right register is unwritten and always zero. The reference contains
-    # only even parity, but two odd outcomes were observed at the next factor.
+@pytest.mark.parametrize(
+    "reference_padding, expected_padding",
+    [({}, {}), ({"11 1": 0, "10 0": 0}, {"11 1": 0.0})],
+    ids=["absent-keys", "zero-count-keys"],
+)
+def test_zne_missing_parity_uses_observed_outcomes_and_preserves_fixed_bits(
+    reference_padding, expected_padding
+):
+    # The right register is unwritten and always zero. Odd outcomes were
+    # observed at factors 3 and 5, so the fallback should use factor 3.
     factors = [5, 1, 3]
-    counts = [{"00 0": 10}, {"00 0": 10}, {"10 0": 6, "01 0": 4}]
+    counts = [
+        {"00 0": 5, "10 0": 5},
+        {"00 0": 10, **reference_padding},
+        {"10 0": 6, "01 0": 4, "00 1": 0},
+    ]
     result = zne_extrapolate_counts(factors, counts)
-    assert result == pytest.approx({"00 0": 2 / 3, "10 0": 0.2, "01 0": 2 / 15})
+    # Parities (1, -1, 0) at factors (1, 3, 5) give an intercept of 3/4.
+    # The odd class gets 1/8 of the mass, split 60/40 as measured at factor 3.
+    assert result == pytest.approx(
+        {"00 0": 7 / 8, "10 0": 3 / 40, "01 0": 1 / 20, **expected_padding}
+    )
 
 
 @pytest.mark.parametrize("count", [20, 30])

@@ -240,10 +240,12 @@ def test_compile_one_dd_with_backendv2_target(caplog):
     from qiskit import QuantumCircuit
     from qiskit.providers.fake_provider import GenericBackendV2
 
-    backend = GenericBackendV2(num_qubits=2)
+    backend = GenericBackendV2(num_qubits=2, seed=0)
     qc = QuantumCircuit(2)
     qc.h(0)
     qc.cx(0, 1)
+    qc.delay(4096, 0)
+    qc.x(0)
 
     _, metrics = pipeline.compile_one(
         qc,

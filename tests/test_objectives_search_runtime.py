@@ -589,6 +589,32 @@ def test_bandit_proposal_is_deterministic_for_a_given_seed():
     assert run() == run()
 
 
+@pytest.mark.parametrize("variance", [1e-16, np.finfo(float).smallest_subnormal])
+def test_bandit_proposes_with_tiny_positive_noise_variance(variance):
+    low = StrategySpec(optimization_level=0)
+    high = StrategySpec(optimization_level=3)
+    searcher = BanditSearcher(sigma2=variance)
+    searcher.observe(high, 42.0)
+    size = len(_featurize(high))
+
+    class FixedRng:
+        def __init__(self, intercept, slope):
+            self.draw = np.zeros(size)
+            self.draw[:2] = [intercept, slope]
+
+        def standard_normal(self, dimension):
+            assert dimension == size
+            return self.draw.copy()
+
+    # The posterior mean approaches 42 * (1, 3) / 10 when the variance
+    # vanishes. Its positive slope prefers the lower optimization level.
+    assert searcher.propose([high, low], rng=FixedRng(0, 0)) == low
+
+    # A draw perpendicular to (1, 3) is not informed by the observation.
+    # The prior must still allow it to outweigh the positive mean slope.
+    assert searcher.propose([low, high], rng=FixedRng(60, -20)) == high
+
+
 def test_objective_is_immutable_and_owns_its_weights():
     """The docs promise an immutable objective; nothing checked it.
 

@@ -242,7 +242,8 @@ def prepare_cutting_experiment(
     (``num_samples=inf``), which keeps the experiment deterministic.
 
     Args:
-        circuit: Circuit to cut; every measurement must be terminal.
+        circuit: Circuit to cut. If it exceeds the width limit, every
+            measurement must be terminal.
         max_subcircuit_qubits: Width limit for each subcircuit.
         max_backjumps (default: 10000): Cut-finder search budget.
         max_gamma (default: 1e6): Largest sampling overhead the cut finder accepts.
@@ -256,10 +257,14 @@ def prepare_cutting_experiment(
         but is still split into those parts, one subcircuit each.
 
     Raises:
-        OptionalDependencyError: If qiskit-addon-cutting is not installed.
-        ValueError: If the circuit has non-terminal measurements or classically
-            controlled operations, or the cut needs too many subexperiments.
+        OptionalDependencyError: If the circuit exceeds the width limit and
+            qiskit-addon-cutting is not installed.
+        ValueError: If a circuit to be cut has non-terminal measurements or
+            classically controlled operations, or needs too many subexperiments.
     """
+    if circuit.num_qubits <= int(max_subcircuit_qubits):
+        return None
+
     try:
         import qiskit_addon_cutting as addon
         from qiskit.quantum_info import PauliList
@@ -269,8 +274,6 @@ def prepare_cutting_experiment(
         ) from e
 
     unitary, measured = _unitary_part(circuit)
-    if unitary.num_qubits <= int(max_subcircuit_qubits):
-        return None
     compact, active = _restrict_to_active_qubits(unitary)
     if not active:
         # Every qubit stays in |0>: there is nothing to cut, and the parity of

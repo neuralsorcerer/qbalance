@@ -12,16 +12,13 @@ import numpy as np
 
 from qbalance.logging import get_logger
 from qbalance.utils import (
-    SCHEDULING_DIRECTIVES,
+    _is_operation,
     bit_index,
     control_flow_cost,
     instruction_parts,
 )
 
 log = get_logger(__name__)
-
-
-_DIRECTIVE_NAMES = SCHEDULING_DIRECTIVES
 
 
 def _backend_target(backend: Any) -> Any:
@@ -191,7 +188,7 @@ def estimate_circuit_error(backend: Any, circuit: Any) -> float:
     instructions its blocks run on the instruction's qubits: a ``for_loop``'s
     body once per index, the costliest branch of an ``if_else`` or
     ``switch_case``, and a ``while_loop``'s or ``box``'s body once.  Barriers
-    and delays are not billed, and idle decoherence is not modelled.
+    and other directives are not billed, and idle decoherence is not modelled.
 
     Args:
         backend: Backend whose calibration data prices the instructions.
@@ -235,11 +232,9 @@ def _survival(
     total_survival = 1.0
     for entry in circuit.data:
         inst, qargs, _ = instruction_parts(entry)
-        name = getattr(inst, "name", "").lower()
-        if name in _DIRECTIVE_NAMES:
-            # Barriers/delays are scheduling directives, not error channels;
-            # a two-qubit barrier must not be billed as a two-qubit gate.
+        if not _is_operation(inst):
             continue
+        name = getattr(inst, "name", "").lower()
         outer = [physical(qubit) for qubit in qargs]
 
         def block_survival(block: Any, outer: List[int] = outer) -> float:
@@ -312,13 +307,11 @@ def _relative_to_median(values: list[Optional[float]]) -> np.ndarray:
 # A qubit pair that is not coupled is bridged by routing: one SWAP -- three
 # two-qubit gates -- per extra hop, per interaction.
 _SWAP_GATE_COUNT = 3.0
-# Placement is grown from this many of the most promising start qubits.
-_MAX_LAYOUT_STARTS = 24
+# Compare up to this many reachable placements grown from promising starts.
+_MAX_REACHABLE_LAYOUTS = 24
 _DEFAULT_EDGE_ERROR = 0.01
 # IBM calibration snapshots report an out-of-service coupler with error 1.0.
 _BROKEN_EDGE_ERROR = 1.0
-# Cost of an interaction between qubits no usable coupler path connects.
-_UNREACHABLE_COST = 1e6
 
 
 def _coupling_adjacency(backend: Any, num_physical: int) -> Optional[List[Set[int]]]:
@@ -482,7 +475,7 @@ def _pair_weights(
     weights: Dict[Tuple[int, int], float] = {}
     for entry in circuit.data:
         inst, qargs, _ = instruction_parts(entry)
-        if getattr(inst, "name", "").lower() in _DIRECTIVE_NAMES:
+        if not _is_operation(inst):
             continue
         outer = [logical(qubit) for qubit in qargs]
 
@@ -585,7 +578,8 @@ def _connected_placement(
     skipping a poor neighbour to reach a better qubit beyond it saves
     nothing: the qubit is read out wherever the SWAPs leave it.  The
     placement is grown from several start qubits and the one with the lowest
-    total cost wins.
+    total cost wins. Skip placements that cannot connect every logical
+    interaction when collecting the candidates.
 
     Args:
         n: Number of logical qubits.
@@ -624,16 +618,12 @@ def _connected_placement(
         hops = float(dist[p, q])
         if hops == 1.0:
             return edge_errors.get((min(p, q), max(p, q)), typical)
-        if not np.isfinite(hops):
-            return _UNREACHABLE_COST
         return (
             typical + (hops - 1.0) * _SWAP_GATE_COUNT * typical + relocation(p, q, hops)
         )
 
-    # Routing hops beyond the first, per physical pair.  Every entry is an
-    # integer (or the unreachable cost), so the weighted sums below are exact
-    # whatever order they are summed in, and ties compare reliably.
-    extra_hops = np.where(np.isfinite(dist), dist - 1.0, _UNREACHABLE_COST)
+    # Unreachable pairs keep infinite cost and cannot be candidates.
+    extra_hops = dist - 1.0
 
     partners: List[List[Tuple[int, float]]] = [[] for _ in range(n)]
     for (a, b), weight in weights.items():
@@ -645,10 +635,11 @@ def _connected_placement(
         incident = sorted(
             edge_errors.get((min(p, q), max(p, q)), typical) for q in adjacency[p]
         )
-        return float(node_error[p]) + (incident[0] if incident else _UNREACHABLE_COST)
+        return float(node_error[p]) + (incident[0] if incident else float("inf"))
 
-    starts = sorted(range(size), key=lambda p: (local_score(p), p))[:_MAX_LAYOUT_STARTS]
+    starts = sorted(range(size), key=lambda p: (local_score(p), p))
     best: Optional[Tuple[float, List[int]]] = None
+    reachable_layouts = 0
     for start in starts:
         placement = {order[0]: start}
         is_free = np.ones(size, dtype=bool)
@@ -669,9 +660,12 @@ def _connected_placement(
                 ] @ (np.asarray([w for _, w in placed_partners], dtype=float))
             else:
                 hops = np.zeros(free.size)
+            fewest_hops = hops.min()
+            if not np.isfinite(fewest_hops):
+                break
             candidate = -1
             candidate_cost: Optional[float] = None
-            for physical in free[hops == hops.min()]:
+            for physical in free[hops == fewest_hops]:
                 physical = int(physical)
                 cost = float(node_error[physical]) + sum(
                     w * pair_cost(physical, other) for other, w in placed_partners
@@ -686,6 +680,9 @@ def _connected_placement(
             continue
         if best is None or total < best[0]:
             best = (total, [placement[q] for q in range(n)])
+        reachable_layouts += 1
+        if reachable_layouts == _MAX_REACHABLE_LAYOUTS:
+            break
     return None if best is None else best[1]
 
 
@@ -711,7 +708,8 @@ def noise_aware_initial_layout(backend: Any, circuit: Any) -> Optional[Any]:
 
     Returns:
         A :class:`~qiskit.transpiler.Layout`, or ``None`` when one cannot be
-        built (unknown sizes, or a circuit wider than the backend).
+        built (unknown sizes, a circuit wider than the backend, or no
+        reachable placement on the usable coupling graph).
 
     Raises:
         None.
@@ -754,7 +752,6 @@ def noise_aware_initial_layout(backend: Any, circuit: Any) -> Optional[Any]:
     # quality higher is better: readout fidelity first, coherence a tie-breaker
     qualities = (1.0 - ro) + _COHERENCE_WEIGHT * (t1 + t2)
 
-    physical_for_logical: Optional[List[int]] = None
     adjacency = _coupling_adjacency(backend, phys_n) if weights else None
     if adjacency is not None:
         edge_errors = _edge_errors(backend, adjacency)
@@ -766,7 +763,9 @@ def noise_aware_initial_layout(backend: Any, circuit: Any) -> Optional[Any]:
             adjacency=_usable_adjacency(adjacency, edge_errors),
             edge_errors=edge_errors,
         )
-    if physical_for_logical is None:
+        if physical_for_logical is None:
+            return None
+    else:
         # Stable sorts break ties by index, so equally ranked qubits map in a
         # platform-independent order.
         logical_order = list(np.argsort(-deg, kind="stable"))  # most active first

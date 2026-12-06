@@ -51,6 +51,9 @@ def _atomic_write_lock(path: Path) -> threading.Lock:
 # came out unreadable to anyone else whatever the user's umask.  Creating them
 # with the ordinary 0o666 and 0o777 lets the kernel apply the umask, exactly as
 # a plain open() or mkdir() of the destination would.
+# Keep staging names independent of the destination's basename, which may
+# already use the filesystem's full component length.
+_TEMPORARY_PREFIX = ".qbalance-"
 _TEMPORARY_NAME_ATTEMPTS = 100
 _TEMPORARY_FILE_FLAGS = (
     os.O_WRONLY
@@ -247,7 +250,7 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
     with _atomic_write_lock(path):
         path.parent.mkdir(parents=True, exist_ok=True)
         handle, tmp_path = _create_temporary_file(
-            path.parent, prefix=f".{path.name}.", suffix=".tmp"
+            path.parent, prefix=_TEMPORARY_PREFIX, suffix=".tmp"
         )
         try:
             with os.fdopen(handle, "wb") as stream:
@@ -293,7 +296,7 @@ def replacing_directory(target: Path, *, overwrite: bool = True) -> Iterator[Pat
     """
     target = Path(target).absolute()
     target.parent.mkdir(parents=True, exist_ok=True)
-    staging = _create_temporary_directory(target.parent, prefix=f".{target.name}.tmp-")
+    staging = _create_temporary_directory(target.parent, prefix=_TEMPORARY_PREFIX)
     committed = False
     try:
         yield staging
@@ -737,6 +740,18 @@ def measured_clbits(circuit: Any) -> Optional[list[int]]:
     return sorted(mapping) if mapping else None
 
 
+def measurement_mitigation_layout(
+    circuit: Any,
+) -> tuple[list[int], Optional[list[int]]]:
+    """Return an M3 readout map after checking that errors cannot feed forward."""
+    _reject_conditional_measurements(circuit)
+    mapping = _measurement_map(circuit, reject_feedback=True)
+    if not mapping:
+        return list(range(int(getattr(circuit, "num_qubits", 0) or 0))), None
+    clbits = sorted(mapping)
+    return [mapping[clbit] for clbit in clbits], clbits
+
+
 def _block_measures(data: Any) -> bool:
     """Whether ``data`` holds a measurement, inside nested blocks too."""
     for entry in data:
@@ -782,30 +797,74 @@ def _reject_conditional_measurements(circuit: Any) -> None:
         )
 
 
-def _measurement_map(circuit: Any) -> Dict[int, int]:
+def _measurement_map(circuit: Any, *, reject_feedback: bool = False) -> Dict[int, int]:
     """Map outputs to their last measurement, detecting classical overwrites."""
     mapping: Dict[int, int] = {}
     overwritten: set[int] = set()
+    live_readouts: set[int] = set()
+    feedback: set[int] = set()
     try:
         for entry in list(getattr(circuit, "data", None) or []):
             inst, qargs, cargs = instruction_parts(entry)
-            if getattr(inst, "name", "") == "measure" and len(qargs) == len(cargs) == 1:
+            name = getattr(inst, "name", "")
+            if name == "measure" and len(qargs) == len(cargs) == 1:
                 output = bit_index(circuit, cargs[0])
                 mapping[output] = bit_index(circuit, qargs[0])
                 overwritten.discard(output)
+                if reject_feedback:
+                    live_readouts.add(output)
             elif mapping:
-                for bit in _stored_clbits(inst, cargs):
-                    output = bit_index(circuit, bit)
-                    if output in mapping:
-                        overwritten.add(output)
+                if live_readouts:
+                    feedback = live_readouts.intersection(
+                        bit_index(circuit, bit) for bit in _read_clbits(inst, cargs)
+                    )
+                    if feedback:
+                        break
+                stored = {
+                    bit_index(circuit, bit) for bit in _stored_clbits(inst, cargs)
+                }
+                overwritten.update(stored.intersection(mapping))
+                if live_readouts and name == "store":
+                    from qiskit.circuit.classical import expr
+
+                    # A direct assignment replaces the readout on every shot.
+                    # A store in a block or through an index might not.
+                    if isinstance(inst.lvalue, expr.Var):
+                        live_readouts.difference_update(stored)
     except Exception:
+        if reject_feedback:
+            raise
         return {}
+    if feedback:
+        raise ValueError(
+            f"M3 cannot mitigate measurement feedback: classical bits "
+            f"{sorted(feedback)} feed a later condition or store."
+        )
     if overwritten:
         raise ValueError(
             "A classical store can overwrite the last measurement of classical "
             f"bits {sorted(overwritten)}; their outputs cannot be readout-mitigated."
         )
     return mapping
+
+
+def _read_clbits(operation: Any, cargs: tuple[Any, ...]) -> Iterator[Any]:
+    """Classical reads from a condition or store, including reads in blocks."""
+    if getattr(operation, "name", "") == "store":
+        from qiskit.circuit.classical import expr
+        from qiskit.circuit.controlflow import node_resources
+
+        yield from node_resources(operation.rvalue).clbits
+        if isinstance(operation.lvalue, expr.Index):
+            yield from node_resources(operation.lvalue.index).clbits
+    else:
+        clbits, _ = _classical_resources(operation)
+        yield from clbits
+    for block in getattr(operation, "blocks", None) or ():
+        for entry in block.data:
+            nested, _, nested_cargs = instruction_parts(entry)
+            for bit in _read_clbits(nested, nested_cargs):
+                yield cargs[bit_index(block, bit)]
 
 
 def _stored_clbits(operation: Any, cargs: tuple[Any, ...]) -> Iterator[Any]:

@@ -54,11 +54,8 @@ jobs:
           python -m pip install --upgrade pip uv
           # Older IBM SDK source distributions need pkg_resources when building.
           echo 'setuptools<81' > "$RUNNER_TEMP/build-constraints.txt"
-          # Typer 0.16 uses the Click 8.2 API.
-          echo 'click<8.3' > "$RUNNER_TEMP/runtime-constraints.txt"
           uv pip install --system --resolution lowest-direct \
             --build-constraint "$RUNNER_TEMP/build-constraints.txt" \
-            --constraint "$RUNNER_TEMP/runtime-constraints.txt" \
             -e ".[dev,aer,runtime,mitigation,cutting,report]"
       # The oldest supported numpy bundles OpenBLAS 0.3.20, which picks its
       # kernels from the CPU.  Record both, so a numerical failure here can be
@@ -68,4 +65,6 @@ jobs:
           lscpu | grep "Model name"
           OPENBLAS_VERBOSE=2 python -c "import numpy; print('numpy', numpy.__version__)"
       - name: Run tests
-        run: pytest -q -rs
+        run: |
+          PYTHONWARNINGS=error qbalance --help
+          pytest -q -rs

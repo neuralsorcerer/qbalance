@@ -435,8 +435,8 @@ def zne_extrapolate_counts(
     evaluated at 0.  The returned distribution is the one measured at the
     factor closest to 1 with its even- and odd-parity mass rescaled (each
     class keeping its shape) so its parity equals that value, clipped to
-    ``[-1, 1]``. For a parity class absent from the reference, its shape comes
-    from the lowest noise factor at which that class was observed.
+    ``[-1, 1]``. For a parity class with no observed shots in the reference,
+    its shape comes from the lowest noise factor at which it was observed.
 
     Args:
         factors: Noise scale factors, each ``>= 1``; pass the realized ones
@@ -487,7 +487,7 @@ def zne_extrapolate_counts(
     for parity, target in enumerate((target_even, 1.0 - target_even)):
         if target == 0:
             continue
-        weights = {k: int(v) for k, v in base.items() if _parity(k) == parity}
+        weights = {k: int(v) for k, v in base.items() if v > 0 and _parity(k) == parity}
         if not weights:
             # A synthetic outcome can change a fixed register bit. Recover this
             # class from the least noisy reference that actually sampled it.
@@ -501,8 +501,7 @@ def zne_extrapolate_counts(
                     break
         mass = sum(weights.values())
         for key, count in weights.items():
-            fraction = count / mass if mass else 1.0 / len(weights)
-            probs[key] = target * fraction
+            probs[key] = target * (count / mass)
 
     # renormalize against roundoff and degenerate polynomial outputs.
     s = sum(probs.values()) or 1.0

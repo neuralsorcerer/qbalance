@@ -85,7 +85,7 @@ pip install "qbalance[aer]"         # qiskit-aer integration
 pip install "qbalance[runtime]"     # IBM runtime integration helpers
 pip install "qbalance[mitigation]"  # mthree integration
 pip install "qbalance[cutting]"     # qiskit-addon-cutting integration
-pip install "qbalance[report]"      # reporting stack (jinja2/matplotlib/pandas)
+pip install "qbalance[report]"      # HTML reports (Jinja2)
 pip install "qbalance[all]"         # all optional dependencies + dev tools
 ```
 
@@ -315,7 +315,7 @@ Interpretation:
 
 ### 2) Finite-safe scoring behavior
 
-For each objective term, qbalance ignores a term when the metric is missing, non-numeric, or non-finite. Selection then distinguishes two cases: a candidate that reports an objective metric only with invalid values (`None`, non-numeric, or non-finite) is treated as worst-case (score $+\infty$), while a metric no candidate reports at all simply contributes nothing, so an objective made only of such terms scores every candidate 0 and keeps the first. `adjust` logs a warning naming every objective term that no evaluated metrics report (a misspelled name, or an execution metric without `execute=True`).
+For each objective term, qbalance ignores a term when the metric is missing, non-numeric, or non-finite. A candidate that reports objective metrics only with invalid values ranks last (score $+\infty$). If all objective metrics are missing, the score is 0. `adjust` warns when a weighted term contributes to none of the feasible evaluated candidates, including metrics available only on the baseline. The generated `objective_score` field is reserved for recording the score and contributes no weight.
 
 ### 2b) Reproducibility of `objective_score`
 
@@ -416,7 +416,7 @@ Compiled circuits may be reused via cache key:
 \text{key}=\text{SHA256}(\text{toolchain}:\text{backend\_spec}\,|\,\text{calibration}\,|\,\text{backend\_name}:\text{circuit\_fingerprint}:\text{strategy\_json}:\text{profile})
 ```
 
-The cache reuses compiled ensembles across runs. A change to the Qiskit version, pipeline cache version, or reported target data produces a new key. Target data includes gate errors and durations, qubit properties, timing constraints, and the calibration date when available. Backends that expose no calibration data use their spec and name. If reading calibration data or fingerprinting a circuit fails, the workflow compiles it without using the cache.
+The cache reuses compiled ensembles across runs. Changes to the Qiskit or pipeline cache version, reported target calibration and timing data, or a legacy backend's basis gates produce a new key. Backends without this data use their spec and name. `adjust` compiles directly when a target has gate-angle bounds, when compilation or enabled twirling uses an unset seed, or when it cannot fingerprint the backend or circuit.
 
 Additional performance-relevant behavior:
 

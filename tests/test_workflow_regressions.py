@@ -5,12 +5,14 @@
 # LICENSE file in the root directory of this source tree.
 
 import json
+from math import pi
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from qiskit import QuantumCircuit
-from qiskit.circuit.library import XGate
+from qiskit.circuit import Parameter
+from qiskit.circuit.library import RZGate, XGate
 from qiskit.transpiler import Target
 
 from qbalance.benchmarking import matrix
@@ -150,6 +152,96 @@ def test_width_and_timing_constraints_invalidate_cached_transpilation():
         return workload._calibration_fingerprint(SimpleNamespace(target=target))
 
     assert len({fingerprint(3, 1), fingerprint(3, 16), fingerprint(5, 1)}) == 3
+
+
+def test_changed_legacy_basis_does_not_reuse_the_old_compilation(tmp_path, monkeypatch):
+    circuit = QuantumCircuit(1, name="q")
+    circuit.x(0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    legacy_config = SimpleNamespace(basis_gates=["x"])
+    backend = SimpleNamespace(name="legacy", configuration=lambda: legacy_config)
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    work = workload.Workload.from_dataset(dataset).set_target("legacy")
+    spec = StrategySpec(optimization_level=1, routing_method="sabre")
+
+    def depth(cache):
+        result = work.adjust(
+            strategies=[spec], objective={"depth": 1}, cache_root=tmp_path / cache
+        )
+        return result.selections["q"].metrics["depth"]
+
+    assert depth("shared") == 1
+    legacy_config.basis_gates = ["sx", "rz"]
+    fresh_depth = depth("fresh")
+    assert fresh_depth > 1
+    assert depth("shared") == fresh_depth
+
+
+@pytest.mark.skipif(
+    not hasattr(Target, "has_angle_bounds"), reason="Target lacks angle-bound support"
+)
+def test_angle_bounded_target_skips_unrestricted_compile_cache(tmp_path, monkeypatch):
+    def rz_target(bounds=None):
+        target = Target(num_qubits=1)
+        target.add_instruction(RZGate(Parameter("theta")), angle_bounds=bounds)
+        return target
+
+    backend = SimpleNamespace(name="angles", target=rz_target())
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    spec = StrategySpec(optimization_level=1, routing_method="sabre")
+
+    def adjust(angle, dataset_name):
+        circuit = QuantumCircuit(1, name="q")
+        circuit.rz(angle, 0)
+        dataset = save_dataset(tmp_path / dataset_name, [circuit], overwrite=True)
+        return (
+            workload.Workload.from_dataset(dataset)
+            .set_target("angles")
+            .adjust(strategies=[spec], objective={"depth": 1}, cache_root=tmp_path)
+        )
+
+    assert adjust(-pi / 2, "negative").selections["q"].metrics["depth"] == 1
+    backend.target = rz_target([(0, 2 * pi)])
+    with pytest.raises(QBalanceError, match="compile_failed"):
+        adjust(-pi / 2, "negative")
+    assert adjust(pi / 2, "positive").selections["q"].metrics["depth"] == 1
+
+
+@pytest.mark.parametrize(
+    "seed_options, compile_count",
+    [
+        ({"seed_transpiler": None}, 2),
+        ({"measurement_twirling": True, "seed_suppression": None}, 2),
+        ({"pauli_twirling": True, "seed_suppression": None}, 2),
+        ({"measurement_twirling": True, "seed_suppression": 0}, 1),
+        ({"seed_suppression": None}, 1),
+    ],
+)
+def test_compile_cache_respects_active_random_seeds(
+    tmp_path, monkeypatch, seed_options, compile_count
+):
+    circuit = QuantumCircuit(2, 2, name="q")
+    circuit.h(0)
+    circuit.cx(0, 1)
+    circuit.measure([0, 1], [0, 1])
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    work = workload.Workload.from_dataset(dataset).set_target("fake:generic:2")
+    candidate = StrategySpec(optimization_level=2, **seed_options)
+    compile_circuit = workload.compile_ensemble
+    compiled = []
+
+    def record_compile(circuit, *, spec, **kwargs):
+        compiled.append(spec)
+        return compile_circuit(circuit, spec=spec, **kwargs)
+
+    monkeypatch.setattr(workload, "compile_ensemble", record_compile)
+    for _ in range(2):
+        work.adjust(
+            strategies=[candidate], objective={"depth": 1}, cache_root=tmp_path / "work"
+        )
+
+    assert compiled.count(candidate) == compile_count
+    assert len(compiled) == compile_count + 1  # The seeded baseline reused its entry.
 
 
 def test_circuit_without_a_fingerprint_skips_the_cache(tmp_path, monkeypatch):

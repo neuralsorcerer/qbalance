@@ -2,11 +2,11 @@ from types import SimpleNamespace
 
 import pytest
 from qiskit import QuantumCircuit
-from qiskit.circuit import Measure
-from qiskit.circuit.library import CXGate, XGate
+from qiskit.circuit import Delay, Instruction, Measure, Parameter
+from qiskit.circuit.library import CXGate, XGate, YGate
 from qiskit.providers.fake_provider import GenericBackendV2
 from qiskit.quantum_info import Statevector
-from qiskit.transpiler import InstructionProperties, Target
+from qiskit.transpiler import CouplingMap, InstructionProperties, Target
 
 from qbalance.backends import aer, fake
 from qbalance.errors import QBalanceError
@@ -14,6 +14,7 @@ from qbalance.metrics import extract_circuit_metrics
 from qbalance.strategies import StrategySpec
 from qbalance.transpile import pipeline
 from qbalance.transpile.noise_aware_layout import (
+    _logical_interactions,
     estimate_circuit_error,
     noise_aware_initial_layout,
 )
@@ -160,3 +161,91 @@ def test_control_flow_depth_tracks_measurements_through_standalone_variables():
     with circuit.if_test(condition):
         circuit.x(1)
     assert extract_circuit_metrics(circuit)["depth"] == 3.0
+
+
+def _measured_cx_chain():
+    circuit = QuantumCircuit(4, 4)
+    for q in range(3):
+        circuit.cx(q, q + 1)
+    circuit.measure(range(4), range(4))
+    return circuit
+
+
+def test_noise_aware_layout_finds_a_component_beyond_the_highest_ranked_starts():
+    # The 24 low-error qubits can only host two-qubit circuits. The chain
+    # must fit on the four remaining qubits despite their higher readout errors.
+    pairs = [(q, q + 1) for q in range(0, 24, 2)]
+    chain = [(q, q + 1) for q in range(24, 27)]
+    backend = GenericBackendV2(28, coupling_map=CouplingMap(pairs + chain), seed=0)
+    for q in range(28):
+        backend.target.update_instruction_properties(
+            "measure", (q,), InstructionProperties(error=0.01 if q < 24 else 0.4)
+        )
+    circuit = _measured_cx_chain()
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        backend,
+        StrategySpec(layout_method=pipeline.NOISE_AWARE_LAYOUT, routing_method="sabre"),
+    )
+    assert set(compiled.layout.final_index_layout()) == {24, 25, 26, 27}
+    assert metrics["two_qubit_ops"] == 3
+
+
+def test_noise_aware_layout_defers_when_no_connected_calibrated_placement_fits():
+    backend = GenericBackendV2(
+        4, coupling_map=CouplingMap.from_line(4, bidirectional=True), seed=0
+    )
+    for pair in ((1, 2), (2, 1)):
+        backend.target.update_instruction_properties(
+            "cx", pair, InstructionProperties(error=1.0)
+        )
+    circuit = _measured_cx_chain()
+
+    assert noise_aware_initial_layout(backend, circuit) is None
+    _, metrics = pipeline.compile_one(
+        circuit, backend, StrategySpec(layout_method=pipeline.NOISE_AWARE_LAYOUT)
+    )
+    assert metrics["two_qubit_ops"] == 3
+    assert metrics["estimated_error"] == 1.0
+
+
+def test_simulator_directives_do_not_add_error_or_layout_interactions():
+    class RecordState(Instruction):
+        _directive = True
+
+    circuit = QuantumCircuit(3)
+    circuit.cx(0, 1)
+    circuit.append(RecordState("record_state", 3, 0, []), circuit.qubits)
+
+    backend = SimpleNamespace(target=None)
+    assert estimate_circuit_error(backend, circuit) == pytest.approx(0.01)
+    _, interactions = _logical_interactions(circuit, circuit.num_qubits)
+    assert interactions == {(0, 1): 1.0}
+
+
+@pytest.mark.parametrize("idle_duration, expected_pulses", [(100, 2), (0, 0)])
+def test_dd_uses_a_sequence_supported_on_one_qubit(idle_duration, expected_pulses):
+    target = Target(num_qubits=2, dt=1e-9)
+    pulse = InstructionProperties(duration=1e-9)
+    target.add_instruction(XGate(), {(0,): pulse})
+    target.add_instruction(YGate(), {(1,): pulse})
+    target.add_instruction(CXGate(), {(0, 1): pulse})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None, (1,): None})
+    target.add_instruction(Measure(), {(0,): pulse, (1,): pulse})
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    if idle_duration:
+        circuit.delay(idle_duration, 0)
+    circuit.measure(range(2), range(2))
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(
+            optimization_level=0, dynamical_decoupling=True, dd_sequence="XY4"
+        ),
+    )
+
+    assert compiled.count_ops()["x"] == 1 + expected_pulses
+    assert metrics["dd_applied"] is bool(expected_pulses)
+    assert metrics.get("dd_sequence_applied") == ("XX" if expected_pulses else None)

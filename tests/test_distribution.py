@@ -19,6 +19,26 @@ def test_metrics_zero_for_identical():
     assert cvm_1d(x, x) == 0.0
 
 
+@pytest.mark.parametrize("distance", [emd_1d, cvm_1d, ks_1d])
+def test_unweighted_distance_is_zero_for_replicated_samples(distance):
+    sample = [0.0, 1e300, 2e300]
+    assert distance(sample, sample * 13) == 0.0
+    assert distance(sample, [0.0, 1e300, 3e300] * 13) > 0.0
+
+
+@pytest.mark.parametrize("input_name", ["Input samples", "Weights"])
+def test_values_outside_float_range_raise_value_error_without_warning(input_name):
+    too_large = np.finfo(np.longdouble).max
+    if too_large <= np.finfo(float).max:
+        pytest.skip("longdouble has the same range as float on this platform")
+    value = np.array([too_large], dtype=np.longdouble)
+    samples = value if input_name == "Input samples" else [0.0]
+    weights = value if input_name == "Weights" else None
+
+    with pytest.raises(ValueError, match=rf"{input_name} must contain only finite"):
+        distribution.weighted_cdf(samples, weights)
+
+
 def test_ks_bounds():
 
     x1 = [0, 0, 0, 0]

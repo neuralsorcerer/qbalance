@@ -46,12 +46,23 @@ def _as_1d_float_array(x: Iterable[float], *, name: str) -> np.ndarray:
             raw.dtype == object and any(np.iscomplexobj(v) for v in raw.flat)
         ):
             raise ValueError("complex values are not real")
-        values = np.asarray(raw, dtype=float)
-    except (TypeError, ValueError, OverflowError) as exc:
+        with np.errstate(over="raise", under="ignore"):
+            values = np.asarray(raw, dtype=float)
+    except (TypeError, ValueError, OverflowError, FloatingPointError) as exc:
         raise ValueError(f"{name} must contain only finite real numbers.") from exc
 
     if values.ndim != 1:
         raise ValueError(f"{name} must be a one-dimensional iterable of real numbers.")
+    return values
+
+
+def _sample_array(x: Iterable[float]) -> np.ndarray:
+    """Validate a nonempty array of finite samples."""
+    values = _as_1d_float_array(x, name="Input samples")
+    if values.size == 0:
+        raise ValueError("Input samples must be non-empty.")
+    if not np.all(np.isfinite(values)):
+        raise ValueError("Input samples must be finite real numbers.")
     return values
 
 
@@ -74,11 +85,7 @@ def _to_np(
         ValueError: If ``x`` is empty, not 1-D, or not finite, or ``w`` is
             not finite or differs from ``x`` in length.
     """
-    values = _as_1d_float_array(x, name="Input samples")
-    if values.size == 0:
-        raise ValueError("Input samples must be non-empty.")
-    if not np.all(np.isfinite(values)):
-        raise ValueError("Input samples must be finite real numbers.")
+    values = _sample_array(x)
 
     if w is None:
         weights = np.full(values.shape, 1.0 / values.size, dtype=float)
@@ -136,6 +143,12 @@ def _weighted_support(
     x: Iterable[float], w: Iterable[float] | None
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Return the ordered distinct sample values and the mass at each one."""
+    if w is None:
+        # Sum exact counts before normalizing so replicating a sample cannot
+        # change its CDF through repeated additions of rounded probabilities.
+        values, counts = np.unique(_sample_array(x), return_counts=True)
+        return values, counts
+
     values, weights = _to_np(x, w)
     order = np.argsort(values)
     xs_sorted = values[order]

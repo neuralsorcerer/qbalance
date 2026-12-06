@@ -43,7 +43,7 @@ from qbalance.mitigation.zne import parity_expectation_value
 from qbalance.objectives import Objective, _sum_finite_terms, default_objective
 from qbalance.search import BanditSearcher, default_candidate_strategies, pareto_front
 from qbalance.strategies import Strategy, StrategySpec, coerce_strategy_specs
-from qbalance.transpile.pipeline import compile_ensemble
+from qbalance.transpile.pipeline import _backend_basis_gates, compile_ensemble
 from qbalance.utils import (
     backend_display_name,
     dump_json,
@@ -196,6 +196,12 @@ class BalancedWorkload:
             selected_score, selected_terms = _diagnostic_objective_score(
                 self.objective, selected_metrics
             )
+            baseline_feasible = not _is_infeasible_metrics(baseline)
+            selected_feasible = not _is_infeasible_metrics(selected_metrics)
+            if not baseline_feasible:
+                baseline_score = None
+            if not selected_feasible:
+                selected_score = None
 
             metric_deltas: Dict[str, Dict[str, Optional[float]]] = {}
             for key in metric_keys:
@@ -226,7 +232,10 @@ class BalancedWorkload:
             comparable_terms = [
                 key
                 for key, _ in self.objective._valid_weights
-                if key in baseline_terms and key in selected_terms
+                if baseline_feasible
+                and selected_feasible
+                and key in baseline_terms
+                and key in selected_terms
             ]
             shared_scores = (
                 _shared_term_scores(self.objective, baseline, selected_metrics)
@@ -457,9 +466,8 @@ class BalancedWorkload:
         if overwrite:
             check_dataset_output_file(self.dataset, zip_path)
         zip_path.parent.mkdir(parents=True, exist_ok=True)
-        # A unique staging directory avoids clobbering unrelated user paths
-        # that happen to match a predictable name next to the zip file.
-        tmp = Path(tempfile.mkdtemp(prefix=f".{zip_path.stem}-", dir=zip_path.parent))
+        # Stage beside the archive under a short name so long destinations fit.
+        tmp = Path(tempfile.mkdtemp(prefix=".qbalance-", dir=zip_path.parent))
         try:
             content = tmp / "workload"
             self.save(content)
@@ -973,17 +981,11 @@ class Workload:
                 )
             selections[rec.name] = Strategy(spec=chosen_spec, metrics=chosen_m)
 
-        _warn_about_unused_objective_terms(
-            obj,
-            [
-                *baseline_metrics.values(),
-                *(
-                    s.metrics
-                    for history in evaluation_history.values()
-                    for s in history
-                ),
-            ],
-        )
+        if evaluation_history:
+            _warn_about_unused_objective_terms(
+                obj,
+                (s.metrics for history in evaluation_history.values() for s in history),
+            )
 
         return BalancedWorkload(
             dataset=self.dataset,
@@ -998,25 +1000,17 @@ class Workload:
 def _warn_about_unused_objective_terms(
     objective: Objective, evaluated: Iterable[Mapping[str, Any]]
 ) -> None:
-    """Log the objective terms no evaluated metrics report.
-
-    ``Objective.score`` skips a term whose metric is absent, so a misspelled
-    metric name, or an execution metric weighted in a run that executes
-    nothing, drops out of the score without a trace -- and when every term
-    does, every candidate scores 0 and the first one is selected.
-    """
+    """Log the objective terms with no finite contribution to candidate ranking."""
     reported: set[str] = set()
     for metrics in evaluated:
-        reported.update(metrics)
-    if not reported:
-        # A valid empty dataset or split has no trials to check for typos.
-        return
+        if math.isfinite(_objective_score(metrics, objective)):
+            reported.update(_objective_metric_terms(objective, metrics))
     unused = [key for key, _ in objective._valid_weights if key not in reported]
     if unused:
         log.warning(
-            "Objective term(s) %s appear in no evaluated metrics, so they do not "
-            "affect selection (a misspelled metric name, or an execution metric "
-            "without execute=True?)",
+            "Objective term(s) %s have no finite contribution from any feasible "
+            "candidate. Check the metric names and whether the evaluated strategies "
+            "produce these metrics.",
             ", ".join(repr(key) for key in unused),
         )
 
@@ -1127,8 +1121,8 @@ def _shared_term_scores(
 
     Returns ``None`` when no weighted term is finite on both sides.
     """
-    first_terms = dict(objective._terms(first))
-    second_terms = dict(objective._terms(second))
+    first_terms = _objective_metric_terms(objective, first)
+    second_terms = _objective_metric_terms(objective, second)
     shared = first_terms.keys() & second_terms.keys()
     if not shared:
         return None
@@ -1322,7 +1316,12 @@ def _score_candidate(
         m["strategy_failure_reason"] = failure_reason
         m["objective_score"] = float("inf")
     else:
-        m["objective_score"] = objective.score(m)
+        measured = (
+            {key: value for key, value in m.items() if key != "objective_score"}
+            if "objective_score" in m
+            else m
+        )
+        m["objective_score"] = objective.score(measured)
     return m
 
 
@@ -1370,6 +1369,15 @@ def _finite_samples(metrics: Iterable[Mapping[str, Any]], key: str) -> List[floa
     return samples
 
 
+def _objective_metric_terms(
+    objective: Objective, metrics: Mapping[str, Any]
+) -> Dict[str, float]:
+    """Return weighted measured terms, excluding the generated score itself."""
+    return {
+        key: term for key, term in objective._terms(metrics) if key != "objective_score"
+    }
+
+
 def _diagnostic_objective_score(
     objective: Objective, metrics: Mapping[str, Any]
 ) -> Tuple[Optional[float], Dict[str, float]]:
@@ -1380,7 +1388,7 @@ def _diagnostic_objective_score(
     diagnostics: missing or malformed metrics should be reported as
     incomparable rather than as an accidental score of zero.
     """
-    terms = dict(objective._terms(metrics))
+    terms = _objective_metric_terms(objective, metrics)
     total = _sum_finite_terms(terms.values())
     if not terms or not math.isfinite(total):
         return None, terms
@@ -1390,7 +1398,10 @@ def _diagnostic_objective_score(
 def _derived_objective_score(metrics: Mapping[str, Any], objective: Objective) -> float:
     """Compute a finite-safe score from metrics and objective weights."""
     derived, terms = _diagnostic_objective_score(objective, metrics)
-    if not terms and not any(key in metrics for key, _ in objective._valid_weights):
+    if not terms and not any(
+        key != "objective_score" and key in metrics
+        for key, _ in objective._valid_weights
+    ):
         return float("nan")
     return derived if derived is not None else float("inf")
 
@@ -1420,23 +1431,30 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 # Bump whenever compile_ensemble's output for unchanged inputs changes, so
 # entries written by the previous pipeline are no longer served.
-_COMPILE_CACHE_VERSION = 11
+_COMPILE_CACHE_VERSION = 12
 
 
 def _calibration_fingerprint(backend: Any) -> str:
-    """Return a stable digest of the calibration data compilation depends on.
+    """Return a stable digest of reported compilation constraints and calibration.
 
     The noise-aware layout and ``estimated_error`` are derived from the
     backend's error rates and coherence times, which on hardware change with
     every calibration while the backend's name and spec stay the same.  Keying
     the compile cache on this digest stops yesterday's layouts and error
-    estimates from being served as today's.  Returns ``"none"`` when the
-    backend exposes no calibration data.
+    estimates from being served as today's. Legacy backends can constrain
+    translation through their basis gates even without a transpiler target.
+    Returns ``"none"`` when the backend exposes no relevant data and
+    ``"unknown"`` when the constraints cannot be fingerprinted reliably.
     """
     items: List[Any] = []
     try:
         target = getattr(backend, "target", None)
         if target is not None:
+            has_angle_bounds = getattr(target, "has_angle_bounds", None)
+            if callable(has_angle_bounds) and has_angle_bounds():
+                # Qiskit can test an angle against a bound but does not expose
+                # the bounds for building a complete cache key.
+                return "unknown"
             for attr in (
                 "num_qubits",
                 "dt",
@@ -1465,6 +1483,10 @@ def _calibration_fingerprint(backend: Any) -> str:
                         for attr in ("t1", "t2", "frequency")
                     )
                 )
+        else:
+            basis_gates = _backend_basis_gates(backend, target)
+            if basis_gates is not None:
+                items.append(("basis_gates", basis_gates))
         properties = getattr(backend, "properties", None)
         if callable(properties):
             calibration = properties()
@@ -1501,7 +1523,8 @@ def _compile_cached(
 
     The cache key covers the circuit (its QPY fingerprint), the backend,
     the strategy, profiling, the qiskit version and the cache format
-    version.  An unreadable entry is ignored and recompiled, and a failed
+    version. A compile that uses an unseeded random source bypasses the
+    cache. An unreadable entry is ignored and recompiled, and a failed
     save only logs a warning: the cache never fails a run.
 
     Args:
@@ -1525,8 +1548,14 @@ def _compile_cached(
     Raises:
         Exception: Whatever :func:`compile_ensemble` raises on a cache miss.
     """
+    seeded = spec.seed_transpiler is not None and (
+        spec.seed_suppression is not None
+        or not (spec.pauli_twirling or spec.measurement_twirling)
+    )
     try:
-        fpr = fingerprint_circuit(circuit) if backend_key is not None else None
+        fpr = (
+            fingerprint_circuit(circuit) if backend_key is not None and seeded else None
+        )
     except Exception:
         # A drawing can hide gate definitions and round angle parameters.
         fpr = None

@@ -23,7 +23,7 @@ from qbalance.transpile.suppression import (
     apply_measurement_untwirl_counts,
     normalize_measurement_flip_map,
 )
-from qbalance.utils import measured_clbits, measured_qubits_by_clbit, validate_integral
+from qbalance.utils import measurement_mitigation_layout, validate_integral
 
 
 def split_shots(shots: int, instances: int) -> List[int]:
@@ -129,12 +129,11 @@ def run_ensemble(
 
     M3 corrects each instance's counts as measured and untwirls afterwards,
     because its calibration describes the physical readout channel.  ZNE folds
-    every instance at each factor and reruns it with the same share and seed;
-    a factor that realizes 1 reuses the unfolded runs.  A factor realizing the
-    same fold as an earlier one is an independent second sample of that noise
-    level, so its ``r``-th repeat runs instance ``i`` with seed
-    ``seed + r * len(instances) + i``.  The fit is against the realized
-    factors, not the requested ones they were rounded from.
+    every instance at each factor and reruns it with the same share. Each
+    folded run uses a fresh seed, including repeated folds. Specifically, the
+    ``j``-th folded sample (starting at 1) runs instance ``i`` with seed
+    ``seed + j * len(instances) + i``. A factor that realizes 1 reuses the
+    unfolded runs. The fit uses the realized factors.
 
     Args:
         backend: Backend to run on.
@@ -172,23 +171,23 @@ def run_ensemble(
     result = EnsembleRun(counts=counts)
     if mthree:
         try:
+            measured_qubits, clbits = measurement_mitigation_layout(instances[0])
             # Untwirling first would hand M3 bits whose 0->1 and 1->0 error
             # rates are swapped wherever a twirl flip was applied.
             result.mthree_probs = mitigate_twirled_counts(
                 backend,
                 raw_counts,
                 [flip_map for _, _, flip_map, _ in runs],
-                measured_qubits=measured_qubits_by_clbit(instances[0]),
+                measured_qubits=measured_qubits,
                 seed=seed,
-                clbits=measured_clbits(instances[0]),
+                clbits=clbits,
             )
         except Exception as e:
             result.mthree_error = error_message(e)
     if zne_factors:
         try:
             counts_per_factor = []
-            # Earlier runs of each realized fold, keyed by its factor.
-            repeats: Dict[int, int] = {}
+            seed_offset = 0
             for factor in zne_factors:
                 realized_factor = realized_fold_factor(factor)
                 if realized_factor == 1:
@@ -196,14 +195,9 @@ def run_ensemble(
                     # already made above.
                     counts_per_factor.append(counts)
                     continue
-                # A factor folding like an earlier one ((1, 2, 3) folds 2 and 3
-                # alike) is a second sample of that noise level, as on
-                # hardware.  Rerunning the identical circuit with the identical
-                # seeds would only copy the first sample on a simulator, so
-                # every repeat shifts the seeds past those already used.
-                repeat = repeats.get(realized_factor, 0)
-                repeats[realized_factor] = repeat + 1
-                seed_offset = repeat * len(instances)
+                # Reusing seeds correlates samples across factors, even if the
+                # circuits have different folds. Reserve a fresh block each time.
+                seed_offset += len(instances)
                 folded_counts = []
                 for index, instance, flip_map, share in runs:
                     folded = fold_global_for_backend(instance, backend, factor)

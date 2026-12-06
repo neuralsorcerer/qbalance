@@ -157,21 +157,37 @@ def _gate_name(gate: Any) -> str:
     return str(name).strip().lower()
 
 
-def _compatible_dd_sequence(dd_seq: List[Any], supported_ops: set[str]) -> List[Any]:
+def _compatible_dd_sequence(
+    dd_seq: List[Any], supported_ops: set[str], target: Any = None
+) -> List[Any]:
     """Return a DD sequence that can be represented by the target basis."""
     if not supported_ops:
         return dd_seq
 
-    if all(_gate_name(gate) in supported_ops for gate in dd_seq):
+    instruction_supported = getattr(target, "instruction_supported", None)
+    num_qubits = getattr(target, "num_qubits", None)
+
+    def supported(gates: List[Any]) -> bool:
+        names = {_gate_name(gate) for gate in gates}
+        if not names <= supported_ops:
+            return False
+        if not callable(instruction_supported) or num_qubits is None:
+            return True
+        return any(
+            all(
+                instruction_supported(operation_name=name, qargs=(q,)) for name in names
+            )
+            for q in range(num_qubits)
+        )
+
+    if supported(dd_seq):
         return dd_seq
 
-    # Many BackendV2 targets, including GenericBackendV2 and IBM-style bases,
-    # expose X but not Y as a native scheduled instruction.  PadDynamicalDecoupling
-    # validates the DD sequence directly against the target, so choose a fully
-    # supported echo sequence when the requested sequence is unavailable.
+    # Padding needs the full sequence on one qubit. Some targets expose X
+    # without Y, or support them on disjoint sets of qubits.
     for fallback_name in ("XX", "YY"):
         fallback = _dd_sequence(fallback_name)
-        if all(_gate_name(gate) in supported_ops for gate in fallback):
+        if supported(fallback):
             return fallback
 
     return dd_seq
@@ -200,13 +216,13 @@ def resolve_dd_sequence(backend: Any, sequence: str = "XY4") -> List[Any]:
     """Return the DD gates ``build_dd_pass_manager`` pads idle time with.
 
     The requested sequence is replaced by a fully supported echo when the
-    backend cannot run one of its gates (see :func:`_compatible_dd_sequence`).
+    backend cannot run all of its gates on any one qubit.
     """
     dd_seq = _dd_sequence(sequence)
     target = getattr(backend, "target", None)
     if target is None:
         return _compatible_dd_sequence(dd_seq, _backend_basis_gates(backend))
-    return _compatible_dd_sequence(dd_seq, _operation_names(target))
+    return _compatible_dd_sequence(dd_seq, _operation_names(target), target)
 
 
 def dd_sequence_label(gates: List[Any]) -> str:
@@ -293,6 +309,33 @@ def build_dd_pass_manager(backend: Any, sequence: str = "XY4") -> Any:
     pm.append(schedule_pass)
     pm.append(dd_pass)
     return pm
+
+
+def run_dd_pass_manager(
+    pass_manager: Any, circuit: Any, sequence: List[Any]
+) -> Tuple[Any, bool]:
+    """Schedule and pad one circuit, and report whether DD added any pulses."""
+    pulse_names = {_gate_name(gate) for gate in sequence}
+    before: int | None = None
+    applied = False
+
+    def observe_padding(**kwargs: Any) -> None:
+        nonlocal before, applied
+        pass_name = type(kwargs.get("pass_")).__name__
+        if pass_name not in {"ALAPScheduleAnalysis", "PadDynamicalDecoupling"}:
+            return
+
+        # Compare around the padding pass, after any basis translation that
+        # may have introduced gates with the same names as the DD pulses.
+        operations = kwargs["dag"].count_ops()
+        pulses = sum(operations.get(name, 0) for name in pulse_names)
+        if pass_name == "ALAPScheduleAnalysis":
+            before = pulses
+        elif before is not None:
+            applied = pulses > before
+
+    result = pass_manager.run(circuit, callback=observe_padding)
+    return result, applied
 
 
 def apply_measurement_twirling(

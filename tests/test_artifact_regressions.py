@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import errno
+import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from zipfile import ZipFile
 
 import numpy as np
 import pytest
@@ -10,6 +13,71 @@ from qiskit import QuantumCircuit, qpy
 from qbalance.cache import get_entry, load_compiled, save_compiled
 from qbalance.dataset import CircuitDataset, load_dataset, save_dataset
 from qbalance.reports.common import strategy_key
+
+
+@pytest.fixture
+def long_destination(tmp_path):
+    def create(suffix):
+        path = tmp_path / f"{'x' * (252 - len(suffix))}{suffix}"
+        # Exercise staging only where the filesystem accepts the destination.
+        try:
+            if suffix:
+                path.touch()
+            else:
+                path.mkdir()
+        except OSError as exc:
+            if (
+                exc.errno != errno.ENAMETOOLONG
+                and getattr(exc, "winerror", None) != 206
+            ):
+                raise
+            pytest.skip("filesystem does not support the long destination name")
+        return path
+
+    return create
+
+
+def test_save_dataset_replaces_a_directory_with_a_long_name(long_destination):
+    destination = long_destination("")
+    (destination / "old").touch()
+    save_dataset(destination, [QuantumCircuit(1, name="new")], overwrite=True)
+
+    assert load_dataset(destination).load_circuits()[0].name == "new"
+    assert not (destination / "old").exists()
+    assert list(destination.parent.iterdir()) == [destination]
+
+
+def test_run_matrix_publishes_a_file_with_a_long_name(tmp_path, long_destination):
+    from qbalance.benchmarking import run_matrix
+    from qbalance.strategies import StrategySpec
+
+    destination = long_destination(".json")
+    dataset = save_dataset(tmp_path / "dataset", [QuantumCircuit(1, name="sample")])
+    assert (
+        run_matrix(dataset.root, ["fake:generic:2"], [StrategySpec()], destination)
+        == destination
+    )
+
+    (result,) = json.loads(destination.read_text(encoding="utf-8"))["results"]
+    assert result["circuit"] == "sample"
+    assert set(tmp_path.iterdir()) == {destination, dataset.root}
+
+
+def test_workload_publishes_an_archive_with_a_long_name(tmp_path, long_destination):
+    from qbalance.workflow.workload import BalancedWorkload
+
+    destination = long_destination(".zip")
+    balanced = BalancedWorkload(CircuitDataset(tmp_path, []), "fake:generic:2", {})
+    assert balanced.to_download(destination, overwrite=True) == destination
+
+    with ZipFile(destination) as archive:
+        assert archive.testzip() is None
+        assert set(archive.namelist()) == {
+            "dataset/qbalance_dataset.json",
+            "results.json",
+            "summary.txt",
+        }
+    assert list(tmp_path.iterdir()) == [destination]
 
 
 def test_failed_cache_update_keeps_previous_circuit_and_metadata(tmp_path):
@@ -157,8 +225,6 @@ def test_report_preserves_its_input_matrix(tmp_path, name):
 
 
 def test_markdown_renders_multiline_labels_as_literal_text(tmp_path):
-    import json
-
     from qbalance.reports import render_markdown
 
     path = tmp_path / "matrix.json"

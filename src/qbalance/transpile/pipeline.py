@@ -25,6 +25,7 @@ from qbalance.transpile.suppression import (
     build_dd_pass_manager,
     dd_sequence_label,
     resolve_dd_sequence,
+    run_dd_pass_manager,
 )
 from qbalance.utils import (
     backend_display_name,
@@ -336,7 +337,8 @@ def compile_ensemble(
         structural metrics and ``estimated_error`` are the maxima over the
         instances, ``measurement_flip_maps`` holds one flip map per instance
         (``measurement_flip_map`` repeats the first), and ``twirl_instances``
-        is the ensemble size.
+        is the ensemble size. ``dd_applied`` indicates that DD inserted pulses
+        in every instance.
 
     Raises:
         OptionalDependencyError: If qiskit is unavailable.
@@ -389,19 +391,13 @@ def compile_ensemble(
         instances = instances + [compiled] * (count - len(instances))
 
     dd_pm = None
-    dd_label = None
+    dd_sequence: List[Any] = []
     if spec.dynamical_decoupling:
         try:
+            dd_sequence = resolve_dd_sequence(backend, spec.dd_sequence)
             dd_pm = build_dd_pass_manager(backend, spec.dd_sequence)
         except Exception as e:
             log.warning("DD insertion failed (continuing without DD): %s", e)
-        else:
-            try:
-                dd_label = dd_sequence_label(
-                    resolve_dd_sequence(backend, spec.dd_sequence)
-                )
-            except Exception:
-                dd_label = None
 
     finished: List[Any] = []
     flip_maps: List[Dict[int, int]] = []
@@ -425,9 +421,10 @@ def compile_ensemble(
         dd_applied = False
         if dd_pm is not None:
             try:
-                out = _restore_layout(dd_pm.run(out), instance)
-                dd_applied = True
+                padded, dd_applied = run_dd_pass_manager(dd_pm, out, dd_sequence)
+                out = _restore_layout(padded, instance)
             except Exception as e:
+                dd_applied = False
                 log.warning("DD insertion failed (continuing without DD): %s", e)
 
         finished.append(out)
@@ -459,8 +456,8 @@ def compile_ensemble(
             else 1.0
         ),
     }
-    if metrics["dd_applied"] and dd_label is not None:
-        metrics["dd_sequence_applied"] = dd_label
+    if metrics["dd_applied"]:
+        metrics["dd_sequence_applied"] = dd_sequence_label(dd_sequence)
     if profile:
         metrics["pass_profile"] = profile_report.to_json()
     return finished, metrics

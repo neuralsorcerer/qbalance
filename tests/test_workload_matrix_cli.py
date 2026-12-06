@@ -3484,7 +3484,12 @@ def test_zne_folds_and_runs_every_twirl_instance(tmp_path, monkeypatch):
     assert folds == [(first, 3.0), (second, 3.0)]
     # The unfolded run of both instances, then both instances folded, each on
     # its own share (6 + 5 = 11) and seed.
-    assert [(shots, seed) for _, shots, seed in runs] == [(6, 5), (5, 6)] * 2
+    assert [(shots, seed) for _, shots, seed in runs] == [
+        (6, 5),
+        (5, 6),
+        (6, 7),
+        (5, 8),
+    ]
     # Instance 0 was flipped: its "0" counts come back as "1".
     assert captured == [([1.0, 3.0], [{"1": 6, "0": 5}, {"1": 6, "0": 5}])]
     assert metrics["zne_parity_expval"] == 1.0

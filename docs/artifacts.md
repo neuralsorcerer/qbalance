@@ -117,7 +117,7 @@ Both write their output under a temporary name beside the destination and move i
 
 Selection diagnostics are JSON-safe and finite-aware:
 
-- `baseline_objective_score`, `selected_objective_score`, and `objective_delta` are numeric only when at least one finite weighted objective term contributes on both sides; otherwise they are `null`. `objective_delta` is computed over `comparable_objective_terms`, the terms both sides report.
+- `baseline_objective_score` and `selected_objective_score` show the sum of finite weighted terms for each feasible result. A failed result or one without finite terms has a `null` score. `objective_delta` uses only the terms both feasible results report and is `null` when they cannot be compared.
 - `objective_improved` is `true` when the selection is no worse than the baseline (`objective_delta <= 0`, so a tie counts, as it does for the regression guard), `false` when it is worse, and `null` when the baseline and selected scores cannot be compared.
 - `objective_terms` records each finite weighted objective contribution used in the score.
 - `metric_deltas` contains `baseline`, `selected`, `delta`, and `relative_delta` values for common compile metrics; invalid or non-finite inputs become `null`.
