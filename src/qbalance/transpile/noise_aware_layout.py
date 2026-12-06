@@ -6,7 +6,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from collections import Counter
+from functools import lru_cache
+from math import expm1, log1p
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -15,6 +18,7 @@ from qbalance.utils import (
     _is_operation,
     bit_index,
     control_flow_cost,
+    executable_instruction_parts,
     instruction_parts,
 )
 
@@ -127,30 +131,65 @@ def _safe_get_t2(backend: Any, q: int) -> Optional[float]:
     return None
 
 
-def _safe_get_2q_error(backend: Any, gate: str, q0: int, q1: int) -> Optional[float]:
-    """Return the calibrated error of ``gate`` on ``(q0, q1)``, or ``None``.
+def _registered_gate_names(target: Any) -> dict[str, list[str]]:
+    """Group registrations by gate name, with specific parameters first."""
+    operation_names = getattr(target, "operation_names", ())
+    operation_from_name = getattr(target, "operation_from_name", None)
+    if not callable(operation_from_name) or not callable(
+        getattr(target, "instruction_supported", None)
+    ):
+        return {}
 
-    The target is read in both qubit orders, since some list only one
-    direction, before a legacy ``gate_error`` property.  The error is
-    clipped to [0, 1]; ``None`` means no usable value, never an exception.
-    """
-    # BackendV2: gate errors live on the target, keyed by qubit tuple.  Try
-    # the reversed direction too because some targets only list one direction.
-    target = _backend_target(backend)
-    error = _target_instruction_error(target, gate, (q0, q1))
-    if error is None:
-        error = _target_instruction_error(target, gate, (q1, q0))
-    if error is not None:
-        return error
+    registrations: dict[str, list[tuple[int, bool, str]]] = {}
+    for target_name in (
+        operation_names() if callable(operation_names) else operation_names
+    ):
+        try:
+            operation = operation_from_name(target_name)
+        except Exception:
+            continue
+        name = getattr(operation, "name", None)
+        if isinstance(name, str):
+            generality = sum(
+                bool(getattr(parameter, "parameters", ()))
+                for parameter in getattr(operation, "params", ())
+            )
+            registrations.setdefault(name, []).append(
+                (generality, target_name != name, target_name)
+            )
+    return {
+        name: [target_name for _, _, target_name in sorted(alternatives)]
+        for name, alternatives in registrations.items()
+    }
 
+
+def _matched_target_gate_error(
+    target: Any, instruction: Any, qubits: tuple[int, ...], names: list[str] | None
+) -> Optional[float]:
+    """Resolve calibration by operation, parameters and ordered physical qubits."""
+    if not names:
+        return _target_instruction_error(
+            target, getattr(instruction, "name", ""), qubits
+        )
+    for name in names:
+        if target.instruction_supported(
+            operation_name=name, qargs=qubits, parameters=instruction.params
+        ):
+            error = _target_instruction_error(target, name, qubits)
+            if error is not None:
+                return error
+    return None
+
+
+def _legacy_gate_error(
+    backend: Any, gate: str, qubits: tuple[int, ...]
+) -> Optional[float]:
+    """Read an instruction error from legacy backend properties, best effort."""
     try:
         props = backend.properties()
         if props is None:
             return None
-        g = props.gate_error(gate, [q0, q1])
-        if g is None:
-            return None
-        return _coerce_error_rate(g)
+        return _coerce_error_rate(props.gate_error(gate, list(qubits)))
     except Exception:
         return None
 
@@ -183,8 +222,8 @@ def estimate_circuit_error(backend: Any, circuit: Any) -> float:
     That is ``1 - prod(1 - e_i)`` over the instructions one shot executes,
     with ``e_i`` the backend's calibrated error for the instruction on its
     qubits.  An instruction without calibration data counts as 1e-3 (one
-    qubit), 1e-2 (two qubits) or 2e-2 (a measurement), and one on three or
-    more qubits always as 1e-3.  A control-flow instruction is priced by the
+    qubit or three or more), 1e-2 (two qubits), or 2e-2 (a measurement).
+    A control-flow instruction is priced by the
     instructions its blocks run on the instruction's qubits: a ``for_loop``'s
     body once per index, the costliest branch of an ``if_else`` or
     ``switch_case``, and a ``while_loop``'s or ``box``'s body once.  Barriers
@@ -198,82 +237,88 @@ def estimate_circuit_error(backend: Any, circuit: Any) -> float:
         The estimate, in ``[0, 1]``; 1.0 when the circuit cannot be read.
     """
     try:
-        total_survival = _survival(
+        target = _backend_target(backend)
+        log_survival = _log_survival(
             backend,
-            _backend_target(backend),
+            target,
             circuit,
             lambda qubit: bit_index(circuit, qubit),
+            _registered_gate_names(target),
         )
     except Exception:
         return 1.0
-    if not np.isfinite(total_survival):
+    if np.isnan(log_survival) or log_survival > 0.0:
         return 1.0
-    return float(np.clip(1.0 - total_survival, 0.0, 1.0))
+    return max(0.0, -expm1(log_survival))
 
 
-def _repeated_survival(survival: float, times: int) -> float:
-    """Survival of a block run ``times`` times."""
-    return survival**times
+def _repeated_log_survival(log_survival: float, times: int) -> float:
+    """Log survival of a block run ``times`` times."""
+    return log_survival * times if times else 0.0
 
 
-def _worst_survival(survivals: Iterable[float]) -> float:
-    """Survival of the riskiest of several branches."""
-    return min(survivals)
+def _worst_log_survival(log_survivals: Iterable[float]) -> float:
+    """Log survival of the riskiest of several branches."""
+    return min(log_survivals)
 
 
-def _survival(
-    backend: Any, target: Any, circuit: Any, physical: Callable[[Any], int]
+def _log_survival(
+    backend: Any,
+    target: Any,
+    circuit: Any,
+    physical: Callable[[Any], int],
+    registered_names: dict[str, list[str]],
 ) -> float:
-    """Probability that no instruction of ``circuit`` fails (``prod(1 - e_i)``).
+    """Log probability that no instruction fails (``sum(log1p(-e_i))``).
 
     ``physical`` maps a qubit of ``circuit`` to the backend qubit it runs on;
     a control-flow block's qubits are its instruction's, in order.
     """
-    total_survival = 1.0
-    for entry in circuit.data:
-        inst, qargs, _ = instruction_parts(entry)
+    total_log_survival = 0.0
+    for inst, qargs, _ in executable_instruction_parts(circuit.data):
         if not _is_operation(inst):
             continue
-        name = getattr(inst, "name", "").lower()
-        outer = [physical(qubit) for qubit in qargs]
+        name = getattr(inst, "name", "")
+        outer = tuple(physical(qubit) for qubit in qargs)
 
-        def block_survival(block: Any, outer: List[int] = outer) -> float:
-            return _survival(
+        def block_survival(block: Any, outer: tuple[int, ...] = outer) -> float:
+            return _log_survival(
                 backend,
                 target,
                 block,
                 lambda block_bit: outer[bit_index(block, block_bit)],
+                registered_names,
             )
 
         nested = control_flow_cost(
             inst,
             block_survival,
-            repeat=_repeated_survival,
-            worst=_worst_survival,
+            repeat=_repeated_log_survival,
+            worst=_worst_log_survival,
         )
         if nested is not None:
-            total_survival *= nested
-        elif len(qargs) == 2:
-            q0, q1 = outer
-            e = _safe_get_2q_error(backend, name, q0, q1)
-            if e is None:
-                e = 0.01
-            total_survival *= 1.0 - e
+            total_log_survival += nested
         elif name == "measure" and len(qargs) == 1:
             e = _safe_get_qubit_readout_error(backend, outer[0])
             if e is None:
                 e = 0.02
-            total_survival *= 1.0 - e
-        elif len(qargs) == 1:
-            # 1q gate errors: prefer target calibration, else 0.001
-            e = _target_instruction_error(target, name, (outer[0],))
+            total_log_survival += _instruction_log_survival(e)
+        elif qargs:
+            e = _matched_target_gate_error(
+                target, inst, outer, registered_names.get(name)
+            )
             if e is None:
-                e = 0.001
-            total_survival *= 1.0 - e
-        elif len(qargs) > 0:
-            # multi-qubit (>2) operations: conservative default
-            total_survival *= 1.0 - 0.001
-    return total_survival
+                e = _legacy_gate_error(backend, name, outer)
+            fallback = 0.01 if len(qargs) == 2 else 0.001
+            total_log_survival += _instruction_log_survival(
+                fallback if e is None else e
+            )
+    return total_log_survival
+
+
+def _instruction_log_survival(error: float) -> float:
+    """Log survival of one instruction, including a certain failure."""
+    return float("-inf") if error == 1.0 else log1p(-error)
 
 
 # Weight of each median-normalized coherence time in the physical-qubit score.
@@ -340,40 +385,23 @@ def _coupling_adjacency(backend: Any, num_physical: int) -> Optional[List[Set[in
     return adjacency if any(adjacency) else None
 
 
-# Hop distances depend on the coupling graph alone, and every compile for one
-# backend -- each candidate, each cut subexperiment -- shares it.
-_HOP_DISTANCE_CACHE: Dict[Tuple[int, Tuple[Tuple[int, int], ...]], np.ndarray] = {}
-_HOP_DISTANCE_CACHE_SIZE = 16
-
-
 def _hop_distances(adjacency: List[Set[int]]) -> np.ndarray:
     """All-pairs hop distance on the coupling graph (inf when disconnected).
 
     The result is cached per graph and returned read-only.
     """
-    key = (
-        len(adjacency),
-        tuple(
-            sorted(
-                (a, b)
-                for a, neighbors in enumerate(adjacency)
-                for b in neighbors
-                if a < b
-            )
-        ),
-    )
-    cached = _HOP_DISTANCE_CACHE.get(key)
-    if cached is not None:
-        return cached
+    return _cached_hop_distances(tuple(tuple(sorted(edges)) for edges in adjacency))
+
+
+@lru_cache(maxsize=16)
+def _cached_hop_distances(adjacency: tuple[tuple[int, ...], ...]) -> np.ndarray:
+    """Share read-only distances across concurrent compiles of one graph."""
     dist = _compute_hop_distances(adjacency)
     dist.setflags(write=False)
-    if len(_HOP_DISTANCE_CACHE) >= _HOP_DISTANCE_CACHE_SIZE:
-        _HOP_DISTANCE_CACHE.pop(next(iter(_HOP_DISTANCE_CACHE)))
-    _HOP_DISTANCE_CACHE[key] = dist
     return dist
 
 
-def _compute_hop_distances(adjacency: List[Set[int]]) -> np.ndarray:
+def _compute_hop_distances(adjacency: Sequence[Iterable[int]]) -> np.ndarray:
     """Breadth-first all-pairs hop distance (inf when disconnected)."""
     size = len(adjacency)
     dist = np.full((size, size), np.inf)
@@ -473,8 +501,7 @@ def _pair_weights(
     control-flow block's qubits are its instruction's, in order.
     """
     weights: Dict[Tuple[int, int], float] = {}
-    for entry in circuit.data:
-        inst, qargs, _ = instruction_parts(entry)
+    for inst, qargs, _ in executable_instruction_parts(circuit.data):
         if not _is_operation(inst):
             continue
         outer = [logical(qubit) for qubit in qargs]
@@ -532,8 +559,51 @@ def _logical_interactions(
     return deg, weights
 
 
+def _logical_measurements(circuit: Any, logical: Callable[[Any], int]) -> set[int]:
+    """Find measured logical qubits, mapping child blocks into the parent."""
+    measured: set[int] = set()
+    for entry in circuit.data:
+        instruction, qargs, _ = instruction_parts(entry)
+        if getattr(instruction, "name", "") == "measure":
+            measured.update(logical(qubit) for qubit in qargs)
+        blocks = getattr(instruction, "blocks", None)
+        if blocks:
+            outer = tuple(logical(qubit) for qubit in qargs)
+            for block in blocks:
+
+                def block_logical(
+                    qubit: Any, block: Any = block, outer: tuple[int, ...] = outer
+                ) -> int:
+                    return outer[bit_index(block, qubit)]
+
+                measured.update(_logical_measurements(block, block_logical))
+    return measured
+
+
+def _readout_eligibility(
+    target: Any, circuit: Any, num_physical: int
+) -> dict[int, np.ndarray]:
+    """Restrict measured qubits when only part of a target supports readout."""
+    supports = getattr(target, "instruction_supported", None)
+    if not callable(supports):
+        return {}
+    readout = np.asarray(
+        [supports(operation_name="measure", qargs=(q,)) for q in range(num_physical)],
+        dtype=bool,
+    )
+    if readout.all():
+        return {}
+    return {
+        q: readout
+        for q in _logical_measurements(circuit, lambda bit: bit_index(circuit, bit))
+    }
+
+
 def _placement_order(
-    n: int, deg: np.ndarray, weights: Dict[Tuple[int, int], float]
+    n: int,
+    deg: np.ndarray,
+    weights: Dict[Tuple[int, int], float],
+    eligible: dict[int, np.ndarray],
 ) -> List[int]:
     """Busiest logical qubit first, then always the one most tied to those placed."""
     partners: List[Dict[int, float]] = [dict() for _ in range(n)]
@@ -549,12 +619,46 @@ def _placement_order(
             key=lambda q: (
                 sum(w for k, w in partners[q].items() if k in placed),
                 deg[q],
+                q in eligible,
                 -q,
             ),
         )
         order.append(chosen)
         remaining.discard(chosen)
     return order
+
+
+def _native_direction_penalty(
+    target: Any, circuit: Any, adjacency: List[Set[int]]
+) -> Callable[[dict[int, int]], float]:
+    """Price asymmetric calibrations for native, parameter-free two-qubit gates."""
+    gates = Counter(
+        (
+            getattr(operation, "name", ""),
+            bit_index(circuit, qubits[0]),
+            bit_index(circuit, qubits[1]),
+        )
+        for operation, qubits, _ in executable_instruction_parts(circuit.data)
+        if len(qubits) == 2
+        and _is_operation(operation)
+        and not getattr(operation, "params", ())
+    )
+
+    def penalty(placement: dict[int, int]) -> float:
+        cost = 0.0
+        for (name, a, b), count in gates.items():
+            physical_a, physical_b = placement[a], placement[b]
+            if physical_b not in adjacency[physical_a]:
+                continue
+            forward = _target_instruction_error(target, name, (physical_a, physical_b))
+            reverse = _target_instruction_error(target, name, (physical_b, physical_a))
+            # If one direction lacks calibration, routing or basis translation
+            # may still realize it. Keep the undirected placement cost then.
+            if forward is not None and reverse is not None:
+                cost += count * max(0.0, forward - reverse)
+        return cost
+
+    return penalty
 
 
 def _connected_placement(
@@ -564,6 +668,8 @@ def _connected_placement(
     node_error: np.ndarray,
     adjacency: List[Set[int]],
     edge_errors: Dict[Tuple[int, int], float],
+    eligible: dict[int, np.ndarray],
+    direction_penalty: Callable[[dict[int, int]], float],
 ) -> Optional[List[int]]:
     """Greedy placement that grows along the coupling graph.
 
@@ -588,6 +694,8 @@ def _connected_placement(
         node_error: Per-physical-qubit error score (readout, coherence-adjusted).
         adjacency: Usable coupling graph (see :func:`_usable_adjacency`).
         edge_errors: Lowest calibrated two-qubit gate error per coupled pair.
+        eligible: Per-logical-qubit mask of physical qubits when restricted.
+        direction_penalty: Extra error for calibrated native gate orientations.
 
     Returns:
         The physical qubit for every logical qubit, or ``None`` when no start
@@ -629,7 +737,7 @@ def _connected_placement(
     for (a, b), weight in weights.items():
         partners[a].append((b, weight))
         partners[b].append((a, weight))
-    order = _placement_order(n, deg, weights)
+    order = _placement_order(n, deg, weights, eligible)
 
     def local_score(p: int) -> float:
         incident = sorted(
@@ -640,16 +748,36 @@ def _connected_placement(
     starts = sorted(range(size), key=lambda p: (local_score(p), p))
     best: Optional[Tuple[float, List[int]]] = None
     reachable_layouts = 0
+    readout_mask = next(iter(eligible.values()), np.zeros(size, dtype=bool))
+    readout_count = int(np.count_nonzero(readout_mask))
+    first_is_measured = order[0] in eligible
     for start in starts:
+        if first_is_measured and not readout_mask[start]:
+            continue
+        if (
+            not first_is_measured
+            and readout_mask[start]
+            and readout_count == len(eligible)
+        ):
+            continue
         placement = {order[0]: start}
         is_free = np.ones(size, dtype=bool)
         is_free[start] = False
         total = float(node_error[start])
+        remaining_measurements = len(eligible) - first_is_measured
         for logical in order[1:]:
             placed_partners = [
                 (placement[k], w) for k, w in partners[logical] if k in placement
             ]
-            free = np.flatnonzero(is_free)
+            allowed = eligible.get(logical)
+            if (
+                allowed is None
+                and remaining_measurements
+                and np.count_nonzero(is_free & readout_mask) == remaining_measurements
+            ):
+                # Leave enough readout-capable qubits for the remaining measurements.
+                allowed = ~readout_mask
+            free = np.flatnonzero(is_free if allowed is None else is_free & allowed)
             if free.size == 0:
                 break
             # Routing hops decide first, so the error cost -- the expensive
@@ -676,14 +804,38 @@ def _connected_placement(
             placement[logical] = candidate
             is_free[candidate] = False
             total += candidate_cost
+            remaining_measurements -= logical in eligible
         if len(placement) != n:
             continue
+        total += direction_penalty(placement)
         if best is None or total < best[0]:
             best = (total, [placement[q] for q in range(n)])
         reachable_layouts += 1
         if reachable_layouts == _MAX_REACHABLE_LAYOUTS:
             break
     return None if best is None else best[1]
+
+
+def _uncoupled_placement(
+    deg: np.ndarray, qualities: np.ndarray, eligible: dict[int, np.ndarray]
+) -> Optional[List[int]]:
+    """Assign the best available qubit, giving restricted logical qubits priority."""
+    logical_order = sorted(
+        range(len(deg)), key=lambda q: (q not in eligible, -deg[q], q)
+    )
+    physical_order = np.argsort(-qualities, kind="stable")
+    available = np.ones(len(qualities), dtype=bool)
+    placement = [0] * len(deg)
+    for logical in logical_order:
+        allowed = eligible.get(logical)
+        mask = available if allowed is None else available & allowed
+        choices = physical_order[mask[physical_order]]
+        if not choices.size:
+            return None
+        physical = int(choices[0])
+        placement[logical] = physical
+        available[physical] = False
+    return placement
 
 
 def noise_aware_initial_layout(backend: Any, circuit: Any) -> Optional[Any]:
@@ -700,7 +852,8 @@ def noise_aware_initial_layout(backend: Any, circuit: Any) -> Optional[Any]:
     interacting qubits across sparse devices and let routing multiply the
     circuit (depth 594 vs 72 on a heavy-hex snapshot), and ignoring gate
     errors let it land on broken couplers.  Without a coupling map the
-    best-scoring qubits are simply assigned to the busiest logical qubits.
+    best-scoring qubits are assigned to the busiest logical qubits. A
+    measured logical qubit requires a physical qubit that supports readout.
 
     Args:
         backend: Backend (or backend-like handle) providing calibration data.
@@ -752,27 +905,27 @@ def noise_aware_initial_layout(backend: Any, circuit: Any) -> Optional[Any]:
     # quality higher is better: readout fidelity first, coherence a tie-breaker
     qualities = (1.0 - ro) + _COHERENCE_WEIGHT * (t1 + t2)
 
+    eligible = _readout_eligibility(_backend_target(backend), circuit, phys_n)
     adjacency = _coupling_adjacency(backend, phys_n) if weights else None
     if adjacency is not None:
         edge_errors = _edge_errors(backend, adjacency)
+        usable = _usable_adjacency(adjacency, edge_errors)
         physical_for_logical = _connected_placement(
             n,
             deg,
             weights,
             node_error=1.0 - qualities,
-            adjacency=_usable_adjacency(adjacency, edge_errors),
+            adjacency=usable,
             edge_errors=edge_errors,
+            eligible=eligible,
+            direction_penalty=_native_direction_penalty(
+                _backend_target(backend), circuit, usable
+            ),
         )
-        if physical_for_logical is None:
-            return None
     else:
-        # Stable sorts break ties by index, so equally ranked qubits map in a
-        # platform-independent order.
-        logical_order = list(np.argsort(-deg, kind="stable"))  # most active first
-        physical_order = list(np.argsort(-qualities, kind="stable"))  # best first
-        physical_for_logical = [0] * n
-        for lq, pq in zip(logical_order, physical_order[:n], strict=True):
-            physical_for_logical[int(lq)] = int(pq)
+        physical_for_logical = _uncoupled_placement(deg, qualities, eligible)
+    if physical_for_logical is None:
+        return None
 
     layout = Layout()
     for lq, pq in enumerate(physical_for_logical):

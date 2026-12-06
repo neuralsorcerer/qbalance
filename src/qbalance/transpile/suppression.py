@@ -8,16 +8,19 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from importlib import import_module
+from math import isclose, isfinite, lcm
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 import numpy as np
 
-from qbalance.errors import OptionalDependencyError
+from qbalance.errors import OptionalDependencyError, QBalanceError
 from qbalance.logging import get_logger
 from qbalance.utils import (
+    QISKIT_MAX_SEED,
     bit_index,
     instruction_parts,
     is_terminal_measurement,
+    validate_integral,
 )
 
 log = get_logger(__name__)
@@ -32,9 +35,8 @@ def normalize_measurement_flip_map(flip_map: Any) -> Dict[int, int]:
 
     Measurement twirling records flips as integer clbit indices, but the
     metadata can be serialized through JSON (which stringifies keys) or built by
-    user code.  Keep only non-negative integer indices with odd/truthy flip
-    values and normalize every retained flip to ``1`` because correction is an
-    XOR operation.
+    user code. Keep non-negative integer indices with odd integer or true
+    Boolean flips. Normalize each retained flip to ``1`` for XOR correction.
     """
     if not isinstance(flip_map, Mapping):
         return {}
@@ -42,13 +44,45 @@ def normalize_measurement_flip_map(flip_map: Any) -> Dict[int, int]:
     normalized: Dict[int, int] = {}
     for raw_cb, raw_flip in flip_map.items():
         try:
-            cb = int(raw_cb)
-            flip = int(raw_flip)
+            cb = validate_integral(
+                "classical bit index",
+                int(raw_cb) if isinstance(raw_cb, str) else raw_cb,
+                non_negative=True,
+            )
+            flip = (
+                int(raw_flip)
+                if isinstance(raw_flip, (str, bool, np.bool_))
+                else validate_integral("flip", raw_flip)
+            )
         except (TypeError, ValueError, OverflowError):
             continue
-        if cb >= 0 and flip % 2:
+        if flip % 2:
             normalized[cb] = 1
     return normalized
+
+
+def restore_measurement_flip_maps(metrics: Mapping[str, Any]) -> Dict[str, Any]:
+    """Copy saved metrics, restoring integer bit indices in JSON flip maps."""
+    restored = dict(metrics)
+    if "measurement_flip_map" in restored:
+        restored["measurement_flip_map"] = normalize_measurement_flip_map(
+            restored["measurement_flip_map"]
+        )
+    if "measurement_flip_maps" in restored:
+        maps = restored["measurement_flip_maps"]
+        restored["measurement_flip_maps"] = [
+            normalize_measurement_flip_map(flip_map)
+            for flip_map in (maps if isinstance(maps, list) else [])
+        ]
+    return restored
+
+
+def _clear_schedule(circuit: Any) -> None:
+    """Remove the cached start times and duration after editing a circuit."""
+    if hasattr(circuit, "_op_start_times"):
+        circuit._op_start_times = None
+    if hasattr(circuit, "_duration"):
+        circuit._duration = None
 
 
 def apply_pauli_twirling(
@@ -63,7 +97,7 @@ def apply_pauli_twirling(
     Args:
         circuit: Circuit to twirl.
         num_twirls (default: 1): Number of randomized copies.
-        seed (default: None): Seed of the Pauli draws.
+        seed (default: None): Unsigned 64-bit integer seed of the Pauli draws.
         target (default: None): Target whose native gates the inserted
             Paulis are synthesized into.
 
@@ -71,17 +105,24 @@ def apply_pauli_twirling(
         The twirled circuits, as a list even for one copy.
 
     Raises:
+        ValueError: If the seed falls outside Qiskit's supported range.
         OptionalDependencyError: If qiskit is not installed.
     """
+    if seed is not None:
+        seed = validate_integral("seed", seed, non_negative=True)
+        if seed > QISKIT_MAX_SEED:
+            raise ValueError(f"seed must be at most {QISKIT_MAX_SEED}")
+
     try:
         from qiskit.circuit import pauli_twirl_2q_gates
     except Exception as e:  # pragma: no cover
         raise OptionalDependencyError("qiskit is required for pauli twirling") from e
 
     out = pauli_twirl_2q_gates(circuit, seed=seed, num_twirls=num_twirls, target=target)
-    if isinstance(out, list):
-        return out
-    return [out]
+    instances = out if isinstance(out, list) else [out]
+    for instance in instances:
+        _clear_schedule(instance)
+    return instances
 
 
 def _dd_sequence(name: str) -> List[Any]:
@@ -157,6 +198,53 @@ def _gate_name(gate: Any) -> str:
     return str(name).strip().lower()
 
 
+def _aligned_pulse_duration(length: float, dt: float, alignment: int) -> bool:
+    """Whether Qiskit can pad with this duration without rounding or misalignment."""
+    ticks = length / dt
+    if not isfinite(ticks):
+        return False
+    samples = round(ticks)
+    # Qiskit warns when converting a pulse duration changes it by more than
+    # one femtosecond. Its padding pass also assumes pulse lengths align.
+    return (
+        samples > 0
+        and samples % alignment == 0
+        and isclose(length, samples * dt, rel_tol=0.0, abs_tol=1e-15)
+    )
+
+
+def _target_dd_qubits(target: Any, pulse_names: set[str]) -> list[int] | None:
+    """Find physical qubits with delay support and timing for every DD pulse."""
+    supports = getattr(target, "instruction_supported", None)
+    num_qubits = getattr(target, "num_qubits", None)
+    get_durations = getattr(target, "durations", None)
+    if not callable(supports) or num_qubits is None or not callable(get_durations):
+        return None
+
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    durations = get_durations()
+    dt = durations.dt
+    alignment = getattr(target, "pulse_alignment", 1)
+    if dt is None or not isfinite(dt) or dt <= 0 or alignment <= 0:
+        return []
+
+    eligible = []
+    for q in range(num_qubits):
+        if not all(
+            supports(operation_name=name, qargs=(q,))
+            for name in pulse_names | {"delay"}
+        ):
+            continue
+        try:
+            lengths = [durations.get(name, q, unit="s") for name in pulse_names]
+        except TranspilerError:
+            continue
+        if all(_aligned_pulse_duration(length, dt, alignment) for length in lengths):
+            eligible.append(q)
+    return eligible
+
+
 def _compatible_dd_sequence(
     dd_seq: List[Any], supported_ops: set[str], target: Any = None
 ) -> List[Any]:
@@ -171,6 +259,9 @@ def _compatible_dd_sequence(
         names = {_gate_name(gate) for gate in gates}
         if not names <= supported_ops:
             return False
+        timed_qubits = _target_dd_qubits(target, names)
+        if timed_qubits is not None:
+            return bool(timed_qubits)
         if not callable(instruction_supported) or num_qubits is None:
             return True
         return any(
@@ -183,8 +274,8 @@ def _compatible_dd_sequence(
     if supported(dd_seq):
         return dd_seq
 
-    # Padding needs the full sequence on one qubit. Some targets expose X
-    # without Y, or support them on disjoint sets of qubits.
+    # Padding needs the full sequence timed on one qubit. Some targets expose
+    # X without Y, or support and calibrate them on disjoint sets of qubits.
     for fallback_name in ("XX", "YY"):
         fallback = _dd_sequence(fallback_name)
         if supported(fallback):
@@ -216,7 +307,7 @@ def resolve_dd_sequence(backend: Any, sequence: str = "XY4") -> List[Any]:
     """Return the DD gates ``build_dd_pass_manager`` pads idle time with.
 
     The requested sequence is replaced by a fully supported echo when the
-    backend cannot run all of its gates on any one qubit.
+    backend cannot schedule all of its gates on any one qubit.
     """
     dd_seq = _dd_sequence(sequence)
     target = getattr(backend, "target", None)
@@ -239,13 +330,56 @@ def _make_pass(factory: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return factory(*args)
 
 
+def _append_timing_alignment(pass_manager: Any, target: Any) -> None:
+    """Align scheduled operations, checking acquisition times separately."""
+    pulse_alignment = getattr(target, "pulse_alignment", 1)
+    acquire_alignment = getattr(target, "acquire_alignment", 1)
+    if pulse_alignment == acquire_alignment == 1:
+        return
+
+    from qiskit.passmanager import ConditionalController
+    from qiskit.transpiler.passes import ConstrainedReschedule
+
+    pass_manager.append(ConstrainedReschedule(target=target))
+    if pulse_alignment == acquire_alignment:
+        return
+
+    def misaligned_acquisition(properties: Any) -> bool:
+        return any(
+            node.name in {"measure", "reset"} and start % acquire_alignment
+            for node, start in properties["node_start_time"].items()
+        )
+
+    # Some Qiskit versions use pulse alignment for acquisition operations.
+    # Use a grid satisfying both constraints only when acquisition stays off-grid.
+    common_alignment = lcm(pulse_alignment, acquire_alignment)
+    strict = ConstrainedReschedule(
+        acquire_alignment=common_alignment,
+        pulse_alignment=common_alignment,
+        target=target,
+    )
+    strict.acquire_align = strict.pulse_align = common_alignment
+    pass_manager.append(ConditionalController(strict, condition=misaligned_acquisition))
+
+
+def build_timing_pass_manager(target: Any) -> Any:
+    """Rebuild a physical circuit's schedule after twirling changes it."""
+    from qiskit.transpiler import PassManager
+    from qiskit.transpiler.passes import ALAPScheduleAnalysis, PadDelay
+
+    manager = PassManager(ALAPScheduleAnalysis(target=target))
+    _append_timing_alignment(manager, target)
+    manager.append(PadDelay(target=target))
+    return manager
+
+
 def build_dd_pass_manager(backend: Any, sequence: str = "XY4") -> Any:
     """Build the pass manager that pads a compiled circuit's idle time with DD.
 
-    It unrolls gates on three or more qubits, translates to the backend's
-    basis when one is known, schedules as late as possible, and fills every
-    idle window with the sequence :func:`resolve_dd_sequence` picks for the
-    backend.
+    It unrolls unsupported gates on three or more qubits, translates to the
+    backend's basis when one is known, schedules as late as possible, aligns
+    the schedule to target timing constraints, and pads eligible idle windows
+    with the sequence :func:`resolve_dd_sequence` picks for the backend.
 
     Args:
         backend: Backend whose target (or, for older backends, instruction
@@ -298,15 +432,26 @@ def build_dd_pass_manager(backend: Any, sequence: str = "XY4") -> Any:
     else:
         basis = sorted(_operation_names(target))
         schedule_pass = _make_pass(ALAPScheduleAnalysis, target, target=target)
+        qubits = _target_dd_qubits(target, {_gate_name(gate) for gate in dd_seq})
+        if qubits == []:
+            raise QBalanceError("No target qubit can schedule the DD sequence")
+        padding_options = {} if qubits is None else {"qubits": qubits}
         dd_pass = _make_pass(
-            PadDynamicalDecoupling, target, dd_seq, target=target, dd_sequence=dd_seq
+            PadDynamicalDecoupling,
+            target,
+            dd_seq,
+            target=target,
+            dd_sequence=dd_seq,
+            **padding_options,
         )
 
     pm = PassManager()
-    pm.append(Unroll3qOrMore())
+    pm.append(Unroll3qOrMore(target=target, basis_gates=basis or None))
     if basis:
-        pm.append(BasisTranslator(SessionEquivalenceLibrary, basis))
+        pm.append(BasisTranslator(SessionEquivalenceLibrary, basis, target=target))
     pm.append(schedule_pass)
+    if target is not None:
+        _append_timing_alignment(pm, target)
     pm.append(dd_pass)
     return pm
 
@@ -395,6 +540,8 @@ def apply_measurement_twirling(
                     qc.x(qargs[0])
                     flip_map[cb] = flip_map.get(cb, 0) ^ 1
             qc.append(inst, qargs, cargs)
+        if flip_map:
+            _clear_schedule(qc)
         return qc, flip_map
 
     # Without copy_empty_like there is no way to place an X *before* a

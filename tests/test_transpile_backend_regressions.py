@@ -1,11 +1,14 @@
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from math import pi
 from types import SimpleNamespace
 
 import pytest
 from qiskit import QuantumCircuit
 from qiskit.circuit import Delay, Instruction, Measure, Parameter
-from qiskit.circuit.library import CXGate, XGate, YGate
+from qiskit.circuit.library import CCXGate, CXGate, HGate, RXGate, XGate, YGate
 from qiskit.providers.fake_provider import GenericBackendV2
-from qiskit.quantum_info import Statevector
+from qiskit.quantum_info import Operator, Statevector
 from qiskit.transpiler import CouplingMap, InstructionProperties, Target
 
 from qbalance.backends import aer, fake
@@ -14,11 +17,17 @@ from qbalance.metrics import extract_circuit_metrics
 from qbalance.strategies import StrategySpec
 from qbalance.transpile import pipeline
 from qbalance.transpile.noise_aware_layout import (
+    _hop_distances,
     _logical_interactions,
     estimate_circuit_error,
     noise_aware_initial_layout,
 )
-from qbalance.transpile.suppression import apply_measurement_twirling
+from qbalance.transpile.suppression import (
+    apply_measurement_twirling,
+    apply_pauli_twirling,
+    build_dd_pass_manager,
+    build_timing_pass_manager,
+)
 
 
 @pytest.mark.parametrize("target_only", [False, True])
@@ -79,6 +88,123 @@ def test_global_target_calibration_prices_every_qubit():
     )
 
 
+def test_estimated_error_uses_calibration_for_native_wide_gates():
+    target = Target(num_qubits=3)
+    target.add_instruction(CCXGate(), {(0, 1, 2): InstructionProperties(error=0.4)})
+    circuit = QuantumCircuit(3)
+    circuit.ccx(0, 1, 2)
+    assert estimate_circuit_error(
+        SimpleNamespace(target=target), circuit
+    ) == pytest.approx(0.4)
+
+
+def test_estimated_error_preserves_small_calibrated_errors():
+    target = Target(num_qubits=1)
+    target.add_instruction(XGate(), {(0,): InstructionProperties(error=1e-20)})
+    circuit = QuantumCircuit(1)
+    circuit.x(0)
+    circuit.x(0)
+    assert estimate_circuit_error(
+        SimpleNamespace(target=target), circuit
+    ) == pytest.approx(2e-20, abs=0)
+
+
+@pytest.mark.parametrize("pair, expected", [((0, 1), 0.01), ((1, 0), 0.5)])
+def test_estimated_error_uses_the_calibrated_gate_direction(pair, expected):
+    target = Target(num_qubits=2)
+    target.add_instruction(
+        CXGate(), {(0, 1): None, (1, 0): InstructionProperties(error=0.5)}
+    )
+    circuit = QuantumCircuit(2)
+    circuit.cx(*pair)
+
+    assert estimate_circuit_error(
+        SimpleNamespace(target=target), circuit
+    ) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("angle, expected", [(pi / 2, 0.2), (pi / 3, 0.7)])
+def test_estimated_error_matches_fixed_angle_target_registrations(angle, expected):
+    target = Target(num_qubits=1)
+    target.add_instruction(
+        RXGate(Parameter("angle")), {(0,): InstructionProperties(error=0.7)}
+    )
+    target.add_instruction(
+        RXGate(pi / 2), {(0,): InstructionProperties(error=0.2)}, name="rx_pi_2"
+    )
+    circuit = QuantumCircuit(1)
+    circuit.rx(angle, 0)
+
+    assert estimate_circuit_error(
+        SimpleNamespace(target=target), circuit
+    ) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("iterations, expected", [(0, 0.0), (1, 1.0)])
+def test_estimated_certain_error_respects_empty_control_flow(iterations, expected):
+    target = Target(num_qubits=1)
+    target.add_instruction(XGate(), {(0,): InstructionProperties(error=1.0)})
+    circuit = QuantumCircuit(1)
+    with circuit.for_loop(range(iterations)):
+        circuit.x(0)
+    assert estimate_circuit_error(SimpleNamespace(target=target), circuit) == expected
+
+
+def test_empty_for_loop_does_not_synchronize_its_wires():
+    circuit = QuantumCircuit(2)
+    circuit.x(0)
+    circuit.x(0)
+    plain = circuit.copy()
+    with circuit.for_loop(range(0)):
+        circuit.cx(0, 1)
+    circuit.x(1)
+    plain.x(1)
+
+    assert extract_circuit_metrics(circuit) == extract_circuit_metrics(plain)
+
+
+@pytest.mark.parametrize("jump, repetitions", [("break_loop", 1), ("continue_loop", 3)])
+def test_direct_loop_jumps_count_only_executed_circuit_ops(jump, repetitions):
+    circuit = QuantumCircuit(2)
+    with circuit.for_loop(range(3)):
+        circuit.cx(0, 1)
+        getattr(circuit, jump)()
+        circuit.cx(1, 0)
+    control = QuantumCircuit(2)
+    for _ in range(repetitions):
+        control.cx(0, 1)
+
+    backend = SimpleNamespace(target=None)
+    assert extract_circuit_metrics(circuit) == extract_circuit_metrics(control)
+    assert estimate_circuit_error(backend, circuit) == estimate_circuit_error(
+        backend, control
+    )
+    _, interactions = _logical_interactions(circuit, 2)
+    assert interactions == {(0, 1): float(repetitions)}
+
+
+def test_nested_break_does_not_end_the_outer_loop():
+    circuit = QuantumCircuit(2)
+    with circuit.for_loop(range(2)):
+        with circuit.for_loop(range(3)):
+            circuit.cx(0, 1)
+            circuit.break_loop()
+            circuit.cx(0, 1)
+        circuit.cx(0, 1)
+    assert extract_circuit_metrics(circuit)["two_qubit_ops"] == 4
+
+
+def test_conditional_continue_can_bypass_a_later_break():
+    circuit = QuantumCircuit(2, 1)
+    with circuit.for_loop(range(3)):
+        circuit.cx(0, 1)
+        with circuit.if_test((circuit.clbits[0], 0)):
+            circuit.continue_loop()
+        circuit.break_loop()
+
+    assert extract_circuit_metrics(circuit)["two_qubit_ops"] == 3
+
+
 def test_compile_time_covers_layout_and_suppression(monkeypatch):
     device = GenericBackendV2(2, seed=0)
     circuit = QuantumCircuit(1, 1)
@@ -125,6 +251,49 @@ def test_backend_resolvers_reject_invalid_specs(resolver, spec):
         resolver(spec)
 
 
+@pytest.mark.parametrize(
+    "spec, message",
+    [
+        ("aer:from_backend", "requires a nested backend spec"),
+        ("aer:unknown", "Unknown aer backend mode"),
+    ],
+)
+def test_aer_validates_the_spec_without_the_optional_package(
+    monkeypatch, spec, message
+):
+    monkeypatch.setitem(sys.modules, "qiskit_aer", None)
+    with pytest.raises(QBalanceError, match=message):
+        aer.resolve(spec)
+
+
+def test_aer_explains_incompatible_nested_backend(monkeypatch):
+    class AerSimulator:
+        @staticmethod
+        def from_backend(backend):
+            raise TypeError("unsupported backend")
+
+    monkeypatch.setitem(
+        sys.modules, "qiskit_aer", SimpleNamespace(AerSimulator=AerSimulator)
+    )
+    monkeypatch.setattr(aer, "resolve_backend", lambda spec: object())
+    with pytest.raises(QBalanceError, match="fake:generic:2.*unsupported backend"):
+        aer.resolve("aer:from_backend:fake:generic:2")
+
+
+def test_ibm_backend_discovery_skips_non_backend_classes(monkeypatch):
+    class FakeProviderForBackendV2:
+        def __init__(self):
+            pytest.fail("the provider container must not be instantiated")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "qiskit_ibm_runtime.fake_provider",
+        SimpleNamespace(FakeProviderForBackendV2=FakeProviderForBackendV2),
+    )
+    with pytest.raises(QBalanceError, match="Unknown IBM fake backend"):
+        fake.resolve("fake:ibm:FakeProviderForBackendV2")
+
+
 def test_control_flow_depth_waits_for_ordered_classical_expressions():
     qc = QuantumCircuit(2, 2)
     qc.x(0)
@@ -152,6 +321,65 @@ def test_layout_for_single_qubit_circuit_can_choose_an_isolated_qubit():
     assert layout[circuit.qubits[0]] == 25
 
 
+@pytest.mark.parametrize("interaction", [False, True])
+def test_noise_aware_layout_places_measurements_on_readout_capable_qubits(interaction):
+    target = Target(num_qubits=2)
+    properties = InstructionProperties(error=0.05)
+    target.add_instruction(XGate(), {(0,): properties, (1,): properties})
+    target.add_instruction(CXGate(), {(0, 1): properties, (1, 0): properties})
+    target.add_instruction(Measure(), {(1,): properties})
+    circuit = QuantumCircuit(2 if interaction else 1, 1)
+    circuit.x(0)
+    if interaction:
+        circuit.cx(0, 1)
+    circuit.measure(0, 0)
+
+    compiled, _ = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(layout_method=pipeline.NOISE_AWARE_LAYOUT),
+    )
+    measured = next(
+        entry for entry in compiled.data if entry.operation.name == "measure"
+    )
+    assert compiled.find_bit(measured.qubits[0]).index == 1
+
+
+def test_noise_aware_layout_resolves_readout_requirements_inside_blocks():
+    target = Target(num_qubits=2)
+    target.add_instruction(Measure(), {(0,): InstructionProperties(error=0.05)})
+    circuit = QuantumCircuit(2, 1)
+    with circuit.for_loop(range(1)):
+        circuit.measure(1, 0)
+
+    layout = noise_aware_initial_layout(SimpleNamespace(target=target), circuit)
+    assert layout[circuit.qubits[1]] == 0
+    assert layout[circuit.qubits[0]] == 1
+
+
+def test_noise_aware_layout_reserves_the_remaining_readout_qubits():
+    target = Target(num_qubits=4)
+    target.add_instruction(
+        CXGate(),
+        {
+            pair: InstructionProperties(error=0.9 if min(pair) == 2 else 0.01)
+            for pair in ((0, 2), (2, 0), (0, 3), (3, 0), (2, 3), (3, 2))
+        },
+    )
+    target.add_instruction(
+        Measure(), {(q,): InstructionProperties(error=0.05) for q in (0, 1)}
+    )
+    circuit = QuantumCircuit(4, 2)
+    circuit.cx(0, 1)
+    circuit.measure([2, 3], [0, 1])
+
+    layout = noise_aware_initial_layout(SimpleNamespace(target=target), circuit)
+
+    physical = [layout[qubit] for qubit in circuit.qubits]
+    assert set(physical[:2]) == {2, 3}
+    assert set(physical[2:]) == {0, 1}
+
+
 def test_control_flow_depth_tracks_measurements_through_standalone_variables():
     circuit = QuantumCircuit(2, 1)
     condition = circuit.add_var("condition", False)
@@ -161,6 +389,19 @@ def test_control_flow_depth_tracks_measurements_through_standalone_variables():
     with circuit.if_test(condition):
         circuit.x(1)
     assert extract_circuit_metrics(circuit)["depth"] == 3.0
+
+
+def test_hop_cache_evicts_concurrent_compiles_safely():
+    graphs = [
+        [{other for other in (q - 1, q + 1) if 0 <= other < size} for q in range(size)]
+        for size in range(2, 30)
+    ]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        distances = list(pool.map(_hop_distances, graphs))
+
+    assert [matrix[0, -1] for matrix in distances] == list(range(1, 29))
+    assert all(not matrix.flags.writeable for matrix in distances)
+    assert _hop_distances(graphs[-1]) is _hop_distances(graphs[-1])
 
 
 def _measured_cx_chain():
@@ -189,6 +430,30 @@ def test_noise_aware_layout_finds_a_component_beyond_the_highest_ranked_starts()
     )
     assert set(compiled.layout.final_index_layout()) == {24, 25, 26, 27}
     assert metrics["two_qubit_ops"] == 3
+
+
+@pytest.mark.parametrize("forward_error", [1.0, None])
+def test_noise_aware_layout_uses_the_lower_error_native_gate_direction(forward_error):
+    target = Target(num_qubits=2)
+    target.add_instruction(
+        HGate(), {(q,): InstructionProperties(error=0.0) for q in range(2)}
+    )
+    errors = {(1, 0): InstructionProperties(error=0.01)}
+    if forward_error is not None:
+        errors[(0, 1)] = InstructionProperties(error=forward_error)
+    target.add_instruction(CXGate(), errors)
+    circuit = QuantumCircuit(2)
+    circuit.cx(0, 1)
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(optimization_level=0, layout_method=pipeline.NOISE_AWARE_LAYOUT),
+    )
+
+    assert metrics["estimated_error"] == pytest.approx(0.01)
+    assert metrics["two_qubit_ops"] == 1
+    assert Operator.from_circuit(compiled).equiv(Operator(circuit))
 
 
 def test_noise_aware_layout_defers_when_no_connected_calibrated_placement_fits():
@@ -249,3 +514,217 @@ def test_dd_uses_a_sequence_supported_on_one_qubit(idle_duration, expected_pulse
     assert compiled.count_ops()["x"] == 1 + expected_pulses
     assert metrics["dd_applied"] is bool(expected_pulses)
     assert metrics.get("dd_sequence_applied") == ("XX" if expected_pulses else None)
+
+
+def test_dd_skips_an_unrelated_qubit_without_pulse_durations():
+    target = Target(num_qubits=2, dt=1e-9)
+    pulse = InstructionProperties(duration=1e-9)
+    target.add_instruction(
+        XGate(), {(0,): pulse, (1,): InstructionProperties(error=0.01)}
+    )
+    target.add_instruction(CXGate(), {(0, 1): pulse})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None, (1,): None})
+    target.add_instruction(Measure(), {(0,): pulse, (1,): pulse})
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.delay(100, 0)
+    circuit.measure(range(2), range(2))
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(optimization_level=0, dynamical_decoupling=True, dd_sequence="XX"),
+    )
+
+    assert compiled.count_ops()["x"] == 3
+    assert metrics["dd_applied"] is True
+    assert metrics["dd_sequence_applied"] == "XX"
+
+
+def test_dd_preserves_native_wide_gates():
+    target = Target(num_qubits=3, dt=1e-9)
+    pulse = InstructionProperties(duration=1e-9)
+    target.add_instruction(XGate(), {(q,): pulse for q in range(3)})
+    target.add_instruction(CCXGate(), {(0, 1, 2): pulse})
+    target.add_instruction(Delay(Parameter("duration")), {(q,): None for q in range(3)})
+    target.add_instruction(Measure(), {(q,): pulse for q in range(3)})
+    circuit = QuantumCircuit(3, 3)
+    circuit.x(0)
+    circuit.delay(100, 0)
+    circuit.ccx(0, 1, 2)
+    circuit.measure(range(3), range(3))
+
+    padded = build_dd_pass_manager(SimpleNamespace(target=target), "XX").run(circuit)
+
+    assert padded.count_ops()["ccx"] == 1
+    assert padded.count_ops()["x"] == 3
+
+
+def test_dd_aligns_an_idle_window_to_target_timing_constraints():
+    target = Target(num_qubits=2, dt=1e-9, pulse_alignment=16, acquire_alignment=16)
+    pulse = InstructionProperties(duration=16e-9)
+    target.add_instruction(XGate(), {(q,): pulse for q in range(2)})
+    target.add_instruction(CXGate(), {(0, 1): pulse})
+    target.add_instruction(Delay(Parameter("duration")), {(q,): None for q in range(2)})
+    target.add_instruction(Measure(), {(q,): pulse for q in range(2)})
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.delay(100, 0)
+    circuit.measure(range(2), range(2))
+
+    padded = build_dd_pass_manager(SimpleNamespace(target=target), "XX").run(circuit)
+
+    assert padded.count_ops()["x"] == 3
+    for start, entry in zip(padded.op_start_times, padded.data, strict=True):
+        if entry.operation.name in {"x", "measure"}:
+            assert start % 16 == 0
+        if entry.operation.name == "measure":
+            assert start >= 116
+
+
+def test_compile_handles_explicit_delays_on_a_target_with_timing_constraints():
+    target = Target(num_qubits=1, dt=1e-9, pulse_alignment=16, acquire_alignment=16)
+    pulse = InstructionProperties(duration=16e-9)
+    target.add_instruction(XGate(), {(0,): pulse})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    target.add_instruction(Measure(), {(0,): pulse})
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.delay(100, 0)
+    circuit.measure(0, 0)
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(optimization_level=0),
+        profile=True,
+    )
+
+    assert metrics["pass_profile"]["passes"]
+    start_times = getattr(compiled, "op_start_times", None)
+    if start_times is None:
+        # Older Qiskit versions keep the explicit delay without requesting
+        # rescheduling at the default compilation stage.
+        assert [
+            entry.operation.duration
+            for entry in compiled.data
+            if entry.operation.name == "delay"
+        ] == [100]
+        return
+    measurement_index = next(
+        index
+        for index, entry in enumerate(compiled.data)
+        if entry.operation.name == "measure"
+    )
+    measurement_start = start_times[measurement_index]
+    assert measurement_start >= 116
+    assert measurement_start % 16 == 0
+
+
+@pytest.mark.parametrize("y_duration, alignment", [(5e-9, 16), (5.2e-9, 1)])
+def test_dd_falls_back_when_a_pulse_duration_cannot_keep_the_schedule_aligned(
+    y_duration, alignment
+):
+    target = Target(
+        num_qubits=2, dt=1e-9, pulse_alignment=alignment, acquire_alignment=alignment
+    )
+    pulse = InstructionProperties(duration=16e-9)
+    target.add_instruction(XGate(), {(q,): pulse for q in range(2)})
+    target.add_instruction(
+        YGate(), {(q,): InstructionProperties(duration=y_duration) for q in range(2)}
+    )
+    target.add_instruction(CXGate(), {(0, 1): pulse})
+    target.add_instruction(Delay(Parameter("duration")), {(q,): None for q in range(2)})
+    target.add_instruction(Measure(), {(q,): pulse for q in range(2)})
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.delay(100, 0)
+    circuit.measure(range(2), range(2))
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(
+            optimization_level=0, dynamical_decoupling=True, dd_sequence="XY4"
+        ),
+    )
+
+    assert metrics["dd_applied"] is True
+    assert metrics["dd_sequence_applied"] == "XX"
+    assert compiled.count_ops()["x"] == 3
+    assert "y" not in compiled.count_ops()
+    for start, entry in zip(compiled.op_start_times, compiled.data, strict=True):
+        if entry.operation.name in {"x", "measure"}:
+            assert start % alignment == 0
+
+
+def _target_with_distinct_pulse_and_acquisition_alignments():
+    target = Target(num_qubits=2, dt=1e-9, pulse_alignment=16, acquire_alignment=32)
+    pulse = InstructionProperties(duration=16e-9)
+    target.add_instruction(XGate(), {(q,): pulse for q in range(2)})
+    target.add_instruction(CXGate(), {(0, 1): pulse})
+    target.add_instruction(Delay(Parameter("duration")), {(q,): None for q in range(2)})
+    target.add_instruction(Measure(), {(q,): pulse for q in range(2)})
+    return target
+
+
+def test_measurement_twirl_drops_stale_operation_start_times():
+    target = _target_with_distinct_pulse_and_acquisition_alignments()
+    circuit = QuantumCircuit(2, 1)
+    circuit.x(0)
+    circuit.delay(112, 0)
+    circuit.measure(0, 0)
+    scheduled = build_timing_pass_manager(target).run(circuit)
+    original_starts = scheduled.op_start_times.copy()
+
+    twirled, flips = apply_measurement_twirling(scheduled, seed=0)
+
+    assert flips == {0: 1}
+    assert len(twirled.data) == len(original_starts) + 1
+    assert getattr(twirled, "op_start_times", None) is None
+    assert scheduled.op_start_times == original_starts
+
+
+@pytest.mark.parametrize("dd", [False, True])
+def test_scheduled_measurement_twirls_respect_acquisition_alignment(monkeypatch, dd):
+    target = _target_with_distinct_pulse_and_acquisition_alignments()
+    circuit = QuantumCircuit(2, 1)
+    circuit.x(0)
+    circuit.delay(112, 0)
+    circuit.measure(0, 0)
+
+    # Explicitly start with a valid schedule on every supported Qiskit version.
+    generate = pipeline._generate_pm
+
+    def scheduled(backend, spec, initial_layout=None, **kwargs):
+        return generate(backend, spec, initial_layout, scheduling_method="alap")
+
+    monkeypatch.setattr(pipeline, "_generate_pm", scheduled)
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(
+            optimization_level=0,
+            measurement_twirling=True,
+            seed_suppression=0,
+            dynamical_decoupling=dd,
+        ),
+    )
+
+    assert metrics["measurement_flip_map"] == {0: 1}
+    assert metrics["dd_applied"] is dd
+    assert compiled.layout is not None
+    for entry, start in zip(compiled.data, compiled.op_start_times, strict=True):
+        if entry.operation.name == "measure":
+            assert start >= 144
+            assert start % 32 == 0
+        elif entry.operation.name == "x":
+            assert start % 16 == 0
+
+
+def test_public_pauli_twirling_validates_qiskits_seed_range():
+    circuit = QuantumCircuit(2)
+    circuit.cx(0, 1)
+    with pytest.raises(ValueError, match="seed must be at most"):
+        apply_pauli_twirling(circuit, seed=2**64)
+    assert len(apply_pauli_twirling(circuit, seed=2**64 - 1)) == 1

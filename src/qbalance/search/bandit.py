@@ -168,17 +168,25 @@ class BanditSearcher:
 
     def _draw_weights(self, z: np.ndarray) -> np.ndarray:
         """Draw posterior weights, scaled when necessary to rank candidates."""
-        try:
-            with np.errstate(over="raise", invalid="raise"):
-                mean, precision = self._posterior()
-                largest_diagonal = float(np.max(np.diag(precision)))
-                if largest_diagonal * _MIN_RELATIVE_PRIOR < self.alpha:
-                    # If precision = L L.T, solve(L.T, z) has covariance
-                    # precision^-1 without explicitly inverting the matrix.
-                    chol = np.linalg.cholesky(precision)
-                    return mean + np.linalg.solve(chol.T, z)
-        except (FloatingPointError, np.linalg.LinAlgError):
-            pass
+        if not self._X:
+            return z  # A positive common scale of the prior cannot affect the rank.
+
+        # A solve can silently overflow on subnormal precision coefficients,
+        # even when the matrix is well-conditioned relative to its scale.
+        if self.alpha >= np.finfo(float).tiny:
+            try:
+                with np.errstate(over="raise", invalid="raise"):
+                    mean, precision = self._posterior()
+                    largest_diagonal = float(np.max(np.diag(precision)))
+                    if largest_diagonal * _MIN_RELATIVE_PRIOR < self.alpha:
+                        # If precision = L L.T, solve(L.T, z) has covariance
+                        # precision^-1 without explicitly inverting the matrix.
+                        chol = np.linalg.cholesky(precision)
+                        weights = mean + np.linalg.solve(chol.T, z)
+                        if np.all(np.isfinite(weights)):
+                            return weights
+            except (FloatingPointError, np.linalg.LinAlgError):
+                pass
 
         # In the right-singular basis the likelihood only contributes to
         # observed directions. The other directions retain the original prior

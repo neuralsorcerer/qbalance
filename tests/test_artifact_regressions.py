@@ -80,6 +80,35 @@ def test_workload_publishes_an_archive_with_a_long_name(tmp_path, long_destinati
     assert list(tmp_path.iterdir()) == [destination]
 
 
+@pytest.mark.parametrize("kind", ["dataset", "workload", "archive", "directory"])
+def test_artifact_overwrite_requires_a_boolean(tmp_path, kind):
+    from qbalance.utils import replacing_directory
+    from qbalance.workflow.workload import BalancedWorkload
+
+    source = save_dataset(tmp_path / "source", [])
+    balanced = BalancedWorkload(source, "fake:generic:2", {})
+    destination = tmp_path / "existing"
+    if kind == "archive":
+        original = destination
+    else:
+        destination.mkdir()
+        original = destination / "original"
+    original.write_bytes(b"keep this output")
+
+    with pytest.raises(ValueError, match="overwrite must be a boolean"):
+        if kind == "dataset":
+            save_dataset(destination, [QuantumCircuit(1)], overwrite="false")
+        elif kind == "workload":
+            balanced.save(destination, overwrite="false")
+        elif kind == "archive":
+            balanced.to_download(destination, overwrite="false")
+        else:
+            with replacing_directory(destination, overwrite="false"):
+                pass
+
+    assert original.read_bytes() == b"keep this output"
+
+
 def test_failed_cache_update_keeps_previous_circuit_and_metadata(tmp_path):
     entry = get_entry("a" * 64, tmp_path)
     save_compiled(entry, QuantumCircuit(1, name="old"), {"source": "old"})
@@ -89,6 +118,62 @@ def test_failed_cache_update_keeps_previous_circuit_and_metadata(tmp_path):
 
     circuit, meta = load_compiled(entry)
     assert circuit.name == meta["source"] == "old"
+
+
+def _numeric_metrics():
+    return {
+        "depth": np.int64(3),
+        "estimated_error": np.float32(0.125),
+        "available": np.bool_(True),
+        "samples": (np.float32(float("nan")), np.float32(float("inf"))),
+    }
+
+
+def _reject_json_constant(token):
+    pytest.fail(f"unexpected non-JSON number {token}")
+
+
+def test_dump_json_writes_strict_json_for_diagnostic_values(tmp_path):
+    from qbalance.utils import dump_json
+
+    path = tmp_path / "summary.json"
+    dump_json(path, {"values": [float("nan"), float("inf"), np.float32(0.125)]})
+
+    raw = path.read_text(encoding="utf-8")
+    assert json.loads(raw, parse_constant=_reject_json_constant) == {
+        "values": [None, None, 0.125]
+    }
+
+
+def test_compiled_cache_persists_numpy_metrics_as_strict_json(tmp_path):
+    entry = get_entry("d" * 64, tmp_path)
+    save_compiled(entry, QuantumCircuit(1, name="circuit"), _numeric_metrics())
+
+    raw = (entry.dir / "meta.json").read_text(encoding="utf-8")
+    _, metadata = json.loads(raw, parse_constant=_reject_json_constant)
+    assert metadata == load_compiled(entry)[1]
+    assert metadata == {
+        "depth": 3,
+        "estimated_error": 0.125,
+        "available": True,
+        "samples": [None, None],
+    }
+    assert metadata["available"] is True
+
+
+@pytest.mark.parametrize("invalid_field", ["circuits", "metadata"])
+def test_invalid_cache_update_keeps_previous_entry(tmp_path, invalid_field):
+    entry = get_entry("b" * 64, tmp_path)
+    save_compiled(entry, QuantumCircuit(1, name="original"), {"depth": 1})
+    circuits = [] if invalid_field == "circuits" else QuantumCircuit(2)
+    metadata = [] if invalid_field == "metadata" else {"depth": 2}
+
+    with pytest.raises(ValueError, match=invalid_field):
+        save_compiled(entry, circuits, metadata)
+
+    circuit, metrics = load_compiled(entry)
+    assert circuit.name == "original"
+    assert metrics == {"depth": 1}
 
 
 def test_first_dataset_writer_wins_without_overwrite(tmp_path, monkeypatch):
@@ -293,3 +378,199 @@ def test_save_uses_filesystem_parent_after_directory_symlink(tmp_path):
 
     atomic_write_bytes(parent / "data" / "value", b"saved")
     assert (expected_parent / "data" / "value").read_bytes() == b"saved"
+
+
+@pytest.mark.parametrize("intermediate_link", [False, True])
+def test_workload_save_preserves_linked_artifacts_outside_the_active_split(
+    tmp_path, intermediate_link
+):
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow.workload import BalancedWorkload
+
+    dataset = save_dataset(
+        tmp_path / "dataset", [QuantumCircuit(1, name=name) for name in ("a", "b")]
+    )
+    train, test = dataset.split(frac_train=0.5)
+    destination = tmp_path / "existing-output"
+    destination.mkdir()
+    source_artifact = dataset.root / test.records[0].artifact
+    linked_artifact = destination / source_artifact.name
+    original = source_artifact.read_bytes()
+    source_artifact.unlink()
+    try:
+        if intermediate_link:
+            stored_artifact = tmp_path / "stored.qpy"
+            stored_artifact.write_bytes(original)
+            linked_artifact.symlink_to(stored_artifact)
+        else:
+            linked_artifact.write_bytes(original)
+        source_artifact.symlink_to(linked_artifact)
+    except (NotImplementedError, OSError):
+        pytest.skip("file symlinks unavailable")
+
+    selections = {
+        name: Strategy(StrategySpec(), {"depth": 0}) for name in train.names()
+    }
+    balanced = BalancedWorkload(train, "fake:generic:2", selections)
+    with pytest.raises(ValueError, match="source dataset"):
+        balanced.save(destination, overwrite=True)
+
+    assert linked_artifact.read_bytes() == source_artifact.read_bytes() == original
+
+
+def test_workload_save_preserves_links_in_the_source_directory_path(tmp_path):
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow.workload import BalancedWorkload
+
+    source = save_dataset(tmp_path / "dataset", [QuantumCircuit(1, name="circuit")])
+    destination = tmp_path / "output"
+    destination.mkdir()
+    bridge = destination / "source"
+    dataset_alias = tmp_path / "alias"
+    try:
+        bridge.symlink_to(source.root, target_is_directory=True)
+        dataset_alias.symlink_to(bridge, target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip("directory symlinks unavailable")
+
+    dataset = load_dataset(dataset_alias)
+    balanced = BalancedWorkload(
+        dataset, "fake:generic:2", {"circuit": Strategy(StrategySpec(), {"depth": 0})}
+    )
+    with pytest.raises(ValueError, match="source dataset"):
+        balanced.save(destination, overwrite=True)
+
+    assert load_dataset(dataset_alias).load_circuits()[0].name == "circuit"
+
+
+def test_workload_zip_rejects_a_source_dataset_directory_link(tmp_path):
+    from qbalance.workflow.workload import BalancedWorkload
+
+    source = save_dataset(tmp_path / "dataset", [])
+    destination = tmp_path / "output.zip"
+    try:
+        destination.symlink_to(source.root, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlinks unavailable")
+
+    dataset = load_dataset(destination)
+    balanced = BalancedWorkload(dataset, "fake:generic:2", {})
+    with pytest.raises(IsADirectoryError, match="directory"):
+        balanced.to_download(destination, overwrite=True)
+
+    assert destination.is_symlink()
+    assert load_dataset(destination).names() == []
+
+
+def test_balanced_workload_round_trip_restores_measurement_flip_indices(tmp_path):
+    from qbalance.strategies import StrategySpec
+    from qbalance.workflow.workload import Workload, load_balanced_workload
+
+    circuit = QuantumCircuit(2, 2, name="bell")
+    circuit.h(0)
+    circuit.cx(0, 1)
+    circuit.measure([0, 1], [0, 1])
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    workload = Workload.from_dataset(dataset).set_target("fake:generic:2")
+    balanced = workload.adjust(
+        strategies=[StrategySpec(measurement_twirling=True, num_twirls=4)],
+        cache_root=tmp_path / "cache",
+    )
+    destination = tmp_path / "output"
+    balanced.save(destination)
+    reloaded = load_balanced_workload(destination)
+
+    original = balanced.selections["bell"].metrics
+    restored = reloaded.selections["bell"].metrics
+    assert original["measurement_flip_map"]
+    assert restored["measurement_flip_map"] == original["measurement_flip_map"]
+    assert restored["measurement_flip_maps"] == original["measurement_flip_maps"]
+    assert reloaded.evaluation_history == balanced.evaluation_history
+
+
+def test_load_balanced_workload_names_an_unreadable_dataset(tmp_path):
+    from qbalance.dataset import DATASET_INDEX
+    from qbalance.workflow.workload import BalancedWorkload, load_balanced_workload
+
+    dataset = save_dataset(tmp_path / "dataset", [])
+    destination = tmp_path / "output"
+    BalancedWorkload(dataset, "fake:generic:2", {}).save(destination)
+    (destination / "dataset" / DATASET_INDEX).unlink()
+
+    with pytest.raises(ValueError, match="Could not read balanced workload dataset"):
+        load_balanced_workload(destination)
+
+
+def test_balanced_workload_persists_numpy_metrics_as_strict_json(tmp_path):
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow.workload import BalancedWorkload, load_balanced_workload
+
+    dataset = save_dataset(tmp_path / "dataset", [QuantumCircuit(1, name="circuit")])
+    strategy = Strategy(StrategySpec(), _numeric_metrics())
+    workload = BalancedWorkload(dataset, "fake:generic:2", {"circuit": strategy})
+    destination = tmp_path / "output"
+    workload.save(destination)
+
+    raw = (destination / "results.json").read_text(encoding="utf-8")
+    results = json.loads(raw, parse_constant=_reject_json_constant)
+    restored = load_balanced_workload(destination).selections["circuit"].metrics
+    assert results["selections"]["circuit"]["metrics"] == restored
+    assert restored == {
+        "depth": 3,
+        "estimated_error": 0.125,
+        "available": True,
+        "samples": [None, None],
+    }
+    assert restored["available"] is True
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16", "utf-32"])
+def test_balanced_workload_loads_bom_tagged_json_files(tmp_path, encoding):
+    from qbalance.dataset import DATASET_INDEX
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow.workload import BalancedWorkload, load_balanced_workload
+
+    dataset = save_dataset(tmp_path / "dataset", [QuantumCircuit(1, name="čircuit")])
+    strategy = Strategy(StrategySpec(), {"depth": 1})
+    workload = BalancedWorkload(dataset, "fake:generic:2", {"čircuit": strategy})
+    destination = tmp_path / "output"
+    workload.save(destination)
+
+    for path in (destination / "results.json", destination / "dataset" / DATASET_INDEX):
+        contents = json.dumps(
+            json.loads(path.read_text(encoding="utf-8")), ensure_ascii=False
+        )
+        path.write_text(contents, encoding=encoding)
+
+    restored = load_balanced_workload(destination)
+    assert restored.selections == workload.selections
+    assert restored.dataset.load_circuits()[0].name == "čircuit"
+
+
+def test_builtin_dataset_keeps_the_first_successful_publication(tmp_path, monkeypatch):
+    from qbalance import builtin_data
+
+    monkeypatch.setattr(builtin_data, "user_data_dir", lambda _: str(tmp_path))
+
+    def save_after_another_writer(root, circuits, *, overwrite):
+        save_dataset(root, circuits, [{"first_writer": True} for _ in circuits])
+        return save_dataset(root, circuits, overwrite=overwrite)
+
+    monkeypatch.setattr(builtin_data, "save_dataset", save_after_another_writer)
+    dataset = load_dataset(builtin_data.get_builtin_dataset_dir("tiny"))
+
+    assert dataset.names() == ["bell", "ghz3", "qft4"]
+    assert all(record.metadata == {"first_writer": True} for record in dataset.records)
+
+
+def test_builtin_dataset_repairs_incomplete_materialization(tmp_path, monkeypatch):
+    from qbalance import builtin_data
+
+    monkeypatch.setattr(builtin_data, "user_data_dir", lambda _: str(tmp_path))
+    incomplete = tmp_path / "datasets" / "tiny"
+    incomplete.mkdir(parents=True)
+    (incomplete / "interrupted.qpy").write_bytes(b"incomplete")
+
+    assert builtin_data.get_builtin_dataset_dir("tiny") == incomplete
+    assert load_dataset(incomplete).names() == ["bell", "ghz3", "qft4"]
+    assert not (incomplete / "interrupted.qpy").exists()

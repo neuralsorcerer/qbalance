@@ -804,6 +804,22 @@ def test_parity_expectation_value_matches_the_zne_observable():
         zne.parity_expectation_value({})
 
 
+@pytest.mark.parametrize(
+    "weights, expected",
+    [({"00": 1e308, "11": 1e308}, 1.0), ({"00": 1e308, "01": 1e308}, 0.0)],
+)
+def test_parity_expectation_uses_finite_ratio_when_weight_sum_overflows(
+    weights, expected
+):
+    assert zne.parity_expectation_value(weights) == expected
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("nan")])
+def test_parity_expectation_rejects_nonfinite_weights(value):
+    with pytest.raises(ValueError, match="weights must be finite"):
+        zne.parity_expectation_value({"0": value})
+
+
 def test_mthree_on_a_generic_backend_is_reproducible_for_a_seed():
     """The calibration simulator qbalance creates takes the run's seed."""
     pytest.importorskip("mthree")

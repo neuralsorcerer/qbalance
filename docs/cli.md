@@ -2,7 +2,9 @@
 
 All commands are available through either the installed `qbalance` console script or `python -m qbalance`.
 
-Errors in the input or environment (a missing dataset or strategy file, an unknown backend, an invalid option or strategy, a circuit with no feasible candidate, a circuit `compile` cannot compile for the backend) are reported as a single `Error: ...` line with exit status 1; invalid command-line values exit with status 2. `adjust`, `compile`, and `dataset` check `--out` before compiling or writing anything: an existing output needs `--overwrite`, an output path that is a file is refused, and so is an output that contains the source dataset.
+Errors in the input or environment (a missing dataset or strategy file, an unknown backend, an invalid option or strategy, a circuit with no feasible candidate, a circuit `compile` cannot compile for the backend) are reported as a single `Error: ...` line with exit status 1. Invalid command-line values exit with status 2. `adjust`, `compile`, and `dataset` check `--out` before compiling or writing anything. An existing output directory needs `--overwrite`. An output that is a file or contains the source dataset or one of its artifacts is refused.
+
+JSON input files can use UTF-8, UTF-16, or UTF-32, including files with a byte order mark. qbalance writes JSON in UTF-8.
 
 ## `dataset`
 
@@ -55,7 +57,7 @@ Options:
 - `--execute`: execute compiled circuits and collect counts.
 - `--shots INTEGER`: execution shots; must be a positive integer.
 - `--seed INTEGER`: non-negative seed for the candidate shuffle, bandit search, and execution (simulator and M3 calibration). With the default objective, candidates that compile identically are ordered by wall-clock compile time, so pass an `--objective` without `compile_time_s` when selections must repeat exactly across cold-cache runs.
-- `--cache-root PATH`: compiled-circuit cache directory; omit to use the platform cache.
+- `--cache-root PATH`: compiled-circuit cache directory. Omit to use the platform cache. Keep the cache and any links used to reach it outside the output directory so replacing `--out` preserves the cache path.
 - `--profile`: record pass-level transpiler profiling where supported.
 - `--no-regression`: never select a candidate that scores worse than the baseline on the objective terms both report (the baseline runs no mitigation, so mitigation-derived terms are not compared). A regressing top candidate is replaced by the best-ranked one that does not regress, and the baseline strategy is kept only when every candidate regresses; equal scores and incomparable baselines do not trigger fallback.
 - `--overwrite`: replace the output directory.
@@ -98,8 +100,8 @@ Each backend gets a table with one row per strategy: mean depth, two-qubit opera
 
 Options:
 
-- `--out, -o PATH`: report output directory, created if missing; an existing `report.md` (and `report.html`) in it is replaced.
-- `--html`: also render HTML output. This requires the report extra dependencies.
+- `--out, -o PATH`: report output directory, created if missing. Existing report files are replaced. The command checks each requested destination before writing. It rejects a destination that is a directory or would overwrite the input matrix.
+- `--html`: also render HTML output. This requires the `report` extra. Both formats use the same matrix data and must render successfully before either output file is written.
 
 ## `plugins`
 
@@ -140,4 +142,4 @@ Options:
 - `--meas-twirl`: twirl the terminal measurements.
 - `--overwrite`: replace a previous output directory.
 
-The command writes compiled QPY artifacts when Qiskit QPY support is available and always writes `meta.json` with compile metrics per record and, under `artifacts`, the compiled file each record was written to. With `--pauli-twirling` or `--meas-twirl`, each artifact holds all `--num-twirls` instances (load them with `qpy.load`, which returns a list), and `meta.json` records one entry of `measurement_flip_maps` per instance, in the same order. Each compiled artifact is named after its source artifact's stem (`bell.qpy` -> `compiled/bell.qpy`); stems that collide, including case-only differences, get a `_N` suffix. `--overwrite` replaces a previous output directory but refuses an `--out` that is, or contains, the source dataset. The output is written beside `--out` and moved into place once every circuit has compiled, so a failing circuit leaves a previous output intact.
+The command writes compiled QPY artifacts when Qiskit QPY support is available and always writes `meta.json` with compile metrics per record and, under `artifacts`, the compiled file each record was written to. With `--pauli-twirling` or `--meas-twirl`, each artifact holds all `--num-twirls` instances (load them with `qpy.load`, which returns a list), and `meta.json` records one entry of `measurement_flip_maps` per instance, in the same order. Each compiled artifact is named after its source artifact's stem (`bell.qpy` -> `compiled/bell.qpy`). Stems that collide, including case-only differences, get a `_N` suffix. Names that exceed the filesystem limit are shortened. `--overwrite` replaces a previous output directory after all circuits compile. The command refuses to replace a directory that holds the source dataset or a linked source artifact.

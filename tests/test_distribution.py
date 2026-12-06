@@ -19,11 +19,107 @@ def test_metrics_zero_for_identical():
     assert cvm_1d(x, x) == 0.0
 
 
+@pytest.mark.parametrize(
+    "temporal",
+    [
+        np.array(["2026-12-06"], dtype="datetime64[D]"),
+        np.array([1], dtype="timedelta64[D]"),
+        np.array([np.timedelta64(1, "ns")], dtype=object),
+    ],
+)
+def test_temporal_samples_and_weights_require_explicit_numeric_conversion(temporal):
+    with pytest.raises(ValueError, match="Input samples"):
+        distribution.weighted_cdf(temporal)
+    with pytest.raises(ValueError, match="Weights"):
+        distribution.weighted_cdf([0], temporal)
+
+
+@pytest.mark.parametrize("dtype", [np.longdouble, object])
+def test_wider_nonzero_inputs_cannot_silently_become_zero(dtype):
+    too_small = np.finfo(np.longdouble).smallest_subnormal
+    if too_small >= np.finfo(float).smallest_subnormal:
+        pytest.skip("longdouble has the same minimum nonzero value as float")
+    tiny_values = np.array([too_small, 2 * too_small], dtype=dtype)
+    with pytest.raises(ValueError, match="Input samples"):
+        distribution.weighted_cdf(tiny_values)
+    with pytest.raises(ValueError, match="Weights"):
+        distribution.weighted_cdf([0, 1], tiny_values)
+    with pytest.raises(ValueError, match="Weights"):
+        emd_1d([0, 1e308], [1e308], tiny_values)
+
+
+@pytest.mark.parametrize("tiny", ["1e-400", b"-1e-400"])
+def test_nonzero_numeric_text_cannot_silently_become_zero(tiny):
+    with pytest.raises(ValueError, match="Input samples"):
+        distribution.weighted_cdf([tiny])
+    with pytest.raises(ValueError, match="Weights"):
+        distribution.weighted_cdf([0], [tiny])
+    _, cdf = distribution.weighted_cdf([0, 1], ["0e-400", "1"])
+    assert cdf.tolist() == [0.0, 1.0]
+
+
+def test_large_integer_support_keeps_distinct_adjacent_coordinates():
+    base = 2**53
+    samples = np.array([base + 1, base], dtype=np.int64)
+    support, cdf = distribution.weighted_cdf(samples, [3, 1])
+    assert support.tolist() == [base, base + 1]
+    assert cdf.tolist() == [0.25, 1.0]
+    assert emd_1d([base + 1], [base]) == 1.0
+
+
+def test_large_integer_weights_are_normalized_before_rounding():
+    base = 2**53
+    weights = np.array([base - 5, base + 3], dtype=np.uint64)
+    _, cdf = distribution.weighted_cdf([0, 1], weights)
+    assert cdf.tolist() == [(base - 5) / (2 * base - 2), 1.0]
+
+
+def test_distances_keep_differences_from_large_adjacent_integer_weights():
+    base = 2**53
+    denominator = 2 * (2 * base + 1)
+    first, second = [base, base + 1], [base, base]
+    assert emd_1d([0, 1], [0, 1], first, second) == 1 / denominator
+    assert ks_1d([0, 1], [0, 1], first, second) == 1 / denominator
+    assert cvm_1d([0, 1], [0, 1], first, second) == 1 / denominator**2
+
+
+@pytest.mark.parametrize("underflow", ["raise", "warn"])
+def test_normalization_handles_expected_underflow_with_strict_numpy(underflow):
+    with np.errstate(under=underflow):
+        _, cdf = distribution.weighted_cdf([0, 1], [1e-200, 1e200])
+        distance = emd_1d([-1e300, 0], [0], [1e-200, 1e200])
+        ks = ks_1d([0, 1, 2], [0, 1, 2], [3e-308, 1, 1], [4e-308, 1, 1])
+
+    assert cdf.tolist() == [0.0, 1.0]
+    assert distance == pytest.approx(1e-100, rel=1e-12, abs=0.0)
+    assert ks == pytest.approx(5e-309, rel=1e-12, abs=0.0)
+
+
+@pytest.mark.parametrize(
+    ("distance", "expected"), [(emd_1d, 0.5), (cvm_1d, 0.25), (ks_1d, 0.5)]
+)
+def test_mixed_samples_preserve_integer_coordinates_before_float_coercion(
+    distance, expected
+):
+    base = 2**53
+    sample = (value for value in [float(base), base + 1])
+    assert distance(sample, np.array([base + 1], dtype=np.uint64)) == expected
+
+
 @pytest.mark.parametrize("distance", [emd_1d, cvm_1d, ks_1d])
 def test_unweighted_distance_is_zero_for_replicated_samples(distance):
     sample = [0.0, 1e300, 2e300]
     assert distance(sample, sample * 13) == 0.0
     assert distance(sample, [0.0, 1e300, 3e300] * 13) > 0.0
+
+
+@pytest.mark.parametrize("weight", [1.0, 0.0, -1.0])
+def test_uniform_weights_give_the_exact_unweighted_cdf(weight):
+    samples = [0, 1, 2] * 6
+    unweighted = distribution.weighted_cdf(samples)
+    weighted = distribution.weighted_cdf(samples, [weight] * len(samples))
+    np.testing.assert_array_equal(weighted[0], unweighted[0])
+    np.testing.assert_array_equal(weighted[1], unweighted[1])
 
 
 @pytest.mark.parametrize("input_name", ["Input samples", "Weights"])

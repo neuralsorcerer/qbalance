@@ -46,6 +46,12 @@ def resolve(spec: str) -> Any:
     ):
         raise QBalanceError(f"Invalid aer backend spec: {spec!r}")
 
+    mode = parts[1]
+    if mode not in {"simulator", "from_backend"}:
+        raise QBalanceError(f"Unknown aer backend mode: {mode!r}")
+    if mode == "from_backend" and len(parts) < 3:
+        raise QBalanceError("aer:from_backend requires a nested backend spec")
+
     try:
         from qiskit_aer import AerSimulator
     except Exception as e:  # pragma: no cover
@@ -53,15 +59,14 @@ def resolve(spec: str) -> Any:
             "qiskit-aer is required for aer backends (install qbalance[aer])"
         ) from e
 
-    mode = parts[1]
     if mode == "simulator":
         return AerSimulator()
 
-    if mode == "from_backend":
-        if len(parts) < 3:
-            raise QBalanceError("aer:from_backend requires a nested backend spec")
-        nested = ":".join(parts[2:])
-        backend = resolve_backend(nested)
+    nested = ":".join(parts[2:])
+    backend = resolve_backend(nested)
+    try:
         return AerSimulator.from_backend(backend)
-
-    raise QBalanceError(f"Unknown aer backend mode: {mode!r}")
+    except Exception as e:
+        raise QBalanceError(
+            f"Could not build an Aer simulator from {nested!r}: {e}"
+        ) from e

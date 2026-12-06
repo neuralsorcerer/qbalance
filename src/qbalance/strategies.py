@@ -14,6 +14,8 @@ from typing import Any, Dict, Iterable, Mapping, Optional
 import numpy as np
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from qbalance.utils import QISKIT_MAX_SEED, load_json
+
 # Dynamical-decoupling sequences qbalance knows how to build.
 _DD_SEQUENCES = frozenset({"XY4", "XX", "YY"})
 
@@ -97,6 +99,14 @@ class StrategySpec(BaseModel):
             seed_value = getattr(self, seed_field)
             if seed_value is not None and seed_value < 0:
                 raise ValueError(f"{seed_field} must be a non-negative integer or None")
+            if (
+                seed_value is not None
+                and seed_value > QISKIT_MAX_SEED
+                and (seed_field == "seed_transpiler" or self.pauli_twirling)
+            ):
+                raise ValueError(
+                    f"{seed_field} must be at most {QISKIT_MAX_SEED} when used by Qiskit"
+                )
 
         if isinstance(self.num_twirls, bool) or self.num_twirls < 1:
             raise ValueError("num_twirls must be an integer >= 1")
@@ -182,8 +192,8 @@ def load_strategy_specs(path: Path | str) -> list[StrategySpec]:
 
     source = Path(path)
     try:
-        payload = json.loads(source.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        payload = load_json(source)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ValueError(f"Invalid strategy JSON in {source}: {exc}") from exc
     except OSError as exc:
         raise ValueError(f"Could not read strategy JSON from {source}: {exc}") from exc

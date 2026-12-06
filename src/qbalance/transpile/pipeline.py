@@ -23,6 +23,7 @@ from qbalance.transpile.suppression import (
     apply_measurement_twirling,
     apply_pauli_twirling,
     build_dd_pass_manager,
+    build_timing_pass_manager,
     dd_sequence_label,
     resolve_dd_sequence,
     run_dd_pass_manager,
@@ -54,8 +55,10 @@ def _count_two_qubit_ops(circuit: Any) -> int:
     return two_qubit_operation_count(circuit)
 
 
-def _backend_basis_gates(backend: Any, target: Any) -> list[str] | None:
-    """Return backend basis gates for Qiskit stage generators when available."""
+def _backend_basis_gates(
+    backend: Any, target: Any, *, strict: bool = False
+) -> list[str] | None:
+    """Return backend basis gates, propagating lookup failures in strict mode."""
     if target is not None:
         raw_names = getattr(target, "operation_names", None)
         if callable(raw_names):
@@ -68,6 +71,8 @@ def _backend_basis_gates(backend: Any, target: Any) -> list[str] | None:
         try:
             raw_basis = getattr(configuration(), "basis_gates", None)
         except Exception:
+            if strict:
+                raise
             raw_basis = None
         if raw_basis:
             names = sorted(str(name) for name in raw_basis if str(name).strip())
@@ -181,7 +186,13 @@ def _generate_stage_pm(backend: Any, spec: StrategySpec, initial_layout: Any = N
     return pm
 
 
-def _generate_pm(backend: Any, spec: StrategySpec, initial_layout: Any = None):
+def _generate_pm(
+    backend: Any,
+    spec: StrategySpec,
+    initial_layout: Any = None,
+    *,
+    scheduling_method: str | None = None,
+):
     """Build the compilation pass manager for one strategy.
 
     Qiskit's preset pass manager is what actually honors ``optimization_level``,
@@ -195,6 +206,8 @@ def _generate_pm(backend: Any, spec: StrategySpec, initial_layout: Any = None):
         spec: Strategy/backend specification controlling compilation behavior.
         initial_layout (default: None): Explicit initial layout, used for the
             ``qbalance_noise_aware`` layout method.
+        scheduling_method (default: None): Explicit scheduler used when
+            target timing constraints require a schedule.
 
     Returns:
         Pass manager that compiles a circuit for ``backend`` under ``spec``.
@@ -221,6 +234,7 @@ def _generate_pm(backend: Any, spec: StrategySpec, initial_layout: Any = None):
             layout_method=_preset_layout_method(spec),
             routing_method=spec.routing_method,
             translation_method=spec.translation_method,
+            scheduling_method=scheduling_method,
             seed_transpiler=spec.seed_transpiler,
             initial_layout=initial_layout,
         )
@@ -269,6 +283,18 @@ def _translate_measurement_flips(circuit: Any, backend: Any) -> Any:
 
     translator = BasisTranslator(SessionEquivalenceLibrary, basis, target=target)
     return _restore_layout(PassManager(translator).run(circuit), circuit)
+
+
+def _needs_timing_rebuild(circuit: Any, target: Any) -> bool:
+    """Check that start times survived suppression and acquisition is aligned."""
+    starts = getattr(circuit, "op_start_times", None)
+    if starts is None or len(starts) != len(circuit.data):
+        return True
+    acquire_alignment = getattr(target, "acquire_alignment", 1)
+    return any(
+        entry.operation.name in {"measure", "reset"} and start % acquire_alignment
+        for entry, start in zip(circuit.data, starts, strict=True)
+    )
 
 
 def _instance_seed(seed: Any, index: int) -> Any:
@@ -362,9 +388,27 @@ def compile_ensemble(
     pm = _generate_pm(backend, spec, initial_layout=initial_layout)
 
     cb = make_callback(profile_report) if profile else None
-    compiled = pm.run(circuit, callback=cb) if cb is not None else pm.run(circuit)
+    run_options = {} if cb is None else {"callback": cb}
+    try:
+        compiled = pm.run(circuit, **run_options)
+    except Exception as exc:
+        message = str(exc)
+        if "is not scheduled" not in message or "ConstrainedReschedule" not in message:
+            raise
+        from qiskit.transpiler.exceptions import TranspilerError
+
+        if not isinstance(exc, TranspilerError):
+            raise
+        # Qiskit's default scheduling stage can request rescheduling for an
+        # explicit delay even though it never assigned instruction times.
+        pm = _generate_pm(
+            backend, spec, initial_layout=initial_layout, scheduling_method="alap"
+        )
+        profile_report.passes.clear()
+        compiled = pm.run(circuit, **run_options)
 
     target = getattr(backend, "target", None)
+    preserve_schedule = getattr(compiled, "op_start_times", None) is not None
     count = _twirl_instance_count(spec)
     instances: List[Any] = [compiled]
     if spec.pauli_twirling:
@@ -391,6 +435,7 @@ def compile_ensemble(
         instances = instances + [compiled] * (count - len(instances))
 
     dd_pm = None
+    timing_pm = None
     dd_sequence: List[Any] = []
     if spec.dynamical_decoupling:
         try:
@@ -426,6 +471,15 @@ def compile_ensemble(
             except Exception as e:
                 dd_applied = False
                 log.warning("DD insertion failed (continuing without DD): %s", e)
+
+        if (
+            preserve_schedule
+            and target is not None
+            and _needs_timing_rebuild(out, target)
+        ):
+            if timing_pm is None:
+                timing_pm = build_timing_pass_manager(target)
+            out = _restore_layout(timing_pm.run(out), out)
 
         finished.append(out)
         flip_maps.append(flip_map)

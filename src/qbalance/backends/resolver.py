@@ -20,16 +20,24 @@ BackendLike = Any
 def _load_backend_plugins() -> Dict[str, Callable[[str], BackendLike]]:
     """Return the resolver of every ``qbalance.backends`` entry point by name.
 
-    A plugin that fails to import is logged and skipped.
+    A plugin that fails to import or does not provide a callable is logged
+    and skipped.
     """
     eps = entry_points()
     group = eps.select(group="qbalance.backends")
     out: Dict[str, Callable[[str], BackendLike]] = {}
     for ep in group:
         try:
-            out[ep.name] = ep.load()
+            resolver = ep.load()
         except Exception as e:  # pragma: no cover
             log.warning("Failed to load backend plugin %s: %s", ep.name, e)
+            continue
+        if not callable(resolver):
+            log.warning(
+                "Failed to load backend plugin %s: expected a callable", ep.name
+            )
+            continue
+        out[ep.name] = resolver
     return out
 
 

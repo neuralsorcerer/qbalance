@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
@@ -40,8 +41,8 @@ class Objective:
     def __post_init__(self) -> None:
         """Copy ``weights`` and keep the usable ones for scoring.
 
-        A weight that is not a finite number is kept in ``weights`` but
-        ignored by :meth:`score`.
+        Zero and non-finite weights are kept in ``weights`` but do not
+        contribute to scoring or comparison.
         """
         copied_weights = dict(self.weights)
         object.__setattr__(self, "weights", MappingProxyType(copied_weights))
@@ -49,7 +50,7 @@ class Objective:
         valid_weights: list[tuple[str, float]] = []
         for key, weight in copied_weights.items():
             weight_f = finite_float_or_none(weight)
-            if weight_f is None:
+            if weight_f is None or weight_f == 0.0:
                 continue
             valid_weights.append((key, weight_f))
         object.__setattr__(self, "_valid_weights", tuple(valid_weights))
@@ -110,10 +111,11 @@ def load_objective(path: Path | str) -> Objective:
     source = Path(path)
     try:
         payload = json.loads(
-            source.read_text(encoding="utf-8"),
+            source.read_bytes(),
+            parse_float=Decimal,
             parse_constant=lambda constant: _raise_invalid_json_constant(constant),
         )
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError, InvalidOperation) as exc:
         raise ValueError(f"Invalid objective JSON in {source}: {exc}") from exc
     except OSError as exc:
         raise ValueError(f"Could not read objective JSON from {source}: {exc}") from exc
@@ -132,19 +134,13 @@ def _objective_weights_from_payload(payload: Any) -> Mapping[str, Any]:
     if not isinstance(payload, Mapping):
         raise ValueError("Objective JSON must be an object")
 
-    if "weights" in payload:
-        weights = payload["weights"]
-        field = "weights"
-    elif "objective" in payload:
-        weights = payload["objective"]
-        field = "objective"
-    else:
-        weights = payload
-        field = "top-level objective"
-
-    if not isinstance(weights, Mapping):
-        raise ValueError(f"Objective JSON field '{field}' must be an object")
-    return weights
+    # The shape distinguishes wrapper fields from metrics named "weights" or
+    # "objective" in a direct mapping.
+    for key in ("weights", "objective"):
+        nested = payload.get(key)
+        if isinstance(nested, Mapping):
+            return nested
+    return payload
 
 
 def _normalize_objective_weights(weights: Mapping[str, Any]) -> dict[str, float]:
@@ -161,6 +157,14 @@ def _normalize_objective_weights(weights: Mapping[str, Any]) -> dict[str, float]
         value_f = finite_float_or_none(value)
         if value_f is None:
             raise ValueError(f"Objective weight for {key!r} must be numeric and finite")
+        if value_f == 0.0:
+            message = f"Objective weight for {key!r} is too small to represent"
+            try:
+                nonzero = Decimal(str(value)) != 0
+            except InvalidOperation as exc:
+                raise ValueError(message) from exc
+            if nonzero:
+                raise ValueError(message)
         normalized[key] = value_f
 
     return normalized

@@ -11,6 +11,7 @@ import re
 import sys
 import types
 
+import numpy as np
 import pytest
 
 from qbalance.reports import common as report_common
@@ -89,6 +90,16 @@ def test_aggregate_skips_non_finite_values():
     assert aggregated["two_qubit_ops"] == 4.0
     assert aggregated["estimated_error"] == 0.2
     assert aggregated["compile_time_s"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "bad_metric", [np.complex128(2j), np.timedelta64(7, "ns"), np.array([2.0])]
+)
+def test_report_numeric_helpers_ignore_non_real_scalars(bad_metric):
+    rows = [{"metrics": {"depth": bad_metric}}, {"metrics": {"depth": np.array(4)}}]
+
+    assert report_common.sort_value(bad_metric) == float("inf")
+    assert report_common.aggregate(rows)["depth"] == 4.0
 
 
 def test_strategy_key_separates_behaviourally_distinct_strategies():
@@ -218,6 +229,37 @@ def test_report_rendering_accepts_rows_without_metrics(tmp_path):
 
     assert out.exists()
     assert "opt1" in out.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16", "utf-32"])
+def test_markdown_reads_bom_tagged_matrix_json(tmp_path, encoding):
+    path = tmp_path / "matrix.json"
+    path.write_text(
+        json.dumps(
+            {"results": [{"backend": "simulátor", "strategy": {}}]}, ensure_ascii=False
+        ),
+        encoding=encoding,
+    )
+
+    report = report_md.render_markdown(path, tmp_path / "out")
+
+    assert "## Backend: `simulátor`" in report.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("factors", [5, "135", {"1": 1, "3": 1, "5": 1}])
+@pytest.mark.parametrize(
+    "renderer", [report_md.render_markdown, report_html.render_html]
+)
+def test_reports_reject_non_array_zne_factors(factors, renderer, tmp_path):
+    if renderer is report_html.render_html:
+        pytest.importorskip("jinja2")
+    path = _matrix_with(
+        tmp_path, "b", {"zne": True, "zne_factors": factors, "optimization_level": 1}
+    )
+    destination = tmp_path / "out"
+    with pytest.raises(ValueError, match="index 0.*zne_factors.*array"):
+        renderer(path, destination)
+    assert not destination.exists()
 
 
 def test_strategy_key_labels_zne_factors_only_when_they_differ():
@@ -354,7 +396,8 @@ def test_reports_count_failed_trials(tmp_path):
             dict(metrics),
             dict(metrics, exec_error="backend offline"),
             dict(metrics, zne_error="cannot fold"),
-            dict(metrics, mthree_error=""),  # an empty message is not a failure
+            dict(metrics, mthree_error=""),  # older versions could write empty messages
+            dict(metrics, exec_error=None),
         )
     ]
     results.append(
@@ -371,7 +414,7 @@ def test_reports_count_failed_trials(tmp_path):
     path = tmp_path / "matrix.json"
     path.write_text(json.dumps({"results": results}), encoding="utf-8")
 
-    assert report_common.failed_trials(results[:4]) == 2
+    assert report_common.failed_trials(results[:-1]) == 3
     rows = [
         line
         for line in report_md.render_markdown(path, tmp_path / "md")
@@ -380,11 +423,25 @@ def test_reports_count_failed_trials(tmp_path):
         if line.startswith("| `")
     ]
     failed = {row.split("|")[1].strip(): row.split("|")[-2].strip() for row in rows}
-    assert failed == {"`opt1`": "2/4", "`opt1,cut2`": "1/1"}
+    assert failed == {"`opt1`": "3/5", "`opt1,cut2`": "1/1"}
 
     pytest.importorskip("jinja2")
     rendered = report_html.render_html(path, tmp_path / "html").read_text(
         encoding="utf-8"
     )
     assert "<th>failed trials</th>" in rendered
-    assert "<td>2/4</td>" in rendered and "<td>1/1</td>" in rendered
+    assert "<td>3/5</td>" in rendered and "<td>1/1</td>" in rendered
+
+
+def test_markdown_preserves_backslashes_in_strategy_labels(tmp_path):
+    path = _matrix_with(
+        tmp_path,
+        "backend",
+        {"optimization_level": 1, "layout_method": r"vendor\fast,wide|v2"},
+    )
+
+    markdown = report_md.render_markdown(path, tmp_path / "md").read_text(
+        encoding="utf-8"
+    )
+
+    assert r"`opt1,layout=vendor\\fast\,wide\|v2`" in markdown

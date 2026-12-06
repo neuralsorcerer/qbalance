@@ -1,0 +1,268 @@
+# Copyright (c) Soumyadip Sarkar.
+# All rights reserved.
+#
+# This source code is licensed under the MIT license found in the
+# LICENSE file in the root directory of this source tree.
+
+from dataclasses import replace
+from math import pi
+from types import SimpleNamespace
+
+import pytest
+from qiskit import QuantumCircuit
+from qiskit.providers.basic_provider import BasicSimulator
+
+from qbalance.cutting import (
+    CuttingExperiment,
+    evaluate_cutting_experiment,
+    prepare_cutting_experiment,
+    run_cutting_experiment,
+)
+
+
+@pytest.fixture
+def partially_measured_cut():
+    pytest.importorskip("qiskit_addon_cutting")
+    circuit = QuantumCircuit(3, 2)
+    circuit.x(1)
+    circuit.cz(0, 1)
+    circuit.x(2)
+    circuit.measure([0, 1], [0, 1])
+    return prepare_cutting_experiment(circuit, 2)
+
+
+def test_cut_sampler_recovers_classical_register_order(partially_measured_cut):
+    experiment = partially_measured_cut
+    compiled = {}
+    for label, circuits in experiment.subexperiments.items():
+        compiled[label] = []
+        for circuit in circuits:
+            reordered = QuantumCircuit(*circuit.qregs, name=circuit.name)
+            reordered.add_bits(list(reversed(circuit.clbits)))
+            reordered.add_register(*circuit.cregs)
+            for entry in circuit.data:
+                reordered.append(entry)
+            compiled[label].append(reordered)
+
+    assert run_cutting_experiment(
+        experiment, compiled, BasicSimulator(), shots=8, seed=0
+    ) == pytest.approx(-1.0)
+    measured = compiled[0][0]
+    assert tuple(measured.clbits) == tuple(
+        reversed(experiment.subexperiments[0][0].clbits)
+    )
+
+
+@pytest.mark.parametrize("accepts_memory", [False, True])
+def test_cut_sampler_reconstructs_joint_counts_without_shot_memory(accepts_memory):
+    pytest.importorskip("qiskit_addon_cutting")
+
+    class CountsOnlyBackend(BasicSimulator):
+        def run(self, run_input, *, shots, seed_simulator):
+            return super().run(
+                run_input, shots=shots, seed_simulator=seed_simulator, memory=False
+            )
+
+    class IgnoresMemoryBackend(CountsOnlyBackend):
+        def run(self, run_input, *, shots, seed_simulator, memory):
+            return super().run(run_input, shots=shots, seed_simulator=seed_simulator)
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.h(0)
+    circuit.cx(0, 1)
+    circuit.x(1)
+    circuit.measure([0, 1], [0, 1])
+    experiment = prepare_cutting_experiment(circuit, 1)
+
+    expected = run_cutting_experiment(
+        experiment, experiment.subexperiments, BasicSimulator(), shots=40, seed=7
+    )
+    backend = IgnoresMemoryBackend() if accepts_memory else CountsOnlyBackend()
+    actual = run_cutting_experiment(
+        experiment, experiment.subexperiments, backend, shots=40, seed=7
+    )
+
+    assert actual == pytest.approx(expected)
+    assert "run" not in vars(backend)
+
+
+def test_cut_sampler_rejects_missing_readout(partially_measured_cut):
+    from qiskit.result.models import ExperimentResultData
+
+    class NoReadoutBackend(BasicSimulator):
+        def run(self, run_input, **options):
+            result = super().run(run_input, **options).result()
+            for entry in result.results:
+                entry.data = ExperimentResultData()
+            return SimpleNamespace(result=lambda: result)
+
+    experiment = partially_measured_cut
+    with pytest.raises(ValueError, match="neither shot memory nor counts"):
+        run_cutting_experiment(
+            experiment, experiment.subexperiments, NoReadoutBackend(), shots=8, seed=0
+        )
+
+
+@pytest.mark.parametrize(
+    "level, message",
+    [("job", "failed the cutting job"), ("experiment", "failed cut subexperiment 0")],
+)
+def test_cut_sampler_rejects_failed_results(partially_measured_cut, level, message):
+    class FailedBackend(BasicSimulator):
+        def run(self, run_input, **options):
+            result = super().run(run_input, **options).result()
+            failure = result if level == "job" else result.results[0]
+            failure.success = False
+            failure.status = "Calibration fault"
+            return SimpleNamespace(result=lambda: result)
+
+    experiment = partially_measured_cut
+    with pytest.raises(ValueError, match=f"{message}: Calibration fault"):
+        run_cutting_experiment(
+            experiment, experiment.subexperiments, FailedBackend(), shots=8, seed=0
+        )
+
+
+@pytest.mark.parametrize("representation", ["memory", "counts"])
+def test_cut_sampler_rejects_high_outcome_bits(partially_measured_cut, representation):
+    from qiskit.result.models import ExperimentResultData
+
+    class WideReadoutBackend(BasicSimulator):
+        def run(self, run_input, **options):
+            result = super().run(run_input, **options).result()
+            for circuit, entry in zip(run_input, result.results, strict=True):
+                invalid = hex(1 << circuit.num_clbits)
+                if representation == "memory":
+                    entry.data = ExperimentResultData(memory=[invalid] * entry.shots)
+                else:
+                    entry.data = ExperimentResultData(counts={invalid: entry.shots})
+            return SimpleNamespace(result=lambda: result)
+
+    experiment = partially_measured_cut
+    with pytest.raises(ValueError, match=r"does not fit \d+ classical bits"):
+        run_cutting_experiment(
+            experiment, experiment.subexperiments, WideReadoutBackend(), shots=8, seed=0
+        )
+
+
+def test_cut_subexperiment_limit_counts_nonzero_qpd_terms():
+    pytest.importorskip("qiskit_addon_cutting")
+    circuit = QuantumCircuit(2, 2)
+    circuit.rzx(pi / 2, 0, 1)
+    circuit.rzx(pi / 2, 0, 1)
+    circuit.measure([0, 1], [0, 1])
+
+    experiment = prepare_cutting_experiment(circuit, 1, max_subexperiments=72)
+
+    assert len(experiment.coefficients) == 36
+    assert experiment.metadata["num_subexperiments"] == 72
+    with pytest.raises(ValueError, match="needs 72 subexperiments"):
+        prepare_cutting_experiment(circuit, 1, max_subexperiments=71)
+
+
+def test_cut_prunes_zero_weight_maps_before_enumerating():
+    pytest.importorskip("qiskit_addon_cutting")
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    for _ in range(20):
+        circuit.rxx(0, 0, 1)
+    circuit.measure([0, 1], [0, 1])
+
+    experiment = prepare_cutting_experiment(circuit, 1, max_subexperiments=2)
+
+    assert len(experiment.coefficients) == 1
+    assert experiment.metadata["num_subexperiments"] == 2
+    assert run_cutting_experiment(
+        experiment, experiment.subexperiments, BasicSimulator(), shots=8, seed=4
+    ) == pytest.approx(-1.0)
+
+
+@pytest.mark.parametrize("metadata", [{}, {"num_subexperiments": 100}])
+def test_cut_shot_total_uses_executed_subexperiment_count(metadata):
+    pytest.importorskip("qiskit_addon_cutting")
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.x(1)
+    circuit.measure([0, 1], [0, 1])
+    experiment = replace(prepare_cutting_experiment(circuit, 1), metadata=metadata)
+
+    def compile_subexperiment(subexperiment):
+        return [subexperiment], {"depth": 2, "size": 2, "width": 1, "two_qubit_ops": 0}
+
+    result = evaluate_cutting_experiment(
+        experiment, BasicSimulator(), compile_subexperiment, execute=True, shots=4
+    )
+
+    assert "exec_error" not in result
+    assert result["num_subexperiments"] == 2
+    assert result["cut_shots_total"] == 8
+    assert result["cut_parity_expval"] == pytest.approx(1.0)
+
+
+def test_cut_ignores_store_to_an_unmeasured_bit():
+    pytest.importorskip("qiskit_addon_cutting")
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.x(1)
+    circuit.measure(0, 0)
+    circuit.store(circuit.clbits[1], True)
+
+    experiment = prepare_cutting_experiment(circuit, 1)
+
+    assert experiment.measured_qubits == [0]
+    assert run_cutting_experiment(
+        experiment, experiment.subexperiments, BasicSimulator(), shots=4, seed=5
+    ) == pytest.approx(-1.0)
+
+
+def test_cut_rejects_store_overwriting_a_measurement():
+    pytest.importorskip("qiskit_addon_cutting")
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    circuit.store(circuit.clbits[0], True)
+
+    with pytest.raises(ValueError, match="only terminal measurements"):
+        prepare_cutting_experiment(circuit, 1)
+
+
+@pytest.mark.parametrize("in_loop", [False, True])
+def test_cut_rejects_control_using_a_standalone_classical_variable(in_loop):
+    pytest.importorskip("qiskit_addon_cutting")
+    circuit = QuantumCircuit(2, 2)
+
+    def add_condition():
+        flag = circuit.add_var("flag", True)
+        with circuit.if_test(flag):
+            circuit.x(0)
+
+    if in_loop:
+        with circuit.for_loop(range(1)):
+            add_condition()
+    else:
+        add_condition()
+    circuit.measure([0, 1], [0, 1])
+
+    with pytest.raises(ValueError, match="uses classical data"):
+        prepare_cutting_experiment(circuit, 1)
+
+
+def test_cut_sampler_rejects_an_affected_aer_variable_read(monkeypatch):
+    aer = pytest.importorskip("qiskit_aer")
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit.circuit.classical import expr, types
+
+    circuit = QuantumCircuit(1, 2)
+    flag = circuit.add_var("flag", expr.lift(1, types.Uint(2)))
+    circuit.store(circuit.clbits[1], expr.equal(flag, 1))
+    circuit.measure(0, 0)
+    experiment = CuttingExperiment({0: [circuit]}, [], {}, [0])
+
+    def fail_if_submitted(*args, **kwargs):
+        pytest.fail("the cut subexperiment must be rejected before job submission")
+
+    backend = aer.AerSimulator()
+    monkeypatch.setattr(aer, "__version__", "0.18.4")
+    monkeypatch.setattr(backend, "run", fail_if_submitted)
+    with pytest.raises(ValueError, match="Aer 0.18.4.*standalone classical variables"):
+        run_cutting_experiment(experiment, experiment.subexperiments, backend, shots=4)

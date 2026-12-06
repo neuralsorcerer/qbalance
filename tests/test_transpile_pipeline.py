@@ -45,7 +45,7 @@ def test_noise_layout_suppression_and_pipeline(monkeypatch):
     assert nal._safe_get_qubit_readout_error(backend, 0) == 0.1
     assert nal._safe_get_t1(backend, 0) == 100.0
     assert nal._safe_get_t2(backend, 0) == 200.0
-    assert nal._safe_get_2q_error(backend, "cx", 0, 1) == 0.05
+    assert nal._legacy_gate_error(backend, "cx", (0, 1)) == 0.05
     assert nal.estimate_circuit_error(backend, _Circ()) > 0
 
     transpiler = types.ModuleType("qiskit.transpiler")
@@ -193,7 +193,7 @@ def test_noise_aware_helpers_ignore_nonfinite_calibration_values():
     assert nal._safe_get_qubit_readout_error(backend, 0) is None
     assert nal._safe_get_t1(backend, 0) is None
     assert nal._safe_get_t2(backend, 0) is None
-    assert nal._safe_get_2q_error(backend, "cx", 0, 1) == 1.0
+    assert nal._legacy_gate_error(backend, "cx", (0, 1)) == 1.0
 
 
 def test_measurement_twirling_inserts_flip_before_measurement(monkeypatch):
@@ -362,6 +362,15 @@ def test_measurement_flip_map_normalization_ignores_invalid_and_even_flips():
     assert suppression.apply_measurement_untwirl_counts(
         {"00": 2, "01": 3}, {0: 1, 2: 1}
     ) == {"01": 2, "00": 3}
+
+
+def test_measurement_flip_metadata_does_not_truncate_nonintegral_values():
+    assert suppression.normalize_measurement_flip_map(
+        {1.5: 1, True: 1, 0: 1.9, "2": "3", "3": True}
+    ) == {2: 1, 3: 1}
+    assert suppression.apply_measurement_untwirl_counts(
+        {"00": 8}, {1.5: 1, 0: 1.9}
+    ) == {"00": 8}
 
 
 def test_compile_one_honors_optimization_level_and_respects_coupling_map():

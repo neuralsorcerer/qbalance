@@ -16,20 +16,34 @@ from qbalance.utils import backend_display_name, validate_integral
 log = get_logger(__name__)
 
 
-class _SeededSimulator:
-    """A simulator backend whose every job runs with one ``seed_simulator``.
+class _CalibrationSimulator:
+    """A simulator that prepares M3 jobs for its own options and basis.
 
     mthree submits its calibration circuits through ``backend.run`` and offers
     no way to seed them, so on a simulator the calibration -- and with it the
     mitigated result -- changed from one run to the next.  Everything mthree
     reads besides ``run`` (``configuration()``, ``name``, ``version``,
     ``properties()``) is forwarded to the wrapped backend, which is never
-    modified: its own options stay as the caller set them.
+    modified: its own options stay as the caller set them. If the simulator
+    has no native X gate, translate M3's calibration prep on the same wires.
     """
 
-    def __init__(self, backend: Any, seed: int):
+    def __init__(self, backend: Any, seed: Optional[int], *, translate: bool):
         self._backend = backend
-        self._seed = int(seed)
+        self._seed = None if seed is None else int(seed)
+        self._pass_manager = None
+        if translate:
+            from qiskit.circuit.equivalence_library import SessionEquivalenceLibrary
+            from qiskit.transpiler import PassManager
+            from qiskit.transpiler.passes import BasisTranslator
+
+            self._pass_manager = PassManager(
+                BasisTranslator(
+                    SessionEquivalenceLibrary,
+                    list(backend.target.operation_names),
+                    target=backend.target,
+                )
+            )
 
     def __getattr__(self, name: str) -> Any:
         # Read the wrapped backend from __dict__: before __init__ has set it
@@ -42,8 +56,11 @@ class _SeededSimulator:
         return getattr(backend, name)
 
     def run(self, run_input: Any, **options: Any) -> Any:
-        """Run ``run_input`` on the wrapped backend with the fixed seed."""
-        options.setdefault("seed_simulator", self._seed)
+        """Run the calibration on its original physical qubits."""
+        if self._pass_manager is not None:
+            run_input = self._pass_manager.run(run_input, num_processes=1)
+        if self._seed is not None:
+            options.setdefault("seed_simulator", self._seed)
         return self._backend.run(run_input, **options)
 
 
@@ -70,26 +87,41 @@ def _accepts_seed(backend: Any) -> bool:
     return callable(run) and bool(_prepare_run_kwargs(run, {"seed_simulator": 0}))
 
 
+def _local_calibration_system(backend: Any, seed: Optional[int]) -> Any:
+    """Seed locally and translate prep when X is outside the simulator basis."""
+    basis = getattr(backend.configuration(), "basis_gates", None) or ()
+    translate = (
+        bool(basis)
+        and "x" not in basis
+        and getattr(backend, "target", None) is not None
+    )
+    seed = seed if seed is not None and _accepts_seed(backend) else None
+    if seed is None and not translate:
+        return backend
+    return _CalibrationSimulator(backend, seed, translate=translate)
+
+
 def _calibration_system(backend: Any, seed: Optional[int] = None) -> Any:
     """Return the backend M3 should run its calibration circuits on.
 
     mthree reads ``backend.configuration()``, which Qiskit's
     ``GenericBackendV2`` (every ``fake:generic`` spec) does not provide, so M3
     failed on those backends every time.  ``GenericBackendV2`` executes on an
-    Aer simulator carrying ``NoiseModel.from_backend(self)``, which is exactly
-    what ``AerSimulator.from_backend`` builds, so calibrating on the latter
-    measures the same readout channel.  The simulator created here is
-    private, so it can take ``seed`` without side effects.
+    Aer simulator carrying ``NoiseModel.from_backend(self)`` by default.
+    Calibrate on a private ``AerSimulator.from_backend`` with the active noise
+    model if the fake backend has already run. That measures the same readout
+    channel even after the caller changes ``backend.options.noise_model`` and
+    allows setting ``seed`` without side effects.
 
     Any other local simulator (``aer:`` specs, ``fake:ibm`` snapshots) is
     calibrated on itself, with every calibration job run under ``seed`` (see
-    :class:`_SeededSimulator`).  Either way a given ``seed`` makes the
+    :class:`_CalibrationSimulator`).  Either way a given ``seed`` makes the
     calibration -- and the mitigated result -- reproducible.  A hardware
     backend is returned unchanged: its calibration must come from the device.
     """
     if callable(getattr(backend, "configuration", None)):
-        if seed is not None and _is_local_simulator(backend) and _accepts_seed(backend):
-            return _SeededSimulator(backend, seed)
+        if _is_local_simulator(backend):
+            return _local_calibration_system(backend, seed)
         return backend
     try:
         from qiskit.providers.fake_provider import GenericBackendV2
@@ -104,9 +136,15 @@ def _calibration_system(backend: Any, seed: Optional[int] = None) -> Any:
         # readout channel to calibrate; let mthree report the problem.
         return backend
     simulator = AerSimulator.from_backend(backend)
+    if isinstance(getattr(backend, "_sim", None), AerSimulator):
+        # A readout-only model can omit X from its own basis. Keep the native
+        # backend basis so the calibration's X preparation still executes.
+        simulator.set_options(
+            basis_gates=backend.operation_names, noise_model=backend.options.noise_model
+        )
     if seed is not None:
         simulator.set_options(seed_simulator=int(seed))
-    return simulator
+    return _local_calibration_system(simulator, None)
 
 
 def _register_separators(counts: Mapping[str, Any]) -> Optional[str]:

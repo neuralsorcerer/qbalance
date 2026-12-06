@@ -187,6 +187,21 @@ def test_backend_resolver_load_and_resolve(monkeypatch):
         backend_resolver.resolve_backend("missing:foo")
 
 
+def test_backend_resolver_skips_non_callable_entry_points(monkeypatch, caplog):
+    eps = _EPS(
+        {"qbalance.backends": [_EP("broken", lambda: 42), _EP("ok", lambda: str)]}
+    )
+    monkeypatch.setattr(backend_resolver, "entry_points", lambda: eps)
+    monkeypatch.setattr(backend_resolver, "_PLUGINS", None)
+
+    with pytest.raises(QBalanceError, match=r"Unknown backend kind 'broken'.*\['ok'\]"):
+        backend_resolver.resolve_backend("broken:foo")
+
+    assert backend_resolver.resolve_backend("ok:foo") == "ok:foo"
+    assert "backend plugin broken" in caplog.text
+    assert "callable" in caplog.text
+
+
 def _install_fake_provider(monkeypatch):
 
     pkg = types.ModuleType("qiskit.providers.fake_provider")
@@ -673,6 +688,27 @@ def test_atomic_write_cleanup_does_not_mask_the_original_error(tmp_path, monkeyp
         utils_module.atomic_write_bytes(tmp_path / "out.bin", b"data")
 
 
+def test_atomic_write_reports_the_commit_error_when_cleanup_is_denied(
+    tmp_path, monkeypatch
+):
+    target = tmp_path / "out.bin"
+    target.write_bytes(b"original")
+
+    def fail_replace(*args):
+        raise OSError("replace failed")
+
+    def fail_cleanup(*args, **kwargs):
+        raise PermissionError("cleanup denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail_replace)
+        patch.setattr(pathlib.Path, "unlink", fail_cleanup)
+        with pytest.raises(OSError, match="replace failed"):
+            utils_module.atomic_write_bytes(target, b"replacement")
+
+    assert target.read_bytes() == b"original"
+
+
 def test_backend_display_name_handles_both_backend_conventions():
     """BackendV2 exposes name as a string; BackendV1-style as a method.
 
@@ -958,6 +994,30 @@ def test_replacing_directory_keeps_the_target_when_the_block_fails(tmp_path):
     assert [p.name for p in target.iterdir()] == ["keep.txt"]
     assert (target / "keep.txt").read_text(encoding="utf-8") == "precious"
     assert [p.name for p in tmp_path.iterdir()] == ["out"]
+
+
+def test_replacing_directory_identifies_backup_if_restore_fails(tmp_path, monkeypatch):
+    target = tmp_path / "out"
+    target.mkdir()
+    original = target / "original.txt"
+    original.write_bytes(b"previous contents")
+    replace = os.replace
+
+    def fail_publication_and_restore(src, dst):
+        if dst == target:
+            if src.name.endswith(".backup"):
+                raise OSError("restore failed")
+            raise OSError("publish failed")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_publication_and_restore)
+    with pytest.raises(OSError, match="publish failed.*restore failed") as error:
+        with utils_module.replacing_directory(target) as staging:
+            (staging / "new.txt").write_bytes(b"new contents")
+
+    (backup,) = tmp_path.iterdir()
+    assert str(backup) in str(error.value)
+    assert (backup / original.name).read_bytes() == b"previous contents"
 
 
 def test_replacing_directory_replaces_a_link_not_what_it_points_to(tmp_path):

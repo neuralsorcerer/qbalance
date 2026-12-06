@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from fractions import Fraction
+from math import fsum, isfinite
 from typing import Any, Dict, Mapping, Sequence
 
 import numpy as np
@@ -38,7 +40,7 @@ _InstructionParts = tuple[Any, tuple[Any, ...], tuple[Any, ...]]
 def _split_terminal_suffix(
     circuit: Any,
 ) -> tuple[list[_InstructionParts], Any, list[_InstructionParts]]:
-    """Return ``circuit``'s leading resets, invertible part, and terminal measurements.
+    """Return ``circuit``'s leading resets, invertible part, and terminal instructions.
 
     Every measurement must be terminal (see
     :func:`~qbalance.utils.is_terminal_measurement`).
@@ -50,7 +52,8 @@ def _split_terminal_suffix(
     unscaled.  A terminal measurement commutes with everything listed after it
     (nothing later shares its qubit or clbit), so moving all of them behind the
     folded unitary preserves the computation.  Directives listed after a
-    qubit's terminal measurement stay behind it as well.
+    qubit's terminal measurement stay behind it as well. Classical stores
+    run once alongside the measurements, in their original relative order.
 
     A reset on a qubit nothing has acted on yet (directives aside) re-prepares
     the ``|0>`` the qubit starts in, and nothing listed before it shares that
@@ -73,6 +76,9 @@ def _split_terminal_suffix(
     touched_qubits: list[Any] = []
     for index, (inst, qargs, cargs) in enumerate(data):
         name = getattr(inst, "name", "")
+        if name == "store":
+            terminal.append((inst, qargs, cargs))
+            continue
         if name == "reset" and not any(
             shares_bit((qubit,), touched_qubits) for qubit in qargs
         ):
@@ -222,7 +228,7 @@ def fold_global(circuit: Any, scale: float) -> Any:
     Returns:
         ``circuit`` itself when the realized factor is 1, otherwise the folded
         circuit ``U (U^dagger U)^r`` between the leading resets and the
-        terminal measurements.
+        terminal measurements and classical stores.
 
     Raises:
         ValueError: If ``scale`` is invalid or a measurement is not terminal.
@@ -234,21 +240,23 @@ def fold_global(circuit: Any, scale: float) -> Any:
         return circuit
 
     leading_resets, base, terminal_suffix = _split_terminal_suffix(circuit)
-    qc = base.copy()
     inv = base.inverse()
-    # construct: U (U^dag U)^{(k-1)/2}
-    out = base.copy()
-    reps = (k - 1) // 2
-    for _ in range(reps):
-        out = out.compose(inv).compose(qc)
-
-    if leading_resets:
-        preparation = base.copy_empty_like()
-        # The folded circuit already carries the global phase.
-        preparation.global_phase = 0
+    copy_empty_like = getattr(base, "copy_empty_like", None)
+    if callable(copy_empty_like):
+        # Build on one set of classical declarations. Composing circuit
+        # copies would try to declare the same standalone variable again.
+        # The copy has U's global phase; each U† U pair adds zero phase.
+        out = copy_empty_like()
         for inst, qargs, cargs in leading_resets:
-            preparation.append(inst, qargs, cargs)
-        out = out.compose(preparation, front=True)
+            out.append(inst, qargs, cargs)
+        for index in range(k):
+            segment = inv if index % 2 else base
+            for entry in segment.data:
+                out.append(*instruction_parts(entry))
+    else:
+        out = base.copy()
+        for _ in range((k - 1) // 2):
+            out = out.compose(inv).compose(base)
 
     for inst, qargs, cargs in terminal_suffix:
         out.append(inst, qargs, cargs)
@@ -343,12 +351,34 @@ def _bit_positions(bitstr: str) -> list[int]:
     return [idx for idx, char in enumerate(bitstr) if char in {"0", "1"}]
 
 
-def _parity(bitstr: str) -> int:
+def _parity(bitstr: str, clbits: Sequence[int] | None = None) -> int:
     """Return even/odd parity for binary digits in a Qiskit count key."""
-    return sum(1 for char in bitstr if char == "1") % 2
+    if clbits is None:
+        return bitstr.count("1") % 2
+    positions = _bit_positions(bitstr)
+    if any(clbit >= len(positions) for clbit in clbits):
+        raise ValueError("clbits do not fit the count keys")
+    return sum(bitstr[positions[-1 - clbit]] == "1" for clbit in clbits) % 2
 
 
-def _counts_to_expval_z(counts: Mapping[str, int], *, validate: bool = False) -> float:
+def _validated_clbits(clbits: Sequence[int] | None) -> tuple[int, ...] | None:
+    """Validate the optional parity selection once per distribution calculation."""
+    if clbits is None:
+        return None
+    selected = tuple(
+        validate_integral("clbit", bit, non_negative=True) for bit in clbits
+    )
+    if len(selected) != len(set(selected)):
+        raise ValueError("clbits must identify distinct classical bits")
+    return selected
+
+
+def _counts_to_expval_z(
+    counts: Mapping[str, int],
+    *,
+    validate: bool = False,
+    clbits: Sequence[int] | None = None,
+) -> float:
     """Return the Z-parity expectation of ``counts``.
 
     Args:
@@ -357,6 +387,7 @@ def _counts_to_expval_z(counts: Mapping[str, int], *, validate: bool = False) ->
             values are non-negative integers with a positive total, and its
             keys hold binary digits (and register-separating spaces) only.
             Unvalidated, an empty mapping gives 0.
+        clbits: Validated right-indexed classical bits to include, or all bits.
 
     Raises:
         ValueError: If ``validate`` is set and a check fails.
@@ -382,7 +413,7 @@ def _counts_to_expval_z(counts: Mapping[str, int], *, validate: bool = False) ->
                     "counts keys must contain only binary digits and spaces"
                 )
 
-        parity = _parity(bitstr)
+        parity = _parity(bitstr, clbits)
         count = int(c)
         shots += count
         s += count if parity == 0 else -count
@@ -395,7 +426,9 @@ def _counts_to_expval_z(counts: Mapping[str, int], *, validate: bool = False) ->
     return s / shots
 
 
-def parity_expectation_value(distribution: Mapping[str, float]) -> float:
+def parity_expectation_value(
+    distribution: Mapping[str, float], *, clbits: Sequence[int] | None = None
+) -> float:
     """Return the Z-parity expectation of a counts or probability mapping.
 
     The value is ``<Z x ... x Z>`` over every measured bit: the weight of
@@ -405,28 +438,46 @@ def parity_expectation_value(distribution: Mapping[str, float]) -> float:
 
     Args:
         distribution: Counts or (quasi-)probabilities keyed by Qiskit bitstrings.
+        clbits: Classical bit indices to include, with bit 0 on the right.
+            The default includes every bit in the keys.
 
     Returns:
         The parity expectation in ``[-1, 1]`` for a probability distribution.
 
     Raises:
-        ValueError: If the mapping carries no positive total weight.
+        ValueError: If a weight is non-finite, the mapping carries no positive
+            total weight, or a selected bit does not fit the keys.
     """
-    total = 0.0
-    signed = 0.0
+    clbits = _validated_clbits(clbits)
+    weights = []
+    signed_weights = []
     for bitstr, weight in distribution.items():
         value = float(weight)
-        total += value
-        signed += value if _parity(bitstr) == 0 else -value
+        if not isfinite(value):
+            raise ValueError("distribution weights must be finite")
+        weights.append(value)
+        signed_weights.append(value if _parity(bitstr, clbits) == 0 else -value)
+
+    total: float | Fraction
+    signed: float | Fraction
+    try:
+        total = fsum(weights)
+        signed = fsum(signed_weights)
+    except OverflowError:
+        # The normalized ratio can be finite even when either sum overflows.
+        total = sum(map(Fraction, weights), Fraction())
+        signed = sum(map(Fraction, signed_weights), Fraction())
     if not total > 0.0:
         raise ValueError("distribution must carry a positive total weight")
-    return signed / total
+    return float(signed / total)
 
 
 def zne_extrapolate_counts(
     factors: Sequence[float],
     counts_per_factor: Sequence[Dict[str, int]],
     degree: int = 1,
+    *,
+    clbits: Sequence[int] | None = None,
 ) -> Dict[str, float]:
     """Extrapolate counts measured at several noise scales to zero noise.
 
@@ -443,6 +494,8 @@ def zne_extrapolate_counts(
             (see :func:`realized_fold_factor`).
         counts_per_factor: Counts measured at each factor.
         degree (default: 1): Degree of the fitted polynomial.
+        clbits: Classical bit indices to include in the parity fit, with
+            bit 0 on the right. The default includes every bit in the keys.
 
     Returns:
         Probabilities summing to 1, keyed by bitstring.
@@ -454,6 +507,7 @@ def zne_extrapolate_counts(
             the checks of :func:`_counts_to_expval_z`.
     """
     degree = validate_integral("degree", degree, non_negative=True)
+    clbits = _validated_clbits(clbits)
 
     if len(factors) != len(counts_per_factor):
         raise ValueError("factors and counts_per_factor must have same length")
@@ -469,14 +523,24 @@ def zne_extrapolate_counts(
         raise ValueError("factors must contain at least degree + 1 distinct values")
 
     ys = np.asarray(
-        [_counts_to_expval_z(c, validate=True) for c in counts_per_factor], dtype=float
+        [
+            _counts_to_expval_z(c, validate=True, clbits=clbits)
+            for c in counts_per_factor
+        ],
+        dtype=float,
     )
 
-    y0 = (
-        float(ys[0])
-        if np.all(ys == ys[0])
-        else float(_intercept_weights(xs, degree) @ ys)
-    )
+    y0 = float(ys[0])
+    if np.any(ys != y0):
+        weights = _intercept_weights(xs, degree)
+        terms = [float(weight) * float(value) for weight, value in zip(weights, ys)]
+        try:
+            y0 = fsum(terms)
+        except OverflowError:
+            # The terms can be finite even when their sum overflows. Clip
+            # before converting the exact sum to the float used for parity.
+            total = sum(map(Fraction, terms), Fraction())
+            y0 = float(max(Fraction(-1), min(Fraction(1), total)))
 
     # Build a pseudo distribution from the least-noisy (factor closest to 1) counts,
     # then gently adjust parity mass to match y0.
@@ -487,7 +551,9 @@ def zne_extrapolate_counts(
     for parity, target in enumerate((target_even, 1.0 - target_even)):
         if target == 0:
             continue
-        weights = {k: int(v) for k, v in base.items() if v > 0 and _parity(k) == parity}
+        weights = {
+            k: int(v) for k, v in base.items() if v > 0 and _parity(k, clbits) == parity
+        }
         if not weights:
             # A synthetic outcome can change a fixed register bit. Recover this
             # class from the least noisy reference that actually sampled it.
@@ -495,7 +561,7 @@ def zne_extrapolate_counts(
                 weights = {
                     k: int(v)
                     for k, v in counts_per_factor[index].items()
-                    if v > 0 and _parity(k) == parity
+                    if v > 0 and _parity(k, clbits) == parity
                 }
                 if weights:
                     break

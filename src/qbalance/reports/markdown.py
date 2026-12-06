@@ -37,7 +37,9 @@ def _table_cell(value: str) -> str:
     Strategy keys are built from free-form spec fields, so an unescaped pipe
     splits the row into an extra column and misaligns the whole table.
     """
-    return str(value).replace("\\", "\\\\").replace("|", "\\|")
+    # A table parser consumes the escape before a pipe. The code span then
+    # displays existing backslashes literally.
+    return value.replace("|", "\\|")
 
 
 def render_markdown(matrix_json: Path, out_dir: Path) -> Path:
@@ -63,8 +65,12 @@ def render_markdown(matrix_json: Path, out_dir: Path) -> Path:
     # Read and validate before touching out_dir, so a bad matrix leaves no
     # empty report directory behind.
     results = matrix_results(load_matrix(matrix_json))
-    out_dir = Path(out_dir)
+    content = _render_markdown_content(results, Path(matrix_json).name)
+    return write_report(matrix_json, Path(out_dir) / "report.md", content)
 
+
+def _render_markdown_content(results: List[Dict[str, Any]], matrix_name: str) -> str:
+    """Render validated matrix rows without reading or writing files."""
     # group by backend -> strategy
     grouped: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     for r in results:
@@ -74,7 +80,7 @@ def render_markdown(matrix_json: Path, out_dir: Path) -> Path:
 
     lines = []
     lines.append("# qbalance report\n")
-    lines.append(f"Matrix: {_code_span(Path(matrix_json).name)}\n")
+    lines.append(f"Matrix: {_code_span(matrix_name)}\n")
     for backend, strat_map in grouped.items():
         lines.append(f"## Backend: {_code_span(backend)}\n")
         lines.append(
@@ -97,4 +103,4 @@ def render_markdown(matrix_json: Path, out_dir: Path) -> Path:
                 f"| {_code_span(_table_cell(sk))} | {agg['depth']:.4g} | {agg['two_qubit_ops']:.4g} | {agg['estimated_error']:.4g} | {agg['compile_time_s']:.4g} | {failed} |"
             )
         lines.append("")
-    return write_report(matrix_json, out_dir / "report.md", "\n".join(lines))
+    return "\n".join(lines)

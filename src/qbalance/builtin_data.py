@@ -11,7 +11,7 @@ from typing import Any, List
 
 from platformdirs import user_data_dir
 
-from qbalance.dataset import save_dataset
+from qbalance.dataset import DATASET_INDEX, save_dataset
 from qbalance.logging import get_logger
 
 log = get_logger(__name__)
@@ -75,9 +75,16 @@ def get_builtin_dataset_dir(name: str) -> Path:
         raise KeyError(f"Unknown built-in dataset: {name}")
 
     root = Path(user_data_dir("qbalance")) / "datasets" / name
-    if (root / "qbalance_dataset.json").exists():
+    index = root / DATASET_INDEX
+    if index.is_file():
         return root
-    root.parent.mkdir(parents=True, exist_ok=True)
 
-    save_dataset(root, _make_tiny(), overwrite=True)
+    circuits = _make_tiny()
+    try:
+        save_dataset(root, circuits, overwrite=False)
+    except FileExistsError:
+        # A concurrent first caller may have finished while we built the
+        # circuits. Replace only a pre-existing, incomplete dataset.
+        if not index.is_file():
+            save_dataset(root, circuits, overwrite=True)
     return root

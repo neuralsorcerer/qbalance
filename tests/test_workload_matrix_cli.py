@@ -216,12 +216,6 @@ def test_cutting_and_workload_and_matrix_and_cli(monkeypatch, tmp_path):
         cli, "save_dataset", lambda out, circuits, overwrite=False: Saved(out)
     )
     monkeypatch.setattr(cli, "run_matrix", lambda *a, **k: tmp_path / "mx.json")
-    monkeypatch.setattr(
-        cli, "render_markdown", lambda matrix_json, out: out / "report.md"
-    )
-    monkeypatch.setattr(
-        cli, "render_html", lambda matrix_json, out: out / "report.html"
-    )
     monkeypatch.setattr(cli, "list_plugins", lambda: {"g": ["x"]})
     monkeypatch.setattr(cli, "load_dataset", lambda d: ds)
 
@@ -371,13 +365,11 @@ def test_cli_full_commands(monkeypatch, tmp_path):
             )
         ),
     )
-    monkeypatch.setattr(cli, "run_matrix", lambda *a, **k: tmp_path / "m.json")
-    monkeypatch.setattr(
-        cli, "render_markdown", lambda matrix_json, out: out / "report.md"
-    )
-    monkeypatch.setattr(
-        cli, "render_html", lambda matrix_json, out: out / "report.html"
-    )
+
+    matrix_path = tmp_path / "m.json"
+    matrix_path.write_text('{"results": []}', encoding="utf-8")
+    monkeypatch.setattr(cli, "run_matrix", lambda *a, **k: matrix_path)
+    monkeypatch.setattr(cli, "_render_html_content", lambda rows, name: "report.html")
     monkeypatch.setattr(cli, "list_plugins", lambda: {"g": ["a"], "h": []})
     monkeypatch.setattr(cli, "load_dataset", lambda p: ds)
 
@@ -396,6 +388,8 @@ def test_cli_full_commands(monkeypatch, tmp_path):
     cli.adjust_cmd(tmp_path, "b", tmp_path / "o")
     cli.matrix_cmd(tmp_path, ["b"], tmp_path / "m.json")
     cli.report_cmd(tmp_path / "m.json", tmp_path, html=True)
+    assert matrix_path.name in (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert (tmp_path / "report.html").read_text(encoding="utf-8") == "report.html"
     cli.plugins_cmd("list")
     with pytest.raises(typer.BadParameter, match="Only 'list' supported"):
         cli.plugins_cmd("bad")

@@ -4,14 +4,18 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
+from sys import float_info
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from qiskit import QuantumCircuit
 
 from qbalance.dataset import save_dataset
 from qbalance.execution.ensemble import EnsembleRun
-from qbalance.strategies import StrategySpec
+from qbalance.objectives import Objective
+from qbalance.strategies import Strategy, StrategySpec
 from qbalance.workflow import workload
 
 
@@ -105,6 +109,78 @@ def test_generated_score_is_excluded_from_objective_terms(
     assert reloaded.selection_diagnostics() == result.selection_diagnostics()
 
 
+def test_ranking_matches_evaluated_selection_before_and_after_save(
+    measured_workload, tmp_path
+):
+    spec = StrategySpec()
+    selected = Strategy(
+        spec,
+        {"depth": 2, "profile": (1, float("nan")), "flip_map": {0: 1}},
+    )
+    evaluated = Strategy(
+        spec,
+        {"depth": 2, "profile": [1, float("nan")], "flip_map": {"0": 1}},
+    )
+    result = workload.BalancedWorkload(
+        measured_workload.dataset,
+        "fake:generic:2",
+        {"trial": selected},
+        objective=Objective({"depth": 1}),
+        evaluation_history={"trial": [evaluated]},
+    )
+
+    rows = result.candidate_rankings()["trial"]
+    assert len(rows) == 1
+    assert rows[0]["selected"] is True
+    assert rows[0]["original_index"] == 0
+
+    output = tmp_path / "results"
+    result.save(output)
+    assert workload.load_balanced_workload(output).candidate_rankings()["trial"] == rows
+
+
+@pytest.mark.parametrize("stored", [False, True, np.bool_(False), np.array(False)])
+def test_ranking_ignores_boolean_stored_objective_scores(measured_workload, stored):
+    low = Strategy(StrategySpec(optimization_level=0), {"depth": 2})
+    high = Strategy(
+        StrategySpec(optimization_level=3), {"depth": 3, "objective_score": stored}
+    )
+    result = workload.BalancedWorkload(
+        measured_workload.dataset,
+        "fake:generic:2",
+        {"trial": low},
+        objective=Objective({"depth": 1}),
+        evaluation_history={"trial": [high, low]},
+    )
+
+    rows = result.candidate_rankings()["trial"]
+    assert [row["selection_score"] for row in rows] == [2.0, 3.0]
+    assert [row["selected"] for row in rows] == [True, False]
+
+
+def test_unrepresentable_distribution_areas_do_not_prevent_workload_save(
+    measured_workload, tmp_path
+):
+    result = workload.BalancedWorkload(
+        measured_workload.dataset,
+        "fake:generic:2",
+        {"trial": Strategy(StrategySpec(), {"depth": float_info.max})},
+        baseline_metrics={"trial": {"depth": -float_info.max}},
+    )
+
+    distances = result.covars()["depth"]
+    assert math.isnan(distances["emd"])
+    assert math.isnan(distances["cvm"])
+    assert distances["ks"] == 1.0
+
+    output = tmp_path / "results"
+    result.save(output)
+    assert "dist[depth]: EMD=nan  CVM=nan  KS=1" in (output / "summary.txt").read_text(
+        encoding="utf-8"
+    )
+    assert workload.load_balanced_workload(output).summary() == result.summary()
+
+
 def test_adjust_warns_for_terms_unused_by_feasible_candidates(
     measured_workload, monkeypatch, caplog
 ):
@@ -142,3 +218,142 @@ def test_adjust_warns_for_terms_unused_by_feasible_candidates(
     assert "'failed_only'" in caplog.text
     assert "'unavailable'" in caplog.text
     assert "'depth'" not in caplog.text
+
+
+def test_zero_weight_metric_cannot_make_invalid_candidate_feasible(
+    measured_workload, monkeypatch, caplog
+):
+    invalid = StrategySpec(optimization_level=0)
+    valid = StrategySpec(optimization_level=3)
+
+    def evaluate(circuit, backend, spec, *, objective, execute, **options):
+        return workload._score_candidate(
+            {"depth": None if spec == invalid else 2, "compile_time_s": 0.01},
+            spec,
+            objective=objective,
+            execute=execute,
+        )
+
+    monkeypatch.setattr(workload, "_evaluate_candidate", evaluate)
+    weights = {"depth": 1.0, "compile_time_s": 0.0, "not_measured": -0.0}
+    with caplog.at_level("WARNING", logger=workload.__name__):
+        result = measured_workload.adjust(
+            objective=weights, strategies=[invalid, valid]
+        )
+
+    assert result.objective.weights == weights
+    assert result.selections["trial"].spec == valid
+    best, worst = result.candidate_rankings()["trial"]
+    assert best["objective_terms"] == {"depth": 2.0}
+    assert worst["selection_score"] is None
+    assert "'not_measured'" not in caplog.text
+
+
+def test_zero_weight_terms_do_not_make_two_objectives_comparable(
+    measured_workload, monkeypatch
+):
+    candidate = StrategySpec(optimization_level=3)
+
+    def evaluate(circuit, backend, spec, *, objective, execute, **options):
+        metric = "candidate_only" if spec == candidate else "baseline_only"
+        return workload._score_candidate(
+            {metric: 2, "compile_time_s": 0.01},
+            spec,
+            objective=objective,
+            execute=execute,
+        )
+
+    monkeypatch.setattr(workload, "_evaluate_candidate", evaluate)
+    result = measured_workload.adjust(
+        objective={"candidate_only": 1.0, "baseline_only": 1.0, "compile_time_s": 0.0},
+        strategies=[candidate],
+        allow_regression=False,
+    )
+
+    diagnostics = result.selection_diagnostics()["trial"]
+    assert diagnostics["baseline_objective_score"] == 2.0
+    assert diagnostics["selected_objective_score"] == 2.0
+    assert diagnostics["comparable_objective_terms"] == []
+    assert diagnostics["objective_delta"] is None
+    assert diagnostics["objective_improved"] is None
+
+
+@pytest.mark.parametrize("allow_regression", [False, True])
+def test_regression_is_detected_when_shared_subtotals_overflow(
+    measured_workload, monkeypatch, allow_regression
+):
+    weights = {
+        "depth": 1e308,
+        "two_qubit_ops": 1e308,
+        "baseline_adjustment": -1e308,
+        "candidate_adjustment": -1e308,
+    }
+    baseline = {"depth": 1, "two_qubit_ops": 1, "baseline_adjustment": 1}
+    candidate = {"depth": 1.2, "two_qubit_ops": 1, "candidate_adjustment": 1.4}
+    baseline_spec = StrategySpec(optimization_level=1, routing_method="sabre")
+    candidate_spec = StrategySpec(optimization_level=3)
+
+    def evaluate(circuit, backend, spec, *, objective, execute, **options):
+        return workload._score_candidate(
+            dict(baseline if spec == baseline_spec else candidate),
+            spec,
+            objective=objective,
+            execute=execute,
+        )
+
+    monkeypatch.setattr(workload, "_evaluate_candidate", evaluate)
+    result = measured_workload.adjust(
+        objective=weights,
+        strategies=[candidate_spec],
+        allow_regression=allow_regression,
+    )
+    diagnostics = result.selection_diagnostics()["trial"]
+    if allow_regression:
+        assert result.selections["trial"].spec == candidate_spec
+        assert diagnostics["objective_improved"] is False
+        assert diagnostics["objective_delta"] == pytest.approx(2e307)
+    else:
+        assert result.selections["trial"].spec == baseline_spec
+        assert diagnostics["objective_improved"] is True
+        assert diagnostics["objective_delta"] == 0.0
+
+
+def test_guard_metadata_does_not_change_selected_objective(
+    measured_workload, monkeypatch, caplog
+):
+    baseline_spec = StrategySpec(optimization_level=1, routing_method="sabre")
+    candidate_spec = StrategySpec(optimization_level=3)
+
+    def evaluate(circuit, backend, spec, *, objective, execute, **options):
+        return workload._score_candidate(
+            {"depth": 2 if spec == baseline_spec else 4},
+            spec,
+            objective=objective,
+            execute=execute,
+        )
+
+    monkeypatch.setattr(workload, "_evaluate_candidate", evaluate)
+    with caplog.at_level("WARNING", logger=workload.__name__):
+        result = measured_workload.adjust(
+            objective={
+                "depth": 1,
+                "selected_by_regression_guard": 1,
+                "rejected_candidate_objective_score": 1,
+            },
+            strategies=[candidate_spec],
+            allow_regression=False,
+        )
+
+    selection = result.selections["trial"]
+    assert selection.spec == baseline_spec
+    assert selection.metrics["selected_by_regression_guard"] is True
+    assert selection.metrics["rejected_candidate_objective_score"] == 4.0
+    assert "'selected_by_regression_guard'" in caplog.text
+    assert "'rejected_candidate_objective_score'" in caplog.text
+    diagnostics = result.selection_diagnostics()["trial"]
+    assert diagnostics["selected_objective_score"] == 2.0
+    assert diagnostics["objective_terms"]["selected"] == {"depth": 2.0}
+    selected_row = next(
+        row for row in result.candidate_rankings()["trial"] if row["selected"]
+    )
+    assert selected_row["objective_score"] == selected_row["selection_score"] == 2.0

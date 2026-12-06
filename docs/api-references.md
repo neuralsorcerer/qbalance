@@ -188,7 +188,7 @@ Validation (a violation raises pydantic's `ValidationError`, a subclass of `Valu
 
 - `optimization_level` is one of 0, 1, 2, 3.
 - Integer fields reject booleans: `optimization_level`, `num_twirls`, `zne_degree`, `max_subcircuit_qubits`, `resilience_level`, `seed_transpiler`, `seed_suppression`.
-- `num_twirls` $\ge 1$; `seed_transpiler` and `seed_suppression` are non-negative or `None`.
+- `num_twirls` is at least 1. Seeds are non-negative integers or `None`. A transpiler seed and any suppression seed used for Pauli twirling must fit an unsigned 64-bit integer.
 - `dd_sequence` is `"XY4"`, `"XX"`, or `"YY"`, case-insensitive and stored upper-case.
 - `zne_degree` $\ge 0$. Every factor must be finite. With `zne=True`, `zne_factors` is non-empty, sorted, includes `1.0`, and has every factor $\ge 1$; `zne_degree` is at least 1, below `len(zne_factors)`, and below the number of distinct *realized* fold factors (folding rounds a factor up to an odd integer, so `(1, 2, 3)` realizes only 1 and 3; see [`realized_fold_factor`](#realized_fold_factor)).
 - `max_subcircuit_qubits` is `None` or $\ge 1$. `cutting=True` requires it and excludes `pauli_twirling`, `measurement_twirling`, `mthree`, and `zne`: a cut circuit yields a reconstructed expectation value, not the count distribution those act on.
@@ -404,7 +404,7 @@ The fluent entry point:
 
 Validation: the workload needs a target; `search` must be `"grid"` or `"bandit"`; `shots`, `max_candidates` (when used), and `max_evaluations` (when given) must be positive integers, `seed` and `warmup` non-negative integers, and `pareto`, `execute`, `profile`, and `allow_regression` booleans (NumPy booleans included; truthy values such as `"no"` are rejected); integer arguments reject booleans, and `objective` must be an `Objective`, a mapping, or `None`. A violation raises `ValueError`.
 
-Every evaluated candidate gets `objective_score` $= S(m)$. A candidate whose reported objective metrics are all invalid (`None`, non-numeric, or non-finite) ranks last. Missing metrics contribute zero. `adjust` warns about weighted terms with no finite contribution from any feasible evaluated candidate. This includes terms only the baseline reports and the reserved `objective_score` field. A candidate whose cutting, compilation, execution, or requested mitigation fails stays in the history with its stage error (`cutting_error`, `compile_error`, `exec_error`, `mthree_error`, `zne_error`), `strategy_failed: true`, a `strategy_failure_reason` (`cutting_failed`, `compile_failed`, `execution_failed`, `mthree_failed`, `zne_failed`), and an infinite `objective_score`. When no candidate of a circuit is feasible, `adjust` raises `QBalanceError` listing the failures. With execution, the metrics include `raw_counts_entropy` (the Shannon entropy $-\sum_b p_b \log_2 p_b$ of the outcome frequencies $p_b$, in bits), `raw_top_prob` ($\max_b p_b$), and `raw_parity_expval` (see [`parity_expectation_value`](#parity_expectation_value)). M3 adds `mitigated_top_prob` and `mitigated_parity_expval`. ZNE adds `zne_top_prob`, `zne_parity_expval`, and `zne_realized_factors`. An executed cut adds `cut_parity_expval` and `cut_shots_total` (shots times `num_subexperiments`).
+Every evaluated candidate gets `objective_score` $= S(m)$. A candidate whose reported objective metrics are all invalid (`None`, non-numeric, or non-finite) ranks last. Missing metrics contribute zero. `adjust` warns about weighted terms with no finite contribution from any feasible evaluated candidate. This includes terms only the baseline reports and the reserved runtime fields `objective_score`, `selected_by_regression_guard`, `rejected_candidate_spec`, and `rejected_candidate_objective_score`. A candidate whose cutting, compilation, execution, or requested mitigation fails stays in the history with its stage error (`cutting_error`, `compile_error`, `exec_error`, `mthree_error`, `zne_error`), `strategy_failed: true`, a `strategy_failure_reason` (`cutting_failed`, `compile_failed`, `execution_failed`, `mthree_failed`, `zne_failed`), and an infinite `objective_score`. When no candidate of a circuit is feasible, `adjust` raises `QBalanceError` listing the failures. With execution, the metrics include `raw_counts_entropy` (the Shannon entropy $-\sum_b p_b \log_2 p_b$ of the outcome frequencies $p_b$, in bits), `raw_top_prob` ($\max_b p_b$), and `raw_parity_expval` (see [`parity_expectation_value`](#parity_expectation_value)). M3 adds `mitigated_top_prob` and `mitigated_parity_expval`. ZNE adds `zne_top_prob`, `zne_parity_expval`, and `zne_realized_factors`. An executed cut adds `cut_parity_expval` and `cut_shots_total` (shots times `num_subexperiments`).
 
 Bandit search observes each score relative to its circuit's baseline score $S_0$, as $(S - S_0)/|S_0|$ (or $S - S_0$ when $S_0 = 0$): one surrogate serves every circuit, and raw scores grow with circuit size. Candidates or baselines without a finite score are not observed.
 
@@ -570,7 +570,9 @@ True
 
 `qbalance.benchmarking.run_matrix(dataset_dir, backend_specs, strategies, out_json, execute=False, shots=1024, seed=0, profile=False) -> Path`
 
-Evaluates every backend, circuit, and strategy combination and writes the matrix JSON (see [artifacts](artifacts.md#matrix-json)), returning `out_json`. `shots` must be a positive integer and `seed` a non-negative integer, neither a boolean; `backend_specs` must be a non-empty iterable of spec strings, and `strategies` a non-empty iterable of `StrategySpec` objects or mappings (validated as by `coerce_strategy_specs`, but a repeated strategy keeps its rows); `execute` and `profile` must be booleans, and `out_json` must be a file path distinct from the source dataset index and circuit artifacts. All of this is checked before any trial runs. Every combination is compiled, a cutting strategy through its subexperiments; a strategy the backend cannot compile records `compile_error` instead of metrics (for a cut, together with the cut's description), and a circuit that cannot be cut records `cutting_error`. With `execute=True`, each row also records `counts` (pooled and untwirled over a twirled ensemble's instances, which split the shots) and `shots`; an `mthree` strategy adds `mthree_probs` (or `mthree_error`), a `zne` strategy adds `zne_probs` and `zne_realized_factors` (or `zne_error`, keeping the unmitigated counts), and an executed cut adds `cut_parity_expval` and `cut_shots_total`. `exec_error` records a failure to run the circuit itself. The file is written atomically.
+Evaluates every backend, circuit, and strategy combination and writes the [matrix JSON](artifacts.md#matrix-json), returning `out_json`. `shots` must be a positive integer and `seed` a non-negative integer. Boolean values are invalid for these fields. `backend_specs` and `strategies` must be non-empty iterables. A repeated strategy keeps its rows. `execute` and `profile` must be booleans. The destination must be a file path distinct from the source dataset index and circuit artifacts. The workflow resolves every backend and prepares the output directory before starting trials.
+
+Every combination is compiled, including the subexperiments of a cutting strategy. With `execute=True`, uncut rows include `counts`, `shots`, and `raw_parity_expval`. M3 can add `mthree_probs` and `mitigated_parity_expval`. ZNE can add `zne_probs`, `zne_realized_factors`, and `zne_parity_expval`. The `parity_clbits` list identifies the measurement slots when only some count bits contribute. Executed cuts report `cut_parity_expval` and `cut_shots_total`. A failed stage records its error in the row. The JSON file is published atomically.
 
 ```pycon
 >>> from qbalance.benchmarking import run_matrix
@@ -768,7 +770,7 @@ $$
 \varepsilon = 1 - \prod_i \left(1 - e_i\right),
 $$
 
-over the circuit's operations $i$, with $e_i$ the backend's calibrated error for that operation on those qubits, clipped to $[0, 1]$. Two-qubit gates are looked up in both qubit orders. Measurements use the `measure` error or a legacy `readout_error` property. One-qubit gates use the target's error. A control-flow instruction contributes the cost of the instructions in its blocks. A `for_loop` repeats its body cost for each index, an `if_else` or `switch_case` uses the riskiest branch, and a `while_loop` or `box` counts its body once. The defaults for uncalibrated operations are $10^{-3}$ for one-qubit gates, $10^{-2}$ for two-qubit gates, and $2 \times 10^{-2}$ for measurements. Gates on three or more qubits cost $10^{-3}$. On plain Aer this gives a gate-count proxy. Barriers, delays, and simulator directives contribute zero. The estimate omits idle decoherence, so the benefit of dynamical decoupling shows in executed metrics. An unreadable circuit gives 1.0.
+over the circuit's operations $i$, with $e_i$ the backend's calibrated error for that operation on those qubits, clipped to $[0, 1]$. Measurements use the `measure` error or a legacy `readout_error` property. Other gates use the calibration for their ordered qubit tuple and matching target instruction, with legacy calibration as a fallback. A control-flow instruction contributes the cost of the instructions in its blocks. A `for_loop` counts its reachable iterations. An `if_else` or `switch_case` uses the riskiest branch, and a `while_loop` or `box` counts its body once. The defaults for uncalibrated operations are $10^{-2}$ for two-qubit gates, $2 \times 10^{-2}$ for measurements, and $10^{-3}$ for other gates. On plain Aer this gives a gate-count proxy. Barriers, delays, and simulator directives contribute zero. The estimate omits idle decoherence, so the benefit of dynamical decoupling shows in executed metrics. An unreadable circuit gives 1.0.
 
 ```pycon
 >>> import math
@@ -790,8 +792,9 @@ over the circuit's operations $i$, with $e_i$ the backend's calibrated error for
 The layout behind `layout_method="qbalance_noise_aware"`.
 
 - Physical qubit $p$ gets the error score $r_p - 10^{-3}\left(T_{1,p}/\tilde T_1 + T_{2,p}/\tilde T_2\right)$: its readout error $r_p$, with coherence relative to the backend medians $\tilde T_1$ and $\tilde T_2$ as a tie-breaker (a missing value counts as the median).
-- Two logical qubits interact when a gate acts on both; a gate on three or more qubits (still whole before transpilation) makes every pair of its qubits interact. A control-flow instruction contributes the interactions its blocks run: a `for_loop`'s body once per index, and every pair any branch of an `if_else` or `switch_case` uses, with the heaviest weight a branch gives it.
-- With a coupling map, the search excludes couplers with calibrated error 1.0. It places the busiest logical qubit first, then the one most connected to those already placed. It prefers free physical qubits with the fewest routing hops to the placed partners, breaking ties by readout and routing error. A directly coupled pair costs its calibrated two-qubit error. A pair $h$ hops apart costs one median two-qubit gate error, three more per extra hop, and any readout error added by routing. The search examines starts in rank order and keeps the cheapest of up to 24 reachable placements. Qiskit chooses its default layout when the search finds no reachable placement.
+- When the target reports measurement support, the search reserves physical readout slots for logical qubits measured at any point, including inside control flow.
+- Two logical qubits interact when a gate acts on both. A gate on three or more qubits makes every pair of its qubits interact. `for_loop` contributes the interactions in its reachable iterations. For an `if_else` or `switch_case`, each pair gets its highest weight across the branches.
+- With a coupling map, the search excludes couplers with calibrated error 1.0. It places the busiest logical qubit first, then the one most connected to those already placed. It prefers free physical qubits with the fewest routing hops to the placed partners, breaking ties by readout and routing error. A directly coupled pair costs its calibrated two-qubit error. When both orientations of a parameter-free gate are calibrated, the final score also accounts for its direction. A pair $h$ hops apart costs one median two-qubit gate error, three more per extra hop, and any readout error added by routing. The search examines starts in rank order and keeps the cheapest of up to 24 reachable placements. Qiskit chooses its default layout when the search finds no reachable placement.
 - Without a coupling map, the best-scoring qubits go to the busiest logical qubits.
 
 Returns `None` when the sizes are unknown, the circuit is wider than the backend, or the search finds no reachable placement.
@@ -871,7 +874,7 @@ Sanitizes a flip map read back from JSON or built by hand: keeps the non-negativ
 
 `qbalance.transpile.suppression.resolve_dd_sequence(backend, sequence="XY4") -> list[Gate]`, `qbalance.transpile.suppression.dd_sequence_label(gates) -> str`
 
-`resolve_dd_sequence` returns the DD gates for an idle window. `XY4` is X Y X Y, `XX` is X X, and `YY` is Y Y. A sequence needs every gate supported on the same physical qubit. If the request has no such qubit, the resolver tries `XX` then `YY`, keeping the request when neither is supported. `dd_sequence_label` names a gate sequence.
+`resolve_dd_sequence` returns the DD gates for an idle window. `XY4` is X Y X Y, `XX` is X X, and `YY` is Y Y. For a target with timing data, a qubit needs delay support and a usable duration for each pulse in the sequence. Pulse lengths must be whole device ticks and satisfy the target's pulse alignment. If the request has no eligible qubit, the resolver tries `XX` then `YY`, keeping the request when neither is supported. `dd_sequence_label` names a gate sequence.
 
 ```pycon
 >>> from qbalance.transpile.suppression import dd_sequence_label, resolve_dd_sequence
@@ -884,7 +887,7 @@ Sanitizes a flip map read back from JSON or built by hand: keeps the non-negativ
 
 `qbalance.transpile.build_dd_pass_manager(backend, sequence="XY4") -> PassManager`
 
-A pass manager that unrolls gates on three or more qubits, translates to the backend basis, schedules every instruction as late as possible (`ALAPScheduleAnalysis`), and pads the idle windows with the resolved sequence (`PadDynamicalDecoupling`).
+A pass manager that unrolls unsupported gates on three or more qubits, translates to the backend basis, and schedules instructions as late as possible (`ALAPScheduleAnalysis`). It aligns the schedule to the target's pulse and acquisition constraints when needed before padding idle windows (`PadDynamicalDecoupling`).
 
 ```pycon
 >>> from qbalance.transpile import build_dd_pass_manager
@@ -936,7 +939,7 @@ Structural metrics of any circuit, with the definitions of the compile metrics: 
 
 `qbalance.execution.run_counts(backend, circuit, shots=1024, seed_simulator=None, seed_transpiler=None) -> dict[str, int]`
 
-Runs a compiled circuit and returns its counts. A backend without `run` is wrapped in `AerSimulator.from_backend`, and the seeds are passed only to `run` methods that accept them. `shots` must be a positive integer and the seeds integers or `None`, none of them booleans; a circuit without a measurement (measurements inside control-flow blocks count) raises `ValueError` before anything is submitted.
+Runs a compiled circuit and returns its counts. A backend without `run` is wrapped in `AerSimulator.from_backend`. Seeds are passed only to `run` methods that accept them. `shots` must be a positive integer and the seeds integers or `None`. Boolean values are rejected. Circuits need at least one measurement, which can be inside control flow. Numeric outcomes are formatted using the circuit's classical memory width. Count keys are flat if classical registers do not partition the memory slots in order. For Aer through 0.18.4, the runner prepares an execution copy when needed to remove unread standalone `Bool` declarations or supply a quantum wire for classical-only two-arm `if/else` instructions, multi-case switches, and while loops. Standalone classical-variable reads on those versions raise an error before submission because they can abort the simulator.
 
 ```pycon
 >>> from qbalance.execution import run_counts
@@ -969,7 +972,7 @@ Bookkeeping for a twirled ensemble. `split_shots` divides `shots` as evenly as p
 
 `qbalance.execution.ensemble.run_ensemble(backend, instances, metrics, *, shots, seed, mthree=False, zne_factors=(), zne_degree=1) -> EnsembleRun`
 
-Runs a compiled ensemble the way `Workload.adjust` and `run_matrix` do. `split_shots` divides the budget across instances. Instance $i$ runs with `seed_simulator=seed + i`. Each instance's counts are untwirled with its own flip map before merging. With `mthree=True`, `mitigate_twirled_counts` receives the raw counts and calibration seed. Measurements inside control flow and readouts used by later classical conditions or stores produce `mthree_error` because the noisy readout has already influenced the computation. For ZNE, every factor that realizes 1 reuses the unfolded counts. Each other factor runs a folded ensemble with the same shot shares and its own seed range, even when two requested factors realize the same fold. The $j$-th folded ensemble, starting at 1, runs instance $i$ with seed $\mathrm{seed} + j \cdot n + i$ for $n$ instances. `zne_extrapolate_counts` fits the realized factors. An error in the unmitigated runs is raised. Mitigation failures are recorded with the unmitigated counts.
+Runs a compiled ensemble the way `Workload.adjust` and `run_matrix` do. `split_shots` divides the budget across instances. Instance $i$ runs with simulator seed $\mathrm{seed}+i$, reduced modulo $2^{63}$. Each instance's counts are untwirled with its own flip map before merging. With `mthree=True`, `mitigate_twirled_counts` receives the raw counts and calibration seed. M3 requires a common physical readout map across the sampled instances. It reports an error for measurements inside control flow and for noisy readouts consumed by later classical conditions or stores. For ZNE, every factor that realizes 1 reuses the unfolded counts. Each other factor runs a folded ensemble with the same shot shares and its own seed range, even when two requested factors realize the same fold. The $j$-th folded ensemble, starting at 1, runs instance $i$ with seed $\mathrm{seed} + j \cdot n + i$ modulo $2^{63}$ for $n$ instances. `zne_extrapolate_counts` fits the realized factors over the classical slots that hold measurement results when the circuit exposes them. An error in the unmitigated runs is raised. Mitigation failures are recorded with the unmitigated counts.
 
 `EnsembleRun` holds `counts` (merged, untwirled). It also holds `mthree_probs` or `mthree_error`, and `zne_probs` or `zne_error`, each `None` when not requested. `zne_realized_factors` is recorded once every folded run has succeeded.
 
@@ -1012,7 +1015,7 @@ True
 
 `qbalance.mitigation.mitigate_twirled_counts(backend, raw_counts, flip_maps, measured_qubits, calibration_shots=10000, seed=None, clbits=None) -> dict[str, float]`
 
-M3 for a measurement-twirled ensemble: calibrates once, corrects each instance's raw counts (the calibration describes the physical readout, which only matches counts as measured), untwirls each with its own flip map, combines the instances weighted by their shots, and projects the result onto the nearest probability distribution. `seed` seeds the calibration on a local simulator -- the `AerSimulator` created for `GenericBackendV2`, or the backend itself for Aer and `fake:ibm` snapshots, whose calibration jobs all run with `seed_simulator=seed` while the backend object is left unmodified -- which makes the result reproducible there; hardware calibrates as it runs. `raw_counts` and `flip_maps` must have the same length and hold at least one shot.
+M3 for a measurement-twirled ensemble: calibrates once, corrects each instance's raw counts (the calibration describes the physical readout, which only matches counts as measured), untwirls each with its own flip map, combines the instances weighted by their shots, and projects the result onto the nearest probability distribution. `seed` seeds the calibration on a local simulator -- an independent `AerSimulator` using the `GenericBackendV2` instance's active noise settings, or the backend itself for Aer and `fake:ibm` snapshots, whose calibration jobs all run with `seed_simulator=seed` while the backend object is left unmodified -- which makes the result reproducible there; hardware calibrates as it runs. On simulators without a native X gate, the calibration prepares its states in the simulator's basis on the original physical qubits. `raw_counts` and `flip_maps` must have the same length and hold at least one shot.
 
 ```pycon
 >>> from qbalance.mitigation import mitigate_twirled_counts
@@ -1078,7 +1081,7 @@ $$
 U \left(U^\dagger U\right)^{(k-1)/2}
 $$
 
-and re-appends the measurements, returning `circuit` itself when $k = 1$. The split is made per qubit, so gates listed after another qubit's measurement are folded too. Every measurement must be terminal (nothing later touches its qubit or classical bit), or `ValueError` is raised. A reset that acts on its qubit before anything else does only re-prepares $|0\rangle$, so it runs once, ahead of the folded unitary (Qiskit keeps a `reset(range(n))` preamble at every optimization level); any other reset is part of the unitary and cannot be inverted, so folding raises `CircuitError`. Folding appends `circuit.inverse()`, whose adjoint gates (for example `sxdg`) may lie outside a backend's basis; fold compiled circuits with `fold_global_for_backend`.
+and re-appends the terminal measurements and independent classical stores in their original relative order. It returns `circuit` itself when $k = 1$. The split is made per qubit, so gates listed after another qubit's measurement are folded too. Every measurement must be terminal (nothing later touches its qubit or classical bit), or `ValueError` is raised. A reset that acts on its qubit before anything else does only re-prepares $|0\rangle$, so it runs once, ahead of the folded unitary (Qiskit keeps a `reset(range(n))` preamble at every optimization level); any other reset is part of the unitary and cannot be inverted, so folding raises `CircuitError`. Folding appends `circuit.inverse()`, whose adjoint gates (for example `sxdg`) may lie outside a backend's basis; fold compiled circuits with `fold_global_for_backend`.
 
 ```pycon
 >>> from qbalance.mitigation import fold_global
@@ -1107,15 +1110,15 @@ True
 
 ### `parity_expectation_value`
 
-`qbalance.mitigation.zne.parity_expectation_value(distribution) -> float`
+`qbalance.mitigation.zne.parity_expectation_value(distribution, *, clbits=None) -> float`
 
-The $Z$-parity expectation over every measured bit of a counts or (quasi-)probability mapping,
+The $Z$-parity expectation over the selected bits of a counts or (quasi-)probability mapping,
 
 $$
 \langle Z^{\otimes m} \rangle = \frac{\sum_b (-1)^{|b|}\, p_b}{\sum_b p_b},
 $$
 
-where $|b|$ is the number of ones in outcome $b$ (register separators ignored). It is the observable ZNE extrapolates and that uncut, mitigated, and cut executions report. A mapping without positive total weight raises `ValueError`.
+Here $|b|$ counts ones in outcome $b$ at the indices in `clbits`. Index 0 is the rightmost bit. Register separators are ignored. The default uses every bit in the keys. The workflow selects measurement output slots when it computes parity. Non-finite weights or a nonpositive total weight raise `ValueError`.
 
 ```pycon
 >>> from qbalance.mitigation.zne import parity_expectation_value
@@ -1125,9 +1128,9 @@ where $|b|$ is the number of ones in outcome $b$ (register separators ignored). 
 
 ### `zne_extrapolate_counts`
 
-`qbalance.mitigation.zne_extrapolate_counts(factors, counts_per_factor, degree=1) -> dict[str, float]`
+`qbalance.mitigation.zne_extrapolate_counts(factors, counts_per_factor, degree=1, *, clbits=None) -> dict[str, float]`
 
-Extrapolates the parity to zero noise. For each factor $\lambda_i$ it computes $y_i = \langle Z^{\otimes m}\rangle$ from the counts, fits a degree-$d$ polynomial $p$ by least squares, and takes $\hat y_0 = p(0)$. It returns the distribution measured at the factor closest to 1, with its even- and odd-parity outcomes rescaled to the masses
+Extrapolates the parity to zero noise. Use `clbits` to select right-indexed classical slots for the parity fit. The returned probability keys still cover every bit. For each factor $\lambda_i$ it computes $y_i = \langle Z^{\otimes m}\rangle$ from the counts, fits a degree-$d$ polynomial $p$ by least squares, and takes $\hat y_0 = p(0)$. It returns the distribution measured at the factor closest to 1, with its even- and odd-parity outcomes rescaled to the masses
 
 $$
 P_{\mathrm{even}} = \min\!\left(1, \max\!\left(0, \frac{1 + \hat y_0}{2}\right)\right), \qquad P_{\mathrm{odd}} = 1 - P_{\mathrm{even}},
@@ -1167,7 +1170,7 @@ Requires the `cutting` extra (`qiskit-addon-cutting`).
 
 `qbalance.cutting.prepare_cutting_experiment(circuit, max_subcircuit_qubits, max_backjumps=10000, max_gamma=1e6, max_subexperiments=1024) -> CuttingExperiment | None`
 
-Returns `None` before loading the cutting addon or validating cut-specific constraints when the circuit width is at most `max_subcircuit_qubits`. For wider circuits, the helper splits off terminal measurements to define the observable ($Z$ on each measured qubit). It drops `barrier` and `delay`, unrolls gates on three or more qubits, and removes idle qubits, whose measurements contribute $+1$ to parity. A circuit with no active qubits returns `None`. A circuit whose connected parts each fit is split into those parts. Otherwise, `find_cuts` finds cuts and `num_samples=inf` enumerates every quasi-probability term. Each subexperiment uses a deterministic name `<circuit>_cut_<label>` and quantum register `q` so runs can reuse its compilation. For circuits requiring cutting, non-terminal measurements, classically controlled operations, or more than `max_subexperiments` subexperiments raise `ValueError`.
+Returns `None` before loading the cutting addon or validating cut-specific constraints when the circuit width is at most `max_subcircuit_qubits`. For wider circuits, the helper splits off terminal measurements to define the observable ($Z$ on each measured qubit). It drops `barrier`, `delay`, and independent classical stores, unrolls gates on three or more qubits, and removes idle qubits, whose measurements contribute $+1$ to parity. A circuit with no active qubits returns `None`. A circuit whose connected parts each fit is split into those parts. Otherwise, `find_cuts` finds cuts and `num_samples=inf` enumerates every quasi-probability term. Each subexperiment uses a deterministic name `<circuit>_cut_<label>` and quantum register `q` so runs can reuse its compilation. For circuits requiring cutting, non-terminal measurements, classically controlled operations, or more than `max_subexperiments` subexperiments raise `ValueError`.
 
 ### `CuttingExperiment`
 
@@ -1211,7 +1214,7 @@ Candidate metrics for a cut strategy. Every subexperiment runs as a circuit of i
 
 `qbalance.cutting.run_cutting_experiment(experiment, compiled, backend, shots, seed=None) -> float`
 
-Runs the compiled subexperiments (per label, in the experiment's order) through `BackendSamplerV2` with `shots` shots each and reconstructs the original circuit's $\langle Z^{\otimes m}\rangle$. When the backend accepts `seed_simulator`, partition $i$ uses `seed + i` (starting at $i=0$) so partitions use separate simulator streams. A circuit that measured nothing raises `ValueError`. A GHZ state on an even number of qubits has parity exactly $+1$; the noisy backend here gives:
+Runs the compiled subexperiments (per label, in the experiment's order) through `BackendSamplerV2` with `shots` shots each and reconstructs the original circuit's $\langle Z^{\otimes m}\rangle$. When the backend accepts `seed_simulator`, partition $i$ uses $\mathrm{seed}+i$ modulo $2^{63}$ (starting at $i=0$) for separate simulator streams. A circuit that measured nothing raises `ValueError`. Failed backend results and outcomes wider than the subexperiment's classical memory raise before reconstruction. A GHZ state on an even number of qubits has parity exactly $+1$; the noisy backend here gives:
 
 ```pycon
 >>> from qbalance.cutting import run_cutting_experiment
@@ -1241,7 +1244,7 @@ How `Workload.adjust` and `run_matrix` evaluate a cut candidate. `compile_subexp
 
 `qbalance.cutting.find_cuts_best_effort(circuit, max_subcircuit_qubits, max_backjumps=10000, max_gamma=1e6) -> (cut_circuit, metadata)`
 
-The underlying cut finder: `qiskit_addon_cutting.find_cuts` with these optimization parameters and subcircuit width. The circuit must carry no classical bits. Returns the circuit with its cut instructions and the finder's metadata (`cuts`, `sampling_overhead`, ...).
+The underlying cut finder: `qiskit_addon_cutting.find_cuts` with these optimization parameters and subcircuit width. The circuit must carry no classical bits. `max_gamma` is the optimizer cutoff for the square root of sampling overhead. Its greedy fallback can exceed that cutoff. Returns the circuit with its cut instructions and the finder's metadata (`cuts`, `sampling_overhead`, ...).
 
 ```pycon
 >>> from qbalance.cutting import find_cuts_best_effort
@@ -1262,7 +1265,7 @@ $$
 F(t) = \sum_{i \,:\, x_i \le t} \tilde w_i, \qquad \tilde w_i = \frac{\max(w_i, 0)}{\sum_j \max(w_j, 0)} .
 $$
 
-Samples must be non-empty, one-dimensional, and finite, and weights finite and of the same length; a violation raises `ValueError`. `BalancedWorkload.summary()` and `covars()` apply these to the baseline and selected metric values.
+Samples must be non-empty, one-dimensional, and finite. Weights must be finite and match the sample length. A violation raises `ValueError`. Integer coordinates and weights retain their precision when float64 would erase a distinction. `BalancedWorkload.summary()` and `covars()` apply these to the baseline and selected metric values.
 
 - `weighted_cdf(x, w=None) -> (support, cdf)`: the sorted distinct values and $F$ at each of them (the last is exactly 1).
 - `ks_1d(x1, x2, w1=None, w2=None) -> float`: the Kolmogorov-Smirnov statistic $\sup_t |F_1(t) - F_2(t)|$.
@@ -1403,7 +1406,7 @@ Matrix: `tiny_matrix.json`
 
 ## Compile cache (`qbalance.cache`)
 
-`Workload.adjust` caches compiled ensembles on disk. The cache key includes the cache format and Qiskit versions, backend spec and name, reported calibration and timing data, any legacy basis gates, the circuit's QPY fingerprint, the strategy JSON, and the profile flag. The workflow compiles directly for angle-bounded targets, unset seeds for compilation or enabled twirling, and failures to identify the backend or circuit. It recompiles unreadable entries and logs a failed cache write while keeping the compiled result.
+`Workload.adjust` caches compiled ensembles on disk. The cache key includes the cache format and Qiskit versions, backend spec and name, routing and calibration data, target instruction signatures and timing constraints, backend-selected translation and scheduling plugins, legacy basis gates and instruction durations, the circuit's QPY fingerprint, the strategy JSON, and the profile flag. The workflow compiles directly for angle-bounded targets, unset seeds for compilation or enabled twirling, and failures to identify the inputs or locate the cache. It recompiles unreadable entries and logs a failed cache write while keeping the compiled result.
 
 - `CacheEntry(key, dir)`: where one entry lives.
 - `cache_dir(root=None) -> Path`: `<root>/cache`, with `root` defaulting to the platform cache directory (`qbalance.utils.default_cache_dir()`).
@@ -1442,7 +1445,9 @@ True
 - `validate_integral(name, value, *, positive=False, non_negative=False) -> int`: validates an integer option, rejecting booleans, and returns it as an `int`; `validate_flag(name, value) -> bool` accepts only booleans (NumPy's included) and returns a `bool`.
 - `backend_display_name(backend) -> str`: a backend's name, whether `name` is an attribute or a method, falling back to its class name.
 - `stable_hash_bytes(data) -> str` and `stable_hash_str(s) -> str`: SHA-256 hex digests, stable across processes (unlike `hash()`).
-- `atomic_write_bytes(path, data)`: writes through a temporary file in the same directory that is renamed into place, so readers never see a partial file, and the file gets the permissions the umask gives any new file; `dump_json(path, obj)` writes sorted, indented JSON that way, and `load_json(path)` reads JSON.
+- `atomic_write_bytes(path, data)` writes to a temporary file beside the destination, then renames it into place. The file gets the permissions the umask gives any new file.
+- `dump_json(path, obj)` writes sorted, indented JSON atomically. It converts NumPy numeric and boolean scalars to native Python values and writes non-finite float values as `null`.
+- `load_json(path)` reads UTF-8, UTF-16, and UTF-32 JSON, including files with a byte-order mark.
 - `replacing_directory(target, *, overwrite=True)` yields an empty staging directory beside `target`. With `overwrite=False`, an existing destination causes `FileExistsError`, including when it appears during staging. When the block completes, whatever is at `target` is moved aside, the staging directory renamed into its place, and the old entry deleted (it is restored should that rename fail); when the block raises, `target` is left untouched and the staging directory removed. The new directory gets the permissions the umask gives any new directory. `save_dataset`, `BalancedWorkload.save`, and `qbalance compile` write through it.
 - `default_cache_dir(app="qbalance") -> Path`: the platform user cache directory for `app`.
 

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import builtins
+import errno
 import runpy
 import sys
 import types
@@ -45,7 +46,7 @@ def test_remaining_branch_coverage(monkeypatch, tmp_path):
     assert nal._safe_get_qubit_readout_error(bad, 0) is None
     assert nal._safe_get_t1(bad, 0) is None
     assert nal._safe_get_t2(bad, 0) is None
-    assert nal._safe_get_2q_error(bad, "cx", 0, 1) is None
+    assert nal._legacy_gate_error(bad, "cx", (0, 1)) is None
     assert nal.estimate_circuit_error(bad, object()) == 1.0
 
     assert (
@@ -187,7 +188,9 @@ def test_remaining_branch_coverage(monkeypatch, tmp_path):
 
     # cli branches: overwrite existing output (shutil.rmtree), qiskit import failure branch, and __main__ invocation
     rec = types.SimpleNamespace(name="c0", artifact="c0.qpy")
-    ds = types.SimpleNamespace(records=[rec], load_circuits=lambda: [_Circ()])
+    ds = types.SimpleNamespace(
+        root=tmp_path, records=[rec], load_circuits=lambda: [_Circ()]
+    )
     monkeypatch.setattr(cli, "load_dataset", lambda p: ds)
     original_from_path = cli.Workload.from_path
     monkeypatch.setattr(
@@ -509,8 +512,164 @@ def test_compile_overwrite_refuses_to_delete_the_source_dataset(tmp_path):
         assert (dataset_dir / "qbalance_dataset.json").is_file()
 
 
-def test_compile_keeps_one_output_per_record_when_stems_collide(tmp_path):
-    """Records "bell.qpy" and "bell.qasm" share a stem but are two circuits."""
+@pytest.mark.parametrize("command", ["adjust", "compile"])
+def test_cli_overwrite_preserves_symlinked_source_artifact(
+    tmp_path, monkeypatch, command
+):
+    from typer.testing import CliRunner
+
+    from qbalance.builtin_data import _make_tiny
+    from qbalance.dataset import CircuitDataset, save_dataset
+
+    dataset = save_dataset(tmp_path / "dataset", _make_tiny()[:1])
+    out = dataset.root / "out"
+    out.mkdir()
+    artifact = dataset.root / dataset.records[0].artifact
+    source = out / "source.qpy"
+    artifact.rename(source)
+    original = source.read_bytes()
+    try:
+        artifact.symlink_to(source)
+    except (NotImplementedError, OSError):
+        pytest.skip("symlinks are not available here")
+
+    def unexpected_load(self):
+        pytest.fail("output conflict should be detected before loading circuits")
+
+    monkeypatch.setattr(CircuitDataset, "load_circuits", unexpected_load)
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            command,
+            str(dataset.root),
+            "-b",
+            "fake:generic:5",
+            "-o",
+            str(out),
+            "--overwrite",
+        ],
+        env={"COLUMNS": "220"},
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "contains the source dataset" in _plain(result.output)
+    assert artifact.read_bytes() == original
+    assert set(out.iterdir()) == {source}
+
+
+@pytest.mark.parametrize(
+    "matrix_name, error, message",
+    [
+        ("report.html", ValueError, "would overwrite the input matrix"),
+        ("matrix.json", IsADirectoryError, "is a directory"),
+    ],
+)
+def test_cli_report_checks_both_destinations_before_writing(
+    tmp_path, matrix_name, error, message
+):
+    from typer.testing import CliRunner
+
+    matrix = tmp_path / matrix_name
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    if matrix_name == "matrix.json":
+        (tmp_path / "report.html").mkdir()
+    markdown = tmp_path / "report.md"
+    markdown.write_text("existing report", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        cli.app, ["report", str(matrix), "-o", str(tmp_path), "--html"]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, error)
+    assert message in str(result.exception)
+    assert matrix.read_text(encoding="utf-8") == '{"results": []}'
+    assert markdown.read_text(encoding="utf-8") == "existing report"
+
+
+@pytest.mark.parametrize("existing_reports", [False, True])
+def test_cli_report_keeps_outputs_if_html_cannot_render(
+    tmp_path, monkeypatch, existing_reports
+):
+    from typer.testing import CliRunner
+
+    from qbalance.errors import OptionalDependencyError
+
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    out = tmp_path / "reports"
+    previous = {"report.md": "previous Markdown", "report.html": "previous HTML"}
+    if existing_reports:
+        out.mkdir()
+        for name, contents in previous.items():
+            (out / name).write_text(contents, encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "jinja2", None)
+    args = ["report", str(matrix), "--out", str(out)]
+
+    result = CliRunner().invoke(cli.app, [*args, "--html"])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, OptionalDependencyError)
+    assert "install qbalance[report]" in str(result.exception)
+    if existing_reports:
+        for name, contents in previous.items():
+            assert (out / name).read_text(encoding="utf-8") == contents
+    else:
+        assert not out.exists()
+
+    markdown_only = CliRunner().invoke(cli.app, args)
+    assert markdown_only.exit_code == 0, markdown_only.output
+    assert (
+        (out / "report.md").read_text(encoding="utf-8").startswith("# qbalance report")
+    )
+
+
+def test_cli_reports_share_one_matrix_snapshot(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+
+    from typer.testing import CliRunner
+
+    from qbalance.utils import atomic_write_bytes
+
+    pytest.importorskip("jinja2")
+    matrix = tmp_path / "run-matrix.json"
+    out = tmp_path / "reports"
+
+    def matrix_bytes(backend):
+        return json.dumps(
+            {"results": [{"backend": backend, "strategy": {}, "metrics": {}}]}
+        ).encode("utf-8")
+
+    matrix.write_bytes(matrix_bytes("first-backend"))
+    read_bytes = Path.read_bytes
+    reads = []
+
+    def read_then_replace(path, *args, **kwargs):
+        contents = read_bytes(path, *args, **kwargs)
+        if path == matrix:
+            reads.append(path)
+            if len(reads) == 1:
+                atomic_write_bytes(matrix, matrix_bytes("second-backend"))
+        return contents
+
+    monkeypatch.setattr(Path, "read_bytes", read_then_replace)
+    result = CliRunner().invoke(
+        cli.app, ["report", str(matrix), "-o", str(out), "--html"]
+    )
+
+    assert result.exit_code == 0, result.output
+    for filename in ("report.md", "report.html"):
+        contents = (out / filename).read_text(encoding="utf-8")
+        assert "first-backend" in contents
+        assert "second-backend" not in contents
+        assert matrix.name in contents
+    assert reads == [matrix]
+
+
+@pytest.mark.parametrize("stem", ["bell", "b" * 250], ids=["short-stem", "long-stem"])
+def test_compile_keeps_one_output_per_record_when_stems_collide(tmp_path, stem):
+    """QPY and QASM inputs with the same stem each get their own output file."""
     import json
 
     from qiskit import QuantumCircuit, qpy
@@ -523,20 +682,28 @@ def test_compile_keeps_one_output_per_record_when_stems_collide(tmp_path):
     first = QuantumCircuit(1, 1)
     first.x(0)
     first.measure(0, 0)
-    with (dataset_dir / "bell.qpy").open("wb") as handle:
-        qpy.dump(first, handle)
-    (dataset_dir / "bell.qasm").write_text(
-        'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[1];\ncreg c[1];\n'
-        "measure q[0] -> c[0];\n",
-        encoding="utf-8",
-    )
+    qpy_name, qasm_name = f"{stem}.qpy", f"{stem}.qasm"
+    try:
+        with (dataset_dir / qpy_name).open("wb") as handle:
+            qpy.dump(first, handle)
+        (dataset_dir / qasm_name).write_text(
+            'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[1];\ncreg c[1];\n'
+            "measure q[0] -> c[0];\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        if stem != "bell" and (
+            exc.errno == errno.ENAMETOOLONG or getattr(exc, "winerror", None) == 206
+        ):
+            pytest.skip("filesystem does not support the long source filenames")
+        raise
     (dataset_dir / "qbalance_dataset.json").write_text(
         json.dumps(
             {
                 "version": 1,
                 "records": [
-                    {"name": "a", "artifact": "bell.qpy", "format": "qpy"},
-                    {"name": "b", "artifact": "bell.qasm", "format": "qasm"},
+                    {"name": "a", "artifact": qpy_name, "format": "qpy"},
+                    {"name": "b", "artifact": qasm_name, "format": "qasm"},
                 ],
             }
         ),
@@ -551,14 +718,19 @@ def test_compile_keeps_one_output_per_record_when_stems_collide(tmp_path):
     )
 
     assert result.exit_code == 0, result.output
-    assert sorted(p.name for p in (out / "compiled").iterdir()) == [
-        "bell.qpy",
-        "bell_1.qpy",
-    ]
     # meta.json says which file holds which record: the names alone cannot.
     meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
-    assert meta["artifacts"] == {"a": "compiled/bell.qpy", "b": "compiled/bell_1.qpy"}
-    with (out / meta["artifacts"]["b"]).open("rb") as handle:
+    artifacts = meta["artifacts"]
+    assert set(artifacts) == {"a", "b"}
+    assert len(set(artifacts.values())) == 2
+    assert {p.relative_to(out).as_posix() for p in (out / "compiled").iterdir()} == set(
+        artifacts.values()
+    )
+    if stem == "bell":
+        assert artifacts == {"a": "compiled/bell.qpy", "b": "compiled/bell_1.qpy"}
+    with (out / artifacts["a"]).open("rb") as handle:
+        assert qpy.load(handle)[0].count_ops().get("x", 0) == 1
+    with (out / artifacts["b"]).open("rb") as handle:
         assert qpy.load(handle)[0].count_ops().get("x", 0) == 0
 
 
@@ -692,7 +864,7 @@ def test_cli_reports_user_errors_without_a_traceback(tmp_path, monkeypatch, caps
             cli.main()
         captured = capsys.readouterr()
         return exit_info.value.code, types.SimpleNamespace(
-            err=_plain(captured.err), out=_plain(captured.out)
+            err=_plain(captured.err), out=_plain(captured.out), raw_err=captured.err
         )
 
     code, captured = invoke(
@@ -724,6 +896,20 @@ def test_cli_reports_user_errors_without_a_traceback(tmp_path, monkeypatch, caps
         str(tmp_path / "o"),
     )
     assert code == 1 and "Unknown backend kind 'nosuch'" in captured.err
+
+    code, captured = invoke(
+        "compile",
+        str(tmp_path / "ds"),
+        "-b",
+        "fake:generic:5",
+        "-o",
+        str(tmp_path / "o"),
+        "--optimization-level",
+        "4",
+    )
+    assert code == 1
+    assert len(captured.raw_err.splitlines()) == 1
+    assert "Error:" in captured.err and "optimization_level" in captured.err
 
     code, captured = invoke("plugins", "list")
     assert code == 0
@@ -840,6 +1026,161 @@ def test_cli_checks_the_output_directory_before_running(tmp_path, monkeypatch):
     )
     assert result.exit_code == 2 and "use --overwrite" in _plain(result.output)
     assert ran == []  # nothing was computed
+
+
+@pytest.mark.parametrize("use_default_cache", [False, True])
+def test_adjust_rejects_compile_cache_inside_output_before_work(
+    tmp_path, monkeypatch, use_default_cache
+):
+    from typer.testing import CliRunner
+
+    from qbalance import cache
+
+    out = tmp_path / "balanced"
+    cache_root = out / "compile-cache"
+    args = ["adjust", str(tmp_path / "dataset"), "-b", "fake:generic:5", "-o", str(out)]
+    if use_default_cache:
+        monkeypatch.setattr(cache, "default_cache_dir", lambda _: cache_root)
+        out.mkdir()
+        (out / "prior-results.json").write_text("{}", encoding="utf-8")
+        args.append("--overwrite")
+    else:
+        args.extend(["--cache-root", str(cache_root)])
+
+    def unexpected_load(*args, **kwargs):
+        pytest.fail(
+            "cache and output conflict should be detected before dataset loading"
+        )
+
+    monkeypatch.setattr(cli.Workload, "from_path", unexpected_load)
+    result = CliRunner().invoke(cli.app, args, env={"COLUMNS": "220"})
+
+    assert result.exit_code == 2, result.output
+    assert "The compile cache would be inside --out" in _plain(result.output)
+    if use_default_cache:
+        assert (out / "prior-results.json").read_text(encoding="utf-8") == "{}"
+    else:
+        assert not out.exists()
+    assert not cache_root.exists()
+
+
+@pytest.mark.parametrize("indirect", [False, True])
+def test_adjust_refuses_output_that_would_remove_cache_path(
+    tmp_path, monkeypatch, indirect
+):
+    from typer.testing import CliRunner
+
+    out = tmp_path / "balanced"
+    out.mkdir()
+    prior = out / "prior-results.json"
+    prior.write_text("{}", encoding="utf-8")
+    external = tmp_path / "external-cache"
+    external.mkdir()
+    link = out / "cache-link"
+    cache_root = tmp_path / "cache-access" if indirect else link
+    try:
+        link.symlink_to(external, target_is_directory=True)
+        if indirect:
+            cache_root.symlink_to(link, target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip("symlinks are not available here")
+
+    def unexpected_load(*args, **kwargs):
+        pytest.fail(
+            "cache and output conflict should be detected before dataset loading"
+        )
+
+    monkeypatch.setattr(cli.Workload, "from_path", unexpected_load)
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "adjust",
+            str(tmp_path / "dataset"),
+            "-b",
+            "fake:generic:5",
+            "-o",
+            str(out),
+            "--cache-root",
+            str(cache_root),
+            "--overwrite",
+        ],
+        env={"COLUMNS": "220"},
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "Choose a --cache-root outside the output directory" in _plain(result.output)
+    assert cache_root.samefile(external)
+    assert prior.read_text(encoding="utf-8") == "{}"
+
+
+@pytest.mark.parametrize("error", [OSError, RuntimeError])
+def test_adjust_proceeds_when_default_cache_lookup_fails(tmp_path, monkeypatch, error):
+    from typer.testing import CliRunner
+
+    from qbalance import cache
+    from qbalance.builtin_data import _make_tiny
+    from qbalance.dataset import save_dataset
+
+    def inaccessible_cache(_):
+        raise error("cache unavailable")
+
+    monkeypatch.setattr(cache, "default_cache_dir", inaccessible_cache)
+    dataset = save_dataset(tmp_path / "dataset", _make_tiny()[:1])
+    out = tmp_path / "balanced"
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "adjust",
+            str(dataset.root),
+            "-b",
+            "fake:generic:5",
+            "-o",
+            str(out),
+            "--max-candidates",
+            "1",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert (out / "results.json").is_file()
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16", "utf-32"])
+def test_adjust_reads_strategy_and_objective_json_with_bom(tmp_path, encoding):
+    from typer.testing import CliRunner
+
+    from qbalance import load_balanced_workload
+    from qbalance.builtin_data import _make_tiny
+    from qbalance.dataset import save_dataset
+
+    dataset = save_dataset(tmp_path / "dataset", _make_tiny()[:1])
+    strategy = tmp_path / "strategy.json"
+    strategy.write_bytes('{"optimization_level": 3}'.encode(encoding))
+    objective = tmp_path / "objective.json"
+    objective.write_bytes('{"depth": 2.5}'.encode(encoding))
+    out = tmp_path / "balanced"
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "adjust",
+            str(dataset.root),
+            "-b",
+            "fake:generic:5",
+            "-o",
+            str(out),
+            "--cache-root",
+            str(tmp_path / "cache"),
+            "--strategies",
+            str(strategy),
+            "--objective",
+            str(objective),
+        ],
+    )
+
+    assert result.exit_code == 0, result.exception
+    workload = load_balanced_workload(out)
+    assert workload.objective.weights == {"depth": 2.5}
+    assert workload.selections["bell"].spec.optimization_level == 3
 
 
 def test_cli_help_describes_every_command_and_option():

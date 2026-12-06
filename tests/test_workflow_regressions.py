@@ -12,12 +12,14 @@ import numpy as np
 import pytest
 from qiskit import QuantumCircuit
 from qiskit.circuit import Parameter
-from qiskit.circuit.library import RZGate, XGate
-from qiskit.transpiler import Target
+from qiskit.circuit.library import RXGate, RZGate, SXGate, UnitaryGate, XGate
+from qiskit.providers.fake_provider import GenericBackendV2
+from qiskit.transpiler import CouplingMap, InstructionDurations, Target
 
 from qbalance.benchmarking import matrix
 from qbalance.dataset import DATASET_INDEX, CircuitDataset, save_dataset
 from qbalance.errors import QBalanceError
+from qbalance.execution.ensemble import EnsembleRun
 from qbalance.objectives import Objective
 from qbalance.strategies import Strategy, StrategySpec
 from qbalance.workflow import workload
@@ -70,6 +72,110 @@ def test_empty_exception_message_is_reported_as_a_failed_trial(tmp_path, monkeyp
     )
     metrics = json.loads(path.read_text(encoding="utf-8"))["results"][0]["metrics"]
     assert metrics == {"compile_error": "TimeoutError"}
+
+
+def test_matrix_resolves_every_backend_before_starting_trials(tmp_path, monkeypatch):
+    dataset = save_dataset(tmp_path / "dataset", [QuantumCircuit(1, name="q")])
+    trials = []
+
+    def record_trial(*args, **options):
+        trials.append(args)
+        return {}
+
+    monkeypatch.setattr(matrix, "_evaluate_trial", record_trial)
+
+    with pytest.raises(QBalanceError, match="Unknown backend kind"):
+        matrix.run_matrix(
+            dataset.root,
+            ["fake:generic:2", "unknown-backend"],
+            [StrategySpec()],
+            tmp_path / "matrix.json",
+            execute=True,
+        )
+
+    assert not trials
+    assert not (tmp_path / "matrix.json").exists()
+
+
+def test_matrix_checks_the_output_parent_before_starting_trials(tmp_path, monkeypatch):
+    dataset = save_dataset(tmp_path / "dataset", [QuantumCircuit(1, name="q")])
+    occupied = tmp_path / "file.txt"
+    occupied.write_text("keep this", encoding="utf-8")
+
+    def unexpected_trial(*args, **options):
+        pytest.fail("a trial started before validating the output directory")
+
+    monkeypatch.setattr(matrix, "_evaluate_trial", unexpected_trial)
+    with pytest.raises(OSError):
+        matrix.run_matrix(
+            dataset.root,
+            ["fake:generic:2"],
+            [StrategySpec()],
+            occupied / "matrix.json",
+            execute=True,
+        )
+    assert occupied.read_text(encoding="utf-8") == "keep this"
+
+
+def test_matrix_reports_comparable_measured_parity_for_every_path(tmp_path):
+    pytest.importorskip("qiskit_aer")
+    pytest.importorskip("qiskit_addon_cutting")
+    pytest.importorskip("mthree")
+    circuit = QuantumCircuit(2, 3, name="measured")
+    circuit.x([0, 1])
+    circuit.store(circuit.clbits[2], True)
+    circuit.measure([0, 1], [0, 1])
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+
+    path = matrix.run_matrix(
+        dataset.root,
+        ["aer:simulator"],
+        [
+            StrategySpec(mthree=True, zne=True),
+            StrategySpec(cutting=True, max_subcircuit_qubits=1),
+        ],
+        tmp_path / "matrix.json",
+        execute=True,
+        shots=16,
+        seed=2,
+    )
+
+    uncut, cut = [
+        row["metrics"]
+        for row in json.loads(path.read_text(encoding="utf-8"))["results"]
+    ]
+    assert uncut["counts"] == {"111": 16}
+    assert uncut["parity_clbits"] == [0, 1]
+    assert uncut["raw_parity_expval"] == 1.0
+    assert uncut["mitigated_parity_expval"] == 1.0
+    assert uncut["zne_parity_expval"] == 1.0
+    assert cut["cut_parity_expval"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "counts, error_key", [({}, "exec_error"), ({"1": 4}, "mthree_error")]
+)
+def test_matrix_preserves_counts_and_attributes_invalid_parity(
+    counts, error_key, monkeypatch
+):
+    monkeypatch.setattr(matrix, "compile_ensemble", lambda *a, **kw: ([object()], {}))
+    result = EnsembleRun(counts=counts, mthree_probs={})
+    monkeypatch.setattr(matrix, "run_ensemble", lambda *a, **kw: result)
+
+    metrics = matrix._evaluate_trial(
+        QuantumCircuit(1),
+        object(),
+        StrategySpec(mthree=True),
+        zne_factors=(),
+        execute=True,
+        shots=4,
+        seed=0,
+        profile=False,
+    )
+
+    assert metrics["counts"] == counts
+    assert "positive total weight" in metrics[error_key]
+    assert "mitigated_parity_expval" not in metrics
 
 
 def test_archive_published_during_export_is_preserved(tmp_path, monkeypatch):
@@ -177,6 +283,116 @@ def test_changed_legacy_basis_does_not_reuse_the_old_compilation(tmp_path, monke
     assert depth("shared") == fresh_depth
 
 
+def test_failed_legacy_basis_lookup_does_not_match_an_unconstrained_cache(
+    tmp_path, monkeypatch
+):
+    circuit = QuantumCircuit(1, name="q")
+    circuit.x(0)
+    state = SimpleNamespace(basis=None, fail_once=False)
+
+    def configuration():
+        if state.fail_once:
+            state.fail_once = False
+            raise TimeoutError("temporarily unavailable")
+        return SimpleNamespace(basis_gates=state.basis)
+
+    backend = SimpleNamespace(name="legacy", configuration=configuration)
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    work = workload.Workload.from_dataset(dataset).set_target("legacy")
+    spec = StrategySpec(optimization_level=1, routing_method="sabre")
+
+    def depth(cache):
+        result = work.adjust(
+            strategies=[spec], objective={"depth": 1}, cache_root=tmp_path / cache
+        )
+        return result.selections["q"].metrics["depth"]
+
+    assert depth("shared") == 1
+    state.basis = ["sx", "rz"]
+    state.fail_once = True
+    rerun = depth("shared")
+    assert rerun == depth("fresh") > 1
+
+
+def test_changed_legacy_timing_invalidates_cached_dd_padding(tmp_path, monkeypatch):
+    circuit = QuantumCircuit(1, 1, name="q")
+    circuit.x(0)
+    circuit.delay(100, 0, "dt")
+    circuit.measure(0, 0)
+    backend = SimpleNamespace(
+        name="legacy",
+        configuration=lambda: SimpleNamespace(basis_gates=["x", "delay", "measure"]),
+    )
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    work = workload.Workload.from_dataset(dataset).set_target("legacy")
+    spec = StrategySpec(dynamical_decoupling=True, dd_sequence="XX")
+
+    def padded(x_ticks, cache):
+        backend.instruction_durations = InstructionDurations(
+            [("x", [0], x_ticks, "dt"), ("measure", [0], 10, "dt")], dt=1e-9
+        )
+        result = work.adjust(
+            strategies=[spec], objective={"depth": 1}, cache_root=tmp_path / cache
+        )
+        return result.selections["q"].metrics["dd_applied"]
+
+    assert padded(5, "shared") is True
+    assert padded(80, "fresh") is False
+    assert padded(80, "shared") is False
+
+
+@pytest.mark.parametrize("change", ["legacy-readout", "routing-map"])
+def test_changed_backend_inputs_invalidate_cached_metrics(
+    tmp_path, monkeypatch, change
+):
+    if change == "legacy-readout":
+        circuit = QuantumCircuit(1, 1, name="q")
+        circuit.measure(0, 0)
+        readout = SimpleNamespace(name="readout_error", value=0.125)
+        properties = SimpleNamespace(last_update_date="unchanged", qubits=[[readout]])
+        backend = SimpleNamespace(
+            name="legacy",
+            configuration=lambda: SimpleNamespace(basis_gates=["measure"]),
+            properties=lambda: properties,
+        )
+        spec = StrategySpec(optimization_level=1, routing_method="sabre")
+    else:
+        circuit = QuantumCircuit(2, 2, name="q")
+        circuit.cx(0, 1)
+        circuit.measure([0, 1], [0, 1])
+        target = GenericBackendV2(4, seed=1).target
+        for qubit in range(4):
+            target["measure"][(qubit,)].error = 0.1 if qubit < 2 else 0.25
+        backend = SimpleNamespace(
+            name="routed", target=target, coupling_map=CouplingMap([(0, 1), (1, 0)])
+        )
+        spec = StrategySpec(
+            layout_method="qbalance_noise_aware", routing_method="sabre"
+        )
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    work = workload.Workload.from_dataset(dataset).set_target("backend")
+
+    def estimated_error(cache):
+        result = work.adjust(
+            strategies=[spec],
+            objective={"estimated_error": 1},
+            cache_root=tmp_path / cache,
+        )
+        return result.selections["q"].metrics["estimated_error"]
+
+    before = estimated_error("shared")
+    if change == "legacy-readout":
+        readout.value = 0.5
+    else:
+        backend.coupling_map = CouplingMap([(2, 3), (3, 2)])
+    after = estimated_error("fresh")
+    assert after > before
+    assert estimated_error("shared") == after
+
+
 @pytest.mark.skipif(
     not hasattr(Target, "has_angle_bounds"), reason="Target lacks angle-bound support"
 )
@@ -205,6 +421,106 @@ def test_angle_bounded_target_skips_unrestricted_compile_cache(tmp_path, monkeyp
     with pytest.raises(QBalanceError, match="compile_failed"):
         adjust(-pi / 2, "negative")
     assert adjust(pi / 2, "positive").selections["q"].metrics["depth"] == 1
+
+
+def test_target_gate_parameter_change_invalidates_cached_compilation(
+    tmp_path, monkeypatch
+):
+    def target_with_rx(angle):
+        target = Target(num_qubits=1)
+        target.add_instruction(RXGate(angle))
+        target.add_instruction(RZGate(Parameter("rz")))
+        target.add_instruction(SXGate())
+        return target
+
+    circuit = QuantumCircuit(1, name="q")
+    circuit.rx(0.4, 0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    backend = SimpleNamespace(name="rx", target=target_with_rx(Parameter("rx")))
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    work = workload.Workload.from_dataset(dataset).set_target("rx")
+    spec = StrategySpec(optimization_level=2)
+    compile_circuit = workload.compile_ensemble
+    compiled = []
+
+    def record_compile(circuit, **options):
+        compiled.append(options["spec"])
+        return compile_circuit(circuit, **options)
+
+    monkeypatch.setattr(workload, "compile_ensemble", record_compile)
+
+    def depth(root):
+        balanced = work.adjust(
+            strategies=[spec], objective={"depth": 1}, cache_root=tmp_path / root
+        )
+        return balanced.selections["q"].metrics["depth"]
+
+    assert depth("shared") == 1
+    assert compiled.count(spec) == 1
+    backend.target = target_with_rx(Parameter("rx"))
+    assert depth("shared") == 1
+    assert compiled.count(spec) == 1
+
+    backend.target = target_with_rx(pi / 2)
+    # Qiskit versions can translate fixed-angle targets differently. The
+    # cached path must consult the new target and match fresh compilation.
+    updated_depth = depth("shared")
+    assert compiled.count(spec) == 2
+    assert updated_depth == depth("fresh")
+
+
+def test_target_fingerprint_includes_matrix_parameters():
+    def fingerprint(matrix):
+        target = Target(num_qubits=1)
+        target.add_instruction(UnitaryGate(matrix))
+        return workload._calibration_fingerprint(SimpleNamespace(target=target))
+
+    identity = fingerprint(np.eye(2))
+    assert identity != "unknown"
+    assert identity == fingerprint(np.eye(2))
+    assert identity != fingerprint(np.array([[0, 1], [1, 0]]))
+
+
+@pytest.mark.parametrize(
+    "stage, before, after",
+    [("scheduling", "asap", "alap"), ("translation", "translator", "synthesis")],
+)
+def test_backend_stage_plugin_changes_invalidate_workload_cache(
+    tmp_path, monkeypatch, stage, before, after
+):
+    circuit = QuantumCircuit(2, 2, name="q")
+    circuit.h(0)
+    circuit.cx(0, 1)
+    circuit.measure([0, 1], [0, 1])
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    backend = GenericBackendV2(2, seed=0)
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    work = workload.Workload.from_dataset(dataset).set_target("backend")
+    spec = StrategySpec(optimization_level=1, routing_method="sabre")
+    plugin = before
+    monkeypatch.setattr(
+        backend, f"get_{stage}_stage_plugin", lambda: plugin, raising=False
+    )
+
+    def adjust(root):
+        result = work.adjust(
+            strategies=[spec], cache_root=tmp_path / root, profile=True
+        )
+        return result.selections["q"].metrics["pass_profile"]
+
+    original = adjust("shared")
+    assert adjust("shared") == original
+
+    plugin = after
+    updated = adjust("shared")
+    fresh = adjust("fresh")
+    assert [p["name"] for p in updated["passes"]] != [
+        p["name"] for p in original["passes"]
+    ]
+    assert [p["name"] for p in updated["passes"]] == [
+        p["name"] for p in fresh["passes"]
+    ]
+    assert adjust("shared") == updated
 
 
 @pytest.mark.parametrize(
@@ -261,6 +577,28 @@ def test_circuit_without_a_fingerprint_skips_the_cache(tmp_path, monkeypatch):
         circuit, object(), StrategySpec(), False, tmp_path
     )
     assert instances == [circuit]
+
+
+def test_unavailable_cache_root_does_not_prevent_workload_adjustment(
+    tmp_path, monkeypatch
+):
+    circuit = QuantumCircuit(1, name="q")
+    circuit.x(0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+
+    def unavailable(_app):
+        raise PermissionError("cache location is unavailable")
+
+    monkeypatch.setattr("qbalance.cache.default_cache_dir", unavailable)
+    adjusted = (
+        workload.Workload.from_dataset(dataset)
+        .set_target("fake:generic:2")
+        .adjust(
+            strategies=[StrategySpec(optimization_level=1, routing_method="sabre")],
+            objective={"depth": 1},
+        )
+    )
+    assert adjusted.selections["q"].metrics["depth"] == 1
 
 
 def test_failed_calibration_lookup_bypasses_the_compile_cache(tmp_path, monkeypatch):

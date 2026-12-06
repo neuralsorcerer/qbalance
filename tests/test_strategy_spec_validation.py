@@ -182,6 +182,21 @@ def test_seeds_must_be_non_negative(field):
     assert getattr(StrategySpec(**{field: None}), field) is None
 
 
+@pytest.mark.parametrize(
+    "field, knobs",
+    [("seed_transpiler", {}), ("seed_suppression", {"pauli_twirling": True})],
+)
+def test_seeds_used_by_qiskit_fit_an_unsigned_64_bit_integer(field, knobs):
+    assert getattr(StrategySpec(**knobs, **{field: 2**64 - 1}), field) == 2**64 - 1
+    with pytest.raises(ValueError, match=f"{field} must be at most"):
+        StrategySpec(**knobs, **{field: 2**64})
+
+
+def test_measurement_only_twirling_keeps_large_numpy_seeds():
+    spec = StrategySpec(measurement_twirling=True, seed_suppression=2**80)
+    assert spec.seed_suppression == 2**80
+
+
 def test_zne_degree_must_fit_the_realized_fold_factors():
     """(1, 2, 3) folds at (1, 3, 3): two noise levels cannot fit a quadratic."""
     with pytest.raises(ValueError, match="distinct fold factors"):

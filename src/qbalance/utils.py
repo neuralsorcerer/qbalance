@@ -44,6 +44,18 @@ def _atomic_write_lock(path: Path) -> threading.Lock:
     return _ATOMIC_WRITE_LOCKS[hash(normalized_path) % len(_ATOMIC_WRITE_LOCKS)]
 
 
+def linked_path_targets(path: Path, inspected: set[Path]) -> Iterable[Path]:
+    """Yield the immediate targets of links along an absolute access path."""
+    for part in (path, *path.parents):
+        if part in inspected:
+            continue
+        inspected.add(part)
+        if part.is_symlink():
+            target = part.parent.resolve() / part.readlink()
+            yield target
+            yield from linked_path_targets(target, inspected)
+
+
 # Temporary entries are staged under random names beside their destination and
 # renamed into place.  tempfile.mkstemp and mkdtemp would pick the names too,
 # but they create owner-only entries (0600 and 0700) meant to stay private; the
@@ -143,16 +155,20 @@ def backend_display_name(backend: Any) -> str:
 def finite_float_or_none(value: Any) -> Optional[float]:
     """Convert a real scalar to a finite float, returning None for unusable values."""
     if isinstance(value, np.ndarray):
-        if value.ndim != 0:
+        if value.ndim != 0 or value.dtype.kind in "Mm":
             return None
         value = value.item()
-    if isinstance(value, (complex, np.complexfloating)):
+    if isinstance(value, (complex, np.complexfloating, np.datetime64, np.timedelta64)):
         return None
     try:
         result = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
     return result if math.isfinite(result) else None
+
+
+# Qiskit routing and Pauli twirling take unsigned 64-bit seeds.
+QISKIT_MAX_SEED = (1 << 64) - 1
 
 
 def validate_integral(
@@ -227,6 +243,18 @@ def stable_hash_str(s: str) -> str:
     return stable_hash_bytes(s.encode("utf-8"))
 
 
+def _replace_with_retry(source: Path, destination: Path) -> None:
+    """Replace a path despite brief sharing violations on Windows."""
+    for attempt in range(8):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError:
+            if attempt == 7:
+                raise
+            time.sleep(min(0.001 * (2**attempt), 0.05))
+
+
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     """Write ``data`` to ``path`` so readers never observe a partial file.
 
@@ -255,19 +283,10 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         try:
             with os.fdopen(handle, "wb") as stream:
                 stream.write(data)
-            # A reader or another process can still hold the destination open
-            # briefly on Windows.  Retry the same completed temporary file so
-            # the replacement remains atomic.
-            for attempt in range(8):
-                try:
-                    os.replace(tmp_path, path)
-                    break
-                except PermissionError:
-                    if attempt == 7:
-                        raise
-                    time.sleep(min(0.001 * (2**attempt), 0.05))
+            _replace_with_retry(tmp_path, path)
         except BaseException:
-            tmp_path.unlink(missing_ok=True)
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
             raise
 
 
@@ -282,7 +301,8 @@ def replacing_directory(target: Path, *, overwrite: bool = True) -> Iterator[Pat
     into its place, and the old entry deleted; should that rename fail, the
     old entry is put back. With ``overwrite=False``, a target created while
     staging is preserved. The new directory gets the permissions the umask
-    gives any newly created directory.
+    gives any newly created directory. If restoring the previous output also
+    fails, the error identifies the recovery path beside ``target``.
 
     Args:
         target: Directory to create or replace.
@@ -293,7 +313,9 @@ def replacing_directory(target: Path, *, overwrite: bool = True) -> Iterator[Pat
 
     Raises:
         OSError: If the staging directory cannot be created or swapped in.
+        ValueError: If ``overwrite`` is not a boolean.
     """
+    overwrite = validate_flag("overwrite", overwrite)
     target = Path(target).absolute()
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = _create_temporary_directory(target.parent, prefix=_TEMPORARY_PREFIX)
@@ -307,13 +329,22 @@ def replacing_directory(target: Path, *, overwrite: bool = True) -> Iterator[Pat
                 if os.path.lexists(target):
                     if not overwrite:
                         raise FileExistsError(f"{target} exists (use overwrite=True)")
-                    os.replace(target, backup)
+                    _replace_with_retry(target, backup)
                     backed_up = True
-                os.replace(staging, target)
+                _replace_with_retry(staging, target)
                 committed = True
             except BaseException as exc:
                 if backed_up and not os.path.lexists(target):
-                    os.replace(backup, target)
+                    try:
+                        _replace_with_retry(backup, target)
+                    except OSError as restore_error:
+                        recovery = (
+                            f"The previous output remains at {backup}. "
+                            f"Restoring it to {target} failed ({restore_error})."
+                        )
+                        if isinstance(exc, OSError):
+                            raise OSError(f"{exc}. {recovery}") from exc
+                        exc.add_note(recovery)
                 if (
                     not overwrite
                     and isinstance(exc, OSError)
@@ -337,18 +368,23 @@ def replacing_directory(target: Path, *, overwrite: bool = True) -> Iterator[Pat
 
 
 def strict_json_value(value: Any) -> Any:
-    """Return ``value`` with every non-finite float replaced by ``None``.
+    """Prepare ``value`` for strict JSON, including NumPy numeric scalars.
 
     ``json.dumps`` writes NaN and infinity as the bare tokens ``NaN`` and
     ``Infinity``, which are not JSON: strict parsers (JavaScript's
     ``JSON.parse``, most other languages) reject the whole file, and ``jq``
     silently turns ``Infinity`` into ``1.8e308``.  ``null`` is what
-    JavaScript's ``JSON.stringify`` writes for them.  Mappings, lists and
-    tuples are converted recursively (tuples become lists, as in JSON);
-    mapping keys are kept.
+    JavaScript's ``JSON.stringify`` writes for them. NumPy numeric and boolean
+    scalars become their native Python equivalents. Dictionaries, lists and
+    tuples are converted recursively (tuples become lists, as in JSON).
+    Dictionary keys are kept.
     """
-    if isinstance(value, float):
-        return value if np.isfinite(value) else None
+    if isinstance(value, (float, np.floating)):
+        return finite_float_or_none(value)
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, np.integer) and not isinstance(value, np.timedelta64):
+        return int(value)
     if isinstance(value, dict):
         return {key: strict_json_value(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
@@ -363,18 +399,20 @@ def dump_json(path: Path, obj: Dict[str, Any]) -> None:
         TypeError: If ``obj`` is not JSON-serializable.
         OSError: If the file cannot be written.
     """
-    payload = json.dumps(obj, indent=2, sort_keys=True)
+    payload = json.dumps(
+        strict_json_value(obj), indent=2, sort_keys=True, allow_nan=False
+    )
     atomic_write_bytes(path, payload.encode("utf-8"))
 
 
 def load_json(path: Path) -> Dict[str, Any]:
-    """Read and decode the JSON file at ``path``.
+    """Read and decode a UTF-8, UTF-16, or UTF-32 JSON file at ``path``.
 
     Raises:
         OSError: If the file cannot be read.
-        ValueError: If it is not valid JSON (``json.JSONDecodeError``).
+        ValueError: If it cannot be decoded as Unicode JSON.
     """
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_bytes())
     return cast(Dict[str, Any], data)
 
 
@@ -430,17 +468,27 @@ def shares_bit(bits: Any, other: Any) -> bool:
 SCHEDULING_DIRECTIVES = frozenset({"barrier", "delay"})
 
 
-def _classical_resources(operation: Any) -> tuple[list[Any], list[Any]]:
-    """Classical bits and standalone variables referenced outside instruction cargs."""
+def _classical_operands(operation: Any, *, include_write_target: bool) -> Iterator[Any]:
+    """Yield classical expressions read by an instruction and optionally written by it."""
     name = getattr(operation, "name", "")
     condition = getattr(operation, "condition", None)
-    operands = []
     if condition is not None:
-        operands.append(condition[0] if isinstance(condition, tuple) else condition)
+        yield condition[0] if isinstance(condition, tuple) else condition
     elif name == "switch_case":
-        operands.append(operation.target)
+        yield operation.target
     elif name == "store":
-        operands.extend((operation.lvalue, operation.rvalue))
+        from qiskit.circuit.classical import expr
+
+        if include_write_target:
+            yield operation.lvalue
+        elif isinstance(operation.lvalue, expr.Index):
+            yield operation.lvalue.index
+        yield operation.rvalue
+
+
+def _classical_resources(operation: Any) -> tuple[list[Any], list[Any]]:
+    """Classical bits and standalone variables referenced outside instruction cargs."""
+    operands = list(_classical_operands(operation, include_write_target=True))
 
     clbits: list[Any] = []
     variables = [v.var for v in getattr(operation, "iter_captured_vars", lambda: ())()]
@@ -503,6 +551,49 @@ def _counts_as_operation(instruction: Any) -> bool:
 
 
 _T = TypeVar("_T")
+_LOOP_JUMPS = frozenset({"break_loop", "continue_loop"})
+
+
+def executable_instruction_parts(
+    data: Iterable[Any],
+) -> Iterator[tuple[Any, tuple[Any, ...], tuple[Any, ...]]]:
+    """Yield instructions of one block up to its first direct loop jump."""
+    for entry in data:
+        parts = instruction_parts(entry)
+        operation = parts[0]
+        name = getattr(operation, "name", "")
+        if name in _LOOP_JUMPS:
+            break
+        if name == "for_loop" and not operation.params[0]:
+            continue
+        yield parts
+
+
+def _loop_iterations(operation: Any) -> int:
+    """Shorten a for loop when its first iteration is guaranteed to break."""
+    iterations = len(operation.params[0])
+    if iterations > 1:
+        for entry in getattr(operation.blocks[0], "data", None) or ():
+            instruction = instruction_parts(entry)[0]
+            if getattr(instruction, "name", "") == "break_loop":
+                return 1
+            if _may_continue_loop(instruction):
+                return iterations
+    return iterations
+
+
+def _may_continue_loop(operation: Any) -> bool:
+    """Whether an instruction may continue the loop that contains it."""
+    name = getattr(operation, "name", "")
+    if name == "continue_loop":
+        return True
+    if name in {"for_loop", "while_loop"}:
+        return False
+    return any(
+        _may_continue_loop(instruction_parts(entry)[0])
+        for block in getattr(operation, "blocks", None) or ()
+        for entry in block.data
+    )
 
 
 def control_flow_cost(
@@ -515,7 +606,8 @@ def control_flow_cost(
     """Return what one execution of a control-flow ``operation`` costs.
 
     A control-flow instruction stands for the instructions its blocks run, so
-    metrics price it by them: a ``for_loop`` runs its body once per index, an
+    metrics price it by them: a ``for_loop`` runs its body once per index
+    unless a direct break is reached on its first iteration, an
     ``if_else`` or ``switch_case`` its costliest branch (an ``if`` without
     ``else`` may run nothing, so its body is the worst case), and a
     ``while_loop`` or ``box`` its body once -- a while loop's iteration count
@@ -533,10 +625,9 @@ def control_flow_cost(
     blocks = getattr(operation, "blocks", None)
     if not blocks:
         return None
-    costs = [block_cost(block) for block in blocks]
     if getattr(operation, "name", "") == "for_loop":
-        return repeat(costs[0], len(operation.params[0]))
-    return worst(costs)
+        return repeat(block_cost(blocks[0]), _loop_iterations(operation))
+    return worst(block_cost(block) for block in blocks)
 
 
 def _repeated_count(count: int, times: int) -> int:
@@ -550,10 +641,13 @@ def _largest_count(counts: Iterable[int]) -> int:
 
 
 def _has_control_flow(circuit: Any) -> bool:
-    """Whether some instruction of ``circuit`` has blocks (control flow)."""
+    """Whether the circuit contains blocks or a loop jump."""
     return any(
-        getattr(instruction_parts(entry)[0], "blocks", None)
-        for entry in getattr(circuit, "data", None) or ()
+        getattr(operation, "blocks", None)
+        or getattr(operation, "name", "") in _LOOP_JUMPS
+        for operation, _, _ in map(
+            instruction_parts, getattr(circuit, "data", None) or ()
+        )
     )
 
 
@@ -567,8 +661,9 @@ def executed_operation_count(
     of its blocks (see :func:`control_flow_cost`).
     """
     total = 0
-    for entry in getattr(circuit, "data", None) or ():
-        operation, qargs, _ = instruction_parts(entry)
+    for operation, qargs, _ in executable_instruction_parts(
+        getattr(circuit, "data", None) or ()
+    ):
         nested = control_flow_cost(
             operation,
             lambda block: executed_operation_count(block, counts),
@@ -598,8 +693,9 @@ def two_qubit_operation_count(circuit: Any) -> int:
 def _executed_depth(circuit: Any) -> int:
     """Depth of ``circuit`` with every control-flow block priced in layers."""
     levels: Dict[Tuple[str, Any], int] = {}
-    for entry in getattr(circuit, "data", None) or ():
-        operation, qargs, cargs = instruction_parts(entry)
+    for operation, qargs, cargs in executable_instruction_parts(
+        getattr(circuit, "data", None) or ()
+    ):
         weight = control_flow_cost(
             operation,
             _executed_depth,
@@ -740,6 +836,117 @@ def measured_clbits(circuit: Any) -> Optional[list[int]]:
     return sorted(mapping) if mapping else None
 
 
+def measured_output_clbits(circuit: Any) -> Optional[tuple[int, ...]]:
+    """Identify measurement outputs when they are a subset of the count slots.
+
+    Include measurements inside control-flow blocks, whose output slots are
+    mapped through each enclosing instruction. A definite classical assignment
+    that replaces a measurement removes that slot until it is measured again.
+    Return ``None`` when all slots are measured or no output map is available.
+    Return an empty tuple if assignments replaced all measurement outputs.
+    """
+    if not hasattr(circuit, "clbits") or not hasattr(circuit, "data"):
+        return None
+    outputs, measured = _measured_output_bits(circuit)
+    if not measured or len(outputs) == len(circuit.clbits):
+        return None
+    return tuple(sorted(bit_index(circuit, bit) for bit in outputs))
+
+
+def _reachable_measurement_blocks(operation: Any) -> tuple[Any, ...]:
+    """Return blocks that may execute, excluding zero-trip static loops."""
+    if getattr(operation, "name", "") == "for_loop" and not operation.params[0]:
+        return ()
+    return tuple(getattr(operation, "blocks", None) or ())
+
+
+def _measured_output_bits(
+    circuit: Any, incoming: set[Any] | None = None
+) -> tuple[set[Any], bool]:
+    """Collect remaining readout slots and record whether measurements occurred."""
+    from qiskit.circuit import ClassicalRegister
+    from qiskit.circuit.classical import expr
+
+    outputs = set() if incoming is None else incoming.copy()
+    measured = False
+    for entry in circuit.data:
+        operation, _, cargs = instruction_parts(entry)
+        if operation.name == "measure":
+            measured = True
+            outputs.update(cargs)
+        elif operation.name == "store":
+            target = operation.lvalue
+            if isinstance(target, expr.Var):
+                outputs.difference_update(_stored_clbits(operation, cargs))
+            elif (
+                isinstance(target, expr.Index)
+                and isinstance(target.index, expr.Value)
+                and isinstance(target.target, expr.Var)
+                and isinstance(target.target.var, ClassicalRegister)
+                and 0 <= target.index.value < len(target.target.var)
+            ):
+                outputs.discard(target.target.var[target.index.value])
+
+        blocks = _reachable_measurement_blocks(operation)
+        branch_outputs: set[Any] = set()
+        for block in blocks:
+            block_inputs = {
+                bit for bit, outer in zip(block.clbits, cargs) if outer in outputs
+            }
+            block_outputs, block_measured = _measured_output_bits(block, block_inputs)
+            measured = measured or block_measured
+            branch_outputs.update(cargs[bit_index(block, bit)] for bit in block_outputs)
+        if blocks and _measurement_blocks_execute(operation, blocks):
+            outputs.difference_update(cargs)
+        outputs.update(branch_outputs)
+    return outputs, measured
+
+
+def _measurement_blocks_execute(operation: Any, blocks: tuple[Any, ...]) -> bool:
+    """Whether some block executes to completion on every path."""
+    name = operation.name
+    if any(_can_interrupt_measurement_block(block) for block in blocks):
+        return False
+    if name in {"box", "for_loop"}:
+        return True
+    if name == "if_else":
+        return len(blocks) == 2
+    if name != "switch_case":
+        return False
+
+    from qiskit.circuit import ClassicalRegister, Clbit
+    from qiskit.circuit.classical import types
+    from qiskit.circuit.controlflow import CASE_DEFAULT
+
+    labels = [label for cases, _ in operation.cases_specifier() for label in cases]
+    if CASE_DEFAULT in labels:
+        return True
+    target = operation.target
+    if isinstance(target, Clbit) or isinstance(
+        getattr(target, "type", None), types.Bool
+    ):
+        width = 1
+    elif isinstance(target, ClassicalRegister):
+        width = len(target)
+    else:
+        width = target.type.width
+    return len(labels).bit_length() == width + 1 and len(labels) == 1 << width
+
+
+def _can_interrupt_measurement_block(circuit: Any) -> bool:
+    """Whether a loop jump can bypass instructions in this block."""
+    for entry in circuit.data:
+        operation, _, _ = instruction_parts(entry)
+        if operation.name in {"break_loop", "continue_loop"}:
+            return True
+        if operation.name not in {"for_loop", "while_loop"} and any(
+            _can_interrupt_measurement_block(block)
+            for block in _reachable_measurement_blocks(operation)
+        ):
+            return True
+    return False
+
+
 def measurement_mitigation_layout(
     circuit: Any,
 ) -> tuple[list[int], Optional[list[int]]]:
@@ -752,14 +959,14 @@ def measurement_mitigation_layout(
     return [mapping[clbit] for clbit in clbits], clbits
 
 
-def _block_measures(data: Any) -> bool:
+def _contains_measurement(data: Any) -> bool:
     """Whether ``data`` holds a measurement, inside nested blocks too."""
     for entry in data:
         operation = instruction_parts(entry)[0]
         if getattr(operation, "name", "") == "measure":
             return True
-        for block in getattr(operation, "blocks", None) or ():
-            if _block_measures(getattr(block, "data", None) or ()):
+        for block in _reachable_measurement_blocks(operation):
+            if _contains_measurement(getattr(block, "data", None) or ()):
                 return True
     return False
 
@@ -781,9 +988,9 @@ def _reject_conditional_measurements(circuit: Any) -> None:
     """
     try:
         conditional = any(
-            _block_measures(getattr(block, "data", None) or ())
+            _contains_measurement(getattr(block, "data", None) or ())
             for entry in list(getattr(circuit, "data", None) or [])
-            for block in getattr(instruction_parts(entry)[0], "blocks", None) or ()
+            for block in _reachable_measurement_blocks(instruction_parts(entry)[0])
         )
     except ValueError:
         # Not a readable circuit: there is no measurement map to protect.
@@ -860,7 +1067,7 @@ def _read_clbits(operation: Any, cargs: tuple[Any, ...]) -> Iterator[Any]:
     else:
         clbits, _ = _classical_resources(operation)
         yield from clbits
-    for block in getattr(operation, "blocks", None) or ():
+    for block in _reachable_measurement_blocks(operation):
         for entry in block.data:
             nested, _, nested_cargs = instruction_parts(entry)
             for bit in _read_clbits(nested, nested_cargs):
@@ -873,7 +1080,7 @@ def _stored_clbits(operation: Any, cargs: tuple[Any, ...]) -> Iterator[Any]:
         from qiskit.circuit.controlflow import node_resources
 
         yield from node_resources(operation.lvalue).clbits
-    for block in getattr(operation, "blocks", None) or ():
+    for block in _reachable_measurement_blocks(operation):
         for entry in block.data:
             nested, _, nested_cargs = instruction_parts(entry)
             for bit in _stored_clbits(nested, nested_cargs):

@@ -14,11 +14,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from qbalance.errors import OptionalDependencyError
-from qbalance.transpile.suppression import normalize_measurement_flip_map
+from qbalance.transpile.suppression import restore_measurement_flip_maps
 from qbalance.utils import (
     atomic_write_bytes,
     default_cache_dir,
     stable_hash_bytes,
+    strict_json_value,
 )
 
 # Only publication is serialized. Circuit serialization can run concurrently.
@@ -85,25 +86,6 @@ def get_entry(key: str, root: Optional[Path] = None) -> CacheEntry:
     return CacheEntry(key=key, dir=d)
 
 
-def _normalize_cached_meta(meta: Dict[str, Any]) -> Dict[str, Any]:
-    """Return cached metadata with JSON-loaded flip-map keys restored."""
-    if "measurement_flip_map" not in meta and "measurement_flip_maps" not in meta:
-        return meta
-
-    normalized_meta = dict(meta)
-    if "measurement_flip_map" in meta:
-        normalized_meta["measurement_flip_map"] = normalize_measurement_flip_map(
-            meta.get("measurement_flip_map")
-        )
-    if "measurement_flip_maps" in meta:
-        raw_maps = meta.get("measurement_flip_maps")
-        normalized_meta["measurement_flip_maps"] = [
-            normalize_measurement_flip_map(flip_map)
-            for flip_map in (raw_maps if isinstance(raw_maps, list) else [])
-        ]
-    return normalized_meta
-
-
 def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]]:
     """Load every cached circuit of an entry, with its metadata.
 
@@ -142,7 +124,7 @@ def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]
             return None
     elif not isinstance(stored, dict):
         raise ValueError(f"Invalid cache metadata in {meta}")
-    m = _normalize_cached_meta(stored)
+    m = restore_measurement_flip_maps(stored)
     circuits = list(qpy.load(io.BytesIO(payload)))
     if not circuits:
         raise ValueError(f"Cache entry {entry.dir} holds no circuit")
@@ -183,9 +165,14 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
     Raises:
         OptionalDependencyError: If qiskit is not installed.
         OSError: If the entry cannot be written.
+        ValueError: If the ensemble is empty or metadata is not a dictionary.
         Exception: Whatever QPY raises for a circuit it cannot serialize;
             nothing is written then.
     """
+    if isinstance(circuit, (list, tuple)) and not circuit:
+        raise ValueError("Cache entries must contain one or more circuits")
+    if not isinstance(meta, dict):
+        raise ValueError("Cache metadata must be a dictionary")
     try:
         from qiskit import qpy
     except Exception as e:  # pragma: no cover
@@ -194,7 +181,12 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
     buffer = io.BytesIO()
     qpy.dump(circuit, buffer)
     payload = buffer.getvalue()
-    metadata = json.dumps([stable_hash_bytes(payload), meta], indent=2, sort_keys=True)
+    metadata = json.dumps(
+        [stable_hash_bytes(payload), strict_json_value(meta)],
+        indent=2,
+        sort_keys=True,
+        allow_nan=False,
+    )
 
     with _CACHE_WRITE_LOCK:
         atomic_write_bytes(entry.dir / "meta.json", metadata.encode("utf-8"))

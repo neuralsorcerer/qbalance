@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import errno
 import json
+from os.path import realpath
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, BinaryIO, Dict, List, Optional
 
 import typer
 from rich.console import Console
@@ -17,20 +19,34 @@ from rich.table import Table
 
 from qbalance.benchmarking.matrix import run_matrix
 from qbalance.builtin_data import _make_tiny
-from qbalance.dataset import _build_unique_artifact, load_dataset, save_dataset
+from qbalance.cache import cache_dir
+from qbalance.dataset import (
+    CircuitDataset,
+    _build_unique_artifact,
+    _sanitize_artifact_stem,
+    check_dataset_output_directory,
+    load_dataset,
+    save_dataset,
+)
 from qbalance.errors import QBalanceError
 from qbalance.objectives import load_objective
 from qbalance.plugins import list_plugins
-from qbalance.reports.html import render_html
-from qbalance.reports.markdown import render_markdown
+from qbalance.reports.common import (
+    check_report_output,
+    load_matrix,
+    matrix_results,
+    write_report,
+)
+from qbalance.reports.html import _render_html_content
+from qbalance.reports.markdown import _render_markdown_content, render_markdown
 from qbalance.strategies import StrategySpec, load_strategy_specs
-from qbalance.utils import replacing_directory, strict_json_value
+from qbalance.utils import linked_path_targets, replacing_directory, strict_json_value
 from qbalance.workflow.workload import Workload
 
 
-def _strategy_file_or_none(value: Optional[Path]) -> Optional[Path]:
-    """Return a real strategy path, ignoring Typer defaults in direct calls."""
-    return value if isinstance(value, (str, Path)) else None
+def _path_option_or_none(value: Any) -> Optional[Path]:
+    """Return a path option, ignoring Typer defaults in direct calls."""
+    return Path(value) if isinstance(value, (str, Path)) else None
 
 
 def _int_option_or_none(value: Any) -> Optional[int]:
@@ -58,8 +74,8 @@ _USER_ERRORS = (QBalanceError, ValueError, OSError)
 
 def _check_output_dir(
     out: Path, overwrite: bool, source: Optional[Path] = None
-) -> None:
-    """Reject an unusable output directory before any work is done.
+) -> bool:
+    """Reject an unusable output directory and return whether it exists.
 
     ``adjust`` would otherwise run the whole search and only then find, while
     saving, that ``out`` already exists or would delete its own dataset.
@@ -71,7 +87,7 @@ def _check_output_dir(
     out = Path(out)
     # is_symlink() catches a dangling link, which exists() reports as absent.
     if not (out.exists() or out.is_symlink()):
-        return
+        return False
     if not overwrite:
         raise typer.BadParameter(f"{out} exists (use --overwrite)")
     if not out.is_dir():
@@ -83,6 +99,43 @@ def _check_output_dir(
             raise typer.BadParameter(
                 f"{out} contains the source dataset; choose a different --out"
             )
+    return True
+
+
+def _check_dataset_overwrite(dataset: CircuitDataset, out: Path) -> None:
+    """Report a dataset-file conflict as an invalid CLI output path."""
+    try:
+        check_dataset_output_directory(dataset, out)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--out") from exc
+
+
+def _open_compiled_artifact(
+    directory: Path, stem: str, used_outputs: set[str]
+) -> tuple[str, BinaryIO]:
+    """Create a unique artifact, shortening a stem if the filesystem needs it."""
+    while True:
+        name = _build_unique_artifact(stem, used_outputs)
+        try:
+            handle = (directory / name).open("xb")
+        except FileExistsError:
+            # The filesystem can also equate names through Unicode normalization.
+            used_outputs.add(name.casefold())
+            continue
+        except OSError as exc:
+            # Windows reports ERROR_FILENAME_EXCED_RANGE as winerror 206.
+            if (
+                exc.errno != errno.ENAMETOOLONG
+                and getattr(exc, "winerror", None) != 206
+            ):
+                raise
+            shortened = _sanitize_artifact_stem(stem, fallback="circuit")
+            if shortened == stem:
+                raise
+            stem = shortened
+            continue
+        used_outputs.add(name.casefold())
+        return name, handle
 
 
 def main() -> None:
@@ -97,8 +150,9 @@ def main() -> None:
     except _USER_ERRORS as e:
         # soft_wrap keeps paths in the message intact instead of breaking
         # them; highlight=False leaves the message itself uncoloured.
+        message = " ".join(line.strip() for line in str(e).splitlines())
         err_console.print(
-            f"[red]Error:[/red] {escape(str(e))}", soft_wrap=True, highlight=False
+            f"[red]Error:[/red] {escape(message)}", soft_wrap=True, highlight=False
         )
         raise SystemExit(1) from None
 
@@ -182,7 +236,8 @@ def adjust_cmd(
     cache_root: Optional[Path] = typer.Option(
         None,
         "--cache-root",
-        help="Compiled-circuit cache directory (defaults to the platform cache)",
+        help="Compiled-circuit cache directory outside --out "
+        "(defaults to the platform cache)",
     ),
     seed: int = typer.Option(
         0,
@@ -206,32 +261,47 @@ def adjust_cmd(
     kept.  The copied dataset, results.json, and summary.txt are written to
     --out.
     """
-    _check_output_dir(out, overwrite, source=dataset_dir)
-    strategy_path = _strategy_file_or_none(strategies_json)
-    objective_path = _strategy_file_or_none(objective_json)
+    replaces_existing = _check_output_dir(out, overwrite, source=dataset_dir)
+    cache_root = _path_option_or_none(cache_root)
+    cache_paths: list[Path] = []
+    try:
+        compile_cache = cache_dir(cache_root).absolute()
+        cache_paths.extend((compile_cache, Path(realpath(compile_cache))))
+        cache_paths.extend(linked_path_targets(compile_cache, set()))
+    except (OSError, RuntimeError):
+        # The workload can compile when the platform cache is unavailable.
+        pass
+    output_path = Path(realpath(out))
+    if any(path.is_relative_to(output_path) for path in cache_paths):
+        raise typer.BadParameter(
+            "The compile cache would be inside --out or reached through a link "
+            "inside it. Choose a --cache-root outside the output directory.",
+            param_hint="--cache-root",
+        )
+    strategy_path = _path_option_or_none(strategies_json)
+    objective_path = _path_option_or_none(objective_json)
     # Forward --warmup only when given, so adjust() keeps owning the default.
     warmup_value = _int_option_or_none(warmup)
     search_options: Dict[str, Any] = (
         {} if warmup_value is None else {"warmup": warmup_value}
     )
-    bw = (
-        Workload.from_path(dataset_dir)
-        .set_target(backend)
-        .adjust(
-            objective=load_objective(objective_path) if objective_path else None,
-            search=search,
-            pareto=pareto,
-            max_candidates=max_candidates,
-            strategies=load_strategy_specs(strategy_path) if strategy_path else None,
-            execute=execute,
-            shots=shots,
-            profile=profile,
-            cache_root=cache_root,
-            seed=seed,
-            allow_regression=not no_regression,
-            max_evaluations=_int_option_or_none(max_evaluations),
-            **search_options,
-        )
+    workload = Workload.from_path(dataset_dir)
+    if replaces_existing:
+        _check_dataset_overwrite(workload.dataset, out)
+    bw = workload.set_target(backend).adjust(
+        objective=load_objective(objective_path) if objective_path else None,
+        search=search,
+        pareto=pareto,
+        max_candidates=max_candidates,
+        strategies=load_strategy_specs(strategy_path) if strategy_path else None,
+        execute=execute,
+        shots=shots,
+        profile=profile,
+        cache_root=cache_root,
+        seed=seed,
+        allow_regression=not no_regression,
+        max_evaluations=_int_option_or_none(max_evaluations),
+        **search_options,
     )
     bw.save(out, overwrite=overwrite)
     console.print("[green]Done[/green]")
@@ -269,7 +339,7 @@ def matrix_cmd(
     Writes one result row per backend, circuit, and strategy to the matrix
     JSON, which 'qbalance report' renders.
     """
-    strategy_path = _strategy_file_or_none(strategies_json)
+    strategy_path = _path_option_or_none(strategies_json)
     strategies = (
         load_strategy_specs(strategy_path)
         if strategy_path
@@ -326,11 +396,23 @@ def report_cmd(
     ),
 ):
     """Render a matrix JSON file as report.md (and report.html with --html)."""
-    md = render_markdown(matrix_json, out)
-    console.print(f"[green]Wrote[/green] {escape(str(md))}")
+    out = Path(out)
+    check_report_output(matrix_json, out / "report.md")
     if html:
-        h = render_html(matrix_json, out)
-        console.print(f"[green]Wrote[/green] {escape(str(h))}")
+        check_report_output(matrix_json, out / "report.html")
+        # Both reports describe the same matrix even if another process
+        # replaces it while we render. Prepare both before writing either.
+        results = matrix_results(load_matrix(matrix_json))
+        matrix_name = Path(matrix_json).name
+        reports = (
+            (out / "report.md", _render_markdown_content(results, matrix_name)),
+            (out / "report.html", _render_html_content(results, matrix_name)),
+        )
+        paths = [write_report(matrix_json, path, content) for path, content in reports]
+    else:
+        paths = [render_markdown(matrix_json, out)]
+    for path in paths:
+        console.print(f"[green]Wrote[/green] {escape(str(path))}")
 
 
 @app.command("plugins")
@@ -401,8 +483,10 @@ def compile_cmd(
 
     # --overwrite replaces a previous output directory only: never a file,
     # and never a directory holding the dataset being compiled.
-    _check_output_dir(out, overwrite, source=dataset_dir)
+    replaces_existing = _check_output_dir(out, overwrite, source=dataset_dir)
     ds = load_dataset(dataset_dir)
+    if replaces_existing:
+        _check_dataset_overwrite(ds, out)
     circuits = ds.load_circuits()
     b = resolve_backend(backend)
     out = Path(out)
@@ -424,7 +508,8 @@ def compile_cmd(
     # Written beside --out and swapped in at the end, so a circuit that fails
     # to compile leaves a previous output intact rather than deleted.
     with replacing_directory(out, overwrite=overwrite) as staging:
-        (staging / "compiled").mkdir()
+        compiled_dir = staging / "compiled"
+        compiled_dir.mkdir()
         for qc, rec in zip(circuits, ds.records):
             # A twirled strategy only suppresses noise averaged over its random
             # instances, so every instance is written (in one QPY file, in the
@@ -442,12 +527,11 @@ def compile_cmd(
                 ) from e
             meta["circuits"][rec.name] = m
             if qpy is not None:
-                output_name = _build_unique_artifact(
-                    Path(rec.artifact).stem, used_outputs
+                output_name, handle = _open_compiled_artifact(
+                    compiled_dir, Path(rec.artifact).stem, used_outputs
                 )
-                used_outputs.add(output_name.casefold())
-                with (staging / "compiled" / output_name).open("wb") as f:
-                    qpy.dump(instances, f)
+                with handle:
+                    qpy.dump(instances, handle)
                 meta["artifacts"][rec.name] = f"compiled/{output_name}"
         (staging / "meta.json").write_text(
             json.dumps(strict_json_value(meta), indent=2, allow_nan=False),

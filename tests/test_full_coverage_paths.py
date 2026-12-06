@@ -26,7 +26,7 @@ def test_finalize_full_coverage_paths(monkeypatch, tmp_path):
     assert nal._safe_get_qubit_readout_error(backend_none_props, 0) is None
     assert nal._safe_get_t1(backend_none_props, 0) is None
     assert nal._safe_get_t2(backend_none_props, 0) is None
-    assert nal._safe_get_2q_error(backend_none_props, "cx", 0, 1) is None
+    assert nal._legacy_gate_error(backend_none_props, "cx", (0, 1)) is None
 
     class PropsNoneGate:
         qubits = [[types.SimpleNamespace(name="other", value=1.0)]]

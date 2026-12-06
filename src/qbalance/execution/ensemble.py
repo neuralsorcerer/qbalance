@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from qbalance.errors import error_message
-from qbalance.execution.runner import run_counts
+from qbalance.execution.runner import _offset_simulator_seed, run_counts
 from qbalance.mitigation.mthree import mitigate_twirled_counts
 from qbalance.mitigation.zne import (
     fold_global_for_backend,
@@ -23,7 +23,11 @@ from qbalance.transpile.suppression import (
     apply_measurement_untwirl_counts,
     normalize_measurement_flip_map,
 )
-from qbalance.utils import measurement_mitigation_layout, validate_integral
+from qbalance.utils import (
+    measured_output_clbits,
+    measurement_mitigation_layout,
+    validate_integral,
+)
 
 
 def split_shots(shots: int, instances: int) -> List[int]:
@@ -99,6 +103,8 @@ class EnsembleRun:
         zne_probs: Zero-noise extrapolated probabilities, when ZNE was
             requested and succeeded.
         zne_error: Why ZNE failed, when it was requested and did.
+        parity_clbits: Classical memory slots carrying measurement results,
+            when this is recoverable from the circuit.
     """
 
     counts: Dict[str, Any]
@@ -107,6 +113,7 @@ class EnsembleRun:
     zne_realized_factors: Optional[List[float]] = None
     zne_probs: Optional[Dict[str, float]] = None
     zne_error: Optional[str] = None
+    parity_clbits: Optional[tuple[int, ...]] = None
 
 
 def run_ensemble(
@@ -132,15 +139,16 @@ def run_ensemble(
     every instance at each factor and reruns it with the same share. Each
     folded run uses a fresh seed, including repeated folds. Specifically, the
     ``j``-th folded sample (starting at 1) runs instance ``i`` with seed
-    ``seed + j * len(instances) + i``. A factor that realizes 1 reuses the
-    unfolded runs. The fit uses the realized factors.
+    ``seed + j * len(instances) + i``. Simulator seeds wrap modulo ``2**63``.
+    A factor that realizes 1 reuses the unfolded runs. The fit uses the
+    realized factors.
 
     Args:
         backend: Backend to run on.
         instances: Compiled ensemble instances.
         metrics: Their compile metrics, carrying the measurement flip maps.
         shots: Total shot budget, split across the instances.
-        seed: Base simulator seed.
+        seed: Non-negative base simulator seed.
         mthree (default: False): Whether to apply M3 readout mitigation.
         zne_factors (default: ()): ZNE noise scale factors; empty skips ZNE.
         zne_degree (default: 1): Polynomial degree of the ZNE fit.
@@ -152,6 +160,7 @@ def run_ensemble(
         Exception: Whatever the unmitigated runs raise.  A mitigation failure
             is recorded in the result instead, so it keeps the counts.
     """
+    seed = validate_integral("seed", seed, non_negative=True)
     flip_maps = instance_flip_maps(metrics, len(instances))
     runs = [
         (index, instance, flip_map, share)
@@ -161,17 +170,29 @@ def run_ensemble(
         if share > 0
     ]
     raw_counts = [
-        run_counts(backend, instance, shots=share, seed_simulator=seed + index)
+        run_counts(
+            backend,
+            instance,
+            shots=share,
+            seed_simulator=_offset_simulator_seed(seed, index),
+        )
         for index, instance, _, share in runs
     ]
     counts = merge_counts(
         apply_measurement_untwirl_counts(raw, flip_map)
         for raw, (_, _, flip_map, _) in zip(raw_counts, runs)
     )
-    result = EnsembleRun(counts=counts)
+    result = EnsembleRun(
+        counts=counts, parity_clbits=measured_output_clbits(instances[0])
+    )
     if mthree:
         try:
             measured_qubits, clbits = measurement_mitigation_layout(instances[0])
+            for _, instance, _, _ in runs[1:]:
+                if measurement_mitigation_layout(instance) != (measured_qubits, clbits):
+                    raise ValueError(
+                        "M3 requires the same readout layout on every instance."
+                    )
             # Untwirling first would hand M3 bits whose 0->1 and 1->0 error
             # rates are swapped wherever a twirl flip was applied.
             result.mthree_probs = mitigate_twirled_counts(
@@ -179,7 +200,7 @@ def run_ensemble(
                 raw_counts,
                 [flip_map for _, _, flip_map, _ in runs],
                 measured_qubits=measured_qubits,
-                seed=seed,
+                seed=_offset_simulator_seed(seed, 0),
                 clbits=clbits,
             )
         except Exception as e:
@@ -205,7 +226,9 @@ def run_ensemble(
                         backend,
                         folded,
                         shots=share,
-                        seed_simulator=seed + seed_offset + index,
+                        seed_simulator=_offset_simulator_seed(
+                            seed, seed_offset + index
+                        ),
                     )
                     folded_counts.append(
                         apply_measurement_untwirl_counts(folded_raw, flip_map)
@@ -213,8 +236,11 @@ def run_ensemble(
                 counts_per_factor.append(merge_counts(folded_counts))
             realized = [float(realized_fold_factor(f)) for f in zne_factors]
             result.zne_realized_factors = realized
+            fit_kwargs: dict[str, Any] = {"degree": zne_degree}
+            if result.parity_clbits is not None:
+                fit_kwargs["clbits"] = result.parity_clbits
             result.zne_probs = zne_extrapolate_counts(
-                realized, counts_per_factor, degree=zne_degree
+                realized, counts_per_factor, **fit_kwargs
             )
         except Exception as e:
             result.zne_error = error_message(e)

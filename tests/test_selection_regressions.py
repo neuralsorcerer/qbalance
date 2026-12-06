@@ -25,6 +25,31 @@ def test_finite_distances_can_span_more_than_float_max():
         emd_1d([-limit], [limit])
 
 
+def test_representable_distance_when_rounded_cdf_overflows():
+    limit = float(np.finfo(float).max)
+    # The left and right masses are exactly equal. Rounding the already
+    # normalized left masses can inflate their sum above 0.5.
+    assert emd_1d([-limit, -limit, -limit, limit], [limit], [1, 6, 23, 30]) == limit
+
+
+def test_emd_adds_subnormal_interval_contributions_before_rounding():
+    step = float(np.finfo(float).smallest_subnormal)
+    # The CDF difference is 1/4 on each of four intervals. Each contribution
+    # rounds to zero alone, but their total is a representable float.
+    assert (
+        emd_1d([0, step, 2 * step, 3 * step], [step, 2 * step, 3 * step, 4 * step])
+        == step
+    )
+
+
+def test_cvm_adds_subnormal_interval_contributions_before_rounding():
+    step = float(np.finfo(float).smallest_subnormal)
+    grid = [index * step for index in range(5)]
+    # Zero-weight coordinates split the interval without changing the CDF
+    # difference of 1/2. The sum of four squared-height areas is one step.
+    assert cvm_1d(grid, grid, [1, 0, 0, 0, 1], [0, 0, 0, 0, 1]) == step
+
+
 def test_wide_intervals_keep_small_cvm_contributions():
     # Two distributions differ by 1e-200 across an interval of width 1e308.
     distance = cvm_1d([0.0, 1e308], [1e308], w1=[1e-200, 1.0])
@@ -57,6 +82,19 @@ def test_advertised_objective_weights_agree_with_scoring():
 def test_pareto_treats_unrepresentable_numeric_metrics_as_missing():
     items = [("huge", {"depth": 10**400}), ("small", {"depth": 1})]
     assert pareto_front(items, ["depth"]) == [1]
+
+
+@pytest.mark.parametrize("keys", [("count",), ("count", "error")])
+def test_pareto_distinguishes_adjacent_large_integer_metrics(keys):
+    base = 2**53
+    items = [
+        ("higher", {"count": base + 1, "error": 0.1}),
+        ("numpy higher", {"count": np.int64(base + 1), "error": 0.1}),
+        ("numpy scalar array higher", {"count": np.array(base + 1), "error": 0.1}),
+        ("lower", {"count": base, "error": 0.1}),
+        ("lower float", {"count": float(base), "error": 0.1}),
+    ]
+    assert pareto_front(items, keys) == [3, 4]
 
 
 def test_every_valid_strategy_has_serializable_fold_factors():
@@ -108,6 +146,16 @@ def test_complex_metrics_and_weights_cannot_silently_contribute(complex_value):
         BanditSearcher().observe(StrategySpec(), complex_value)
     with pytest.raises(ValueError, match="alpha"):
         BanditSearcher(alpha=complex_value)
+
+
+@pytest.mark.parametrize(
+    "temporal",
+    [np.timedelta64(1, "ns"), np.array(np.datetime64(1, "ns"))],
+)
+def test_temporal_scalars_cannot_be_used_as_real_objective_metrics(temporal):
+    assert Objective({"depth": 1.0}).score({"depth": temporal}) == 0.0
+    assert Objective({"depth": temporal}).score({"depth": 2}) == 0.0
+    assert pareto_front([(0, {"depth": temporal}), (1, {"depth": 3})], ["depth"]) == [1]
 
 
 @pytest.mark.parametrize(

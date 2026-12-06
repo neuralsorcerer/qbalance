@@ -194,8 +194,9 @@ def test_save_dataset_preserves_existing_dataset_when_new_write_fails(
     assert load_dataset(dataset_dir).records[0].name == "old"
 
 
+@pytest.mark.parametrize("transient_restore_failure", [False, True])
 def test_save_dataset_restores_existing_dataset_when_commit_fails(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
+    tmp_path, monkeypatch: pytest.MonkeyPatch, transient_restore_failure
 ):
 
     _install_fake_qiskit(monkeypatch)
@@ -207,15 +208,16 @@ def test_save_dataset_restores_existing_dataset_when_commit_fails(
     import qbalance.utils as utils_mod
 
     real_replace = utils_mod.os.replace
+    failed_restore = False
 
     def failing_commit(src, dst):
-        # Fail the commit itself, and only it.  Counting calls is not enough:
-        # dump_json's own atomic write replaces the index inside the staging
-        # directory first, so an ordinal fails the backup instead and never
-        # reaches the rollback this test exists to cover.  The restore comes
-        # from the .backup path and must be allowed through.
-        if str(dst) == str(dataset_dir) and not str(src).endswith(".backup"):
-            raise OSError("commit failed")
+        nonlocal failed_restore
+        if str(dst) == str(dataset_dir):
+            if not str(src).endswith(".backup"):
+                raise OSError("commit failed")
+            if transient_restore_failure and not failed_restore:
+                failed_restore = True
+                raise PermissionError("backup temporarily unavailable")
         return real_replace(src, dst)
 
     monkeypatch.setattr(utils_mod.os, "replace", failing_commit)
@@ -228,6 +230,7 @@ def test_save_dataset_restores_existing_dataset_when_commit_fails(
     assert old_artifact.read_bytes() == old_payload
     assert load_dataset(dataset_dir).records[0].name == "old"
     assert [entry.name for entry in tmp_path.iterdir()] == ["dataset"]
+    assert failed_restore is transient_restore_failure
 
 
 def test_save_dataset_disambiguates_colliding_names(

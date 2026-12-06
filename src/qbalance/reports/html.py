@@ -39,17 +39,19 @@ def render_html(matrix_json: Path, out_dir: Path) -> Path:
         OptionalDependencyError: If jinja2 is not installed.
         ValueError: If the matrix JSON cannot be read or has an unusable shape.
     """
+    results = matrix_results(load_matrix(matrix_json))
+    content = _render_html_content(results, Path(matrix_json).name)
+    return write_report(matrix_json, Path(out_dir) / "report.html", content)
+
+
+def _render_html_content(results: List[Dict[str, Any]], matrix_name: str) -> str:
+    """Render validated matrix rows without reading or writing files."""
     try:
         from jinja2 import Template
     except Exception as e:  # pragma: no cover
         raise OptionalDependencyError(
             "jinja2 is required (install qbalance[report])"
         ) from e
-
-    # Read and validate before touching out_dir, so a bad matrix leaves no
-    # empty report directory behind.
-    results = matrix_results(load_matrix(matrix_json))
-    out_dir = Path(out_dir)
 
     grouped: Dict[str, Dict[str, List[Dict[str, Any]]]] = defaultdict(
         lambda: defaultdict(list)
@@ -129,5 +131,4 @@ code { background: #f3f3f3; padding: 1px 4px; border-radius: 4px; }
 </html>""",
         autoescape=True,
     )
-    html = tpl.render(model=model, matrix_name=Path(matrix_json).name)
-    return write_report(matrix_json, out_dir / "report.html", html)
+    return str(tpl.render(model=model, matrix_name=matrix_name))

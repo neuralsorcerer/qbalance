@@ -88,6 +88,8 @@ def _resolve_ibm(spec: str, parts: list[str]) -> Any:
             "(pip install qiskit-ibm-runtime)"
         ) from e
 
+    from qiskit.providers import BackendV2
+
     candidates = [name]
     cleaned = name.strip()
     if cleaned and not cleaned.lower().startswith("fake"):
@@ -95,12 +97,10 @@ def _resolve_ibm(spec: str, parts: list[str]) -> Any:
         candidates.extend([f"Fake{title}", f"Fake{title}V2"])
     for candidate in candidates:
         backend_cls = getattr(ibm_fake_provider, candidate, None)
-        if not isinstance(backend_cls, type):
+        if not isinstance(backend_cls, type) or not issubclass(backend_cls, BackendV2):
             # qiskit_ibm_runtime.fake_provider exposes a submodule per device
-            # ("manila") alongside the backend class ("FakeManilaV2").  Skipping
-            # non-classes keeps that submodule from shadowing the class the next
-            # candidate spelling resolves to, which is the whole point of trying
-            # several spellings.
+            # ("manila") alongside the backend class ("FakeManilaV2") and
+            # exports provider classes that are not devices.
             continue
         try:
             return backend_cls()

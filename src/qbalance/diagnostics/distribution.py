@@ -7,7 +7,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
+from itertools import accumulate
+from numbers import Integral, Number
 from typing import Tuple
 
 import numpy as np
@@ -19,21 +22,38 @@ def _normalized_cumsum(weights: np.ndarray) -> np.ndarray:
     Normalize by the accumulated total so trailing zero-weight points keep
     the same probability even when cumulative addition rounds above or below 1.
     """
+    if weights.dtype.kind == "O":
+        total = sum(weights)
+        return np.asarray([subtotal / total for subtotal in accumulate(weights)])
     cdf = np.cumsum(weights, dtype=float)
     if cdf.size:
-        cdf /= cdf[-1]
+        # A tail probability smaller than the float range rounds to zero.
+        with np.errstate(under="ignore"):
+            cdf /= cdf[-1]
     return cdf
 
 
-def _as_1d_float_array(x: Iterable[float], *, name: str) -> np.ndarray:
-    """Return ``x`` as a one-dimensional float array.
+def _is_nonzero_number(value: object) -> bool:
+    """Check a value that already converted to a floating-point zero."""
+    if isinstance(value, bytes):
+        value = value.decode("ascii")
+    if isinstance(value, str):
+        value = Decimal(value)
+    return isinstance(value, Number) and value != 0
+
+
+def _as_1d_float_array(
+    x: Iterable[float], *, name: str, preserve_integers: bool = False
+) -> np.ndarray:
+    """Return ``x`` as a one-dimensional numeric array.
 
     Args:
         x: Numeric samples: an array-like or any iterable, generators included.
         name: What ``x`` is, for the error messages.
+        preserve_integers: Keep integer values when narrowing would change them.
 
     Returns:
-        The values as a 1-D ``float`` array.  Finiteness is not checked.
+        A 1-D float array, or exact samples when requested and required.
 
     Raises:
         ValueError: If a value is not a real number or ``x`` is not 1-D.
@@ -41,35 +61,90 @@ def _as_1d_float_array(x: Iterable[float], *, name: str) -> np.ndarray:
     try:
         raw = np.asarray(x)
         if raw.ndim == 0 and raw.dtype == object and isinstance(x, Iterable):
-            raw = np.asarray(list(x))
-        if np.iscomplexobj(raw) or (
-            raw.dtype == object and any(np.iscomplexobj(v) for v in raw.flat)
+            x = list(x)
+            raw = np.asarray(x)
+        if (
+            raw.dtype.kind in "Mm"
+            or np.iscomplexobj(raw)
+            or (
+                raw.dtype == object
+                and any(
+                    np.iscomplexobj(value)
+                    or isinstance(value, (np.datetime64, np.timedelta64))
+                    for value in raw.flat
+                )
+            )
         ):
-            raise ValueError("complex values are not real")
+            raise ValueError("complex and temporal values are not real numbers")
         with np.errstate(over="raise", under="ignore"):
             values = np.asarray(raw, dtype=float)
-    except (TypeError, ValueError, OverflowError, FloatingPointError) as exc:
-        raise ValueError(f"{name} must contain only finite real numbers.") from exc
+        # Finite, nonzero values from a wider numeric type can become zero
+        # silently on conversion. Treat this like overflow instead of moving
+        # a support point or changing the weight of an observation.
+        if raw.dtype.kind == "f" and raw.dtype.itemsize > values.dtype.itemsize:
+            underflowed = bool(np.any((raw != 0) & (values == 0)))
+        elif raw.dtype.kind in "OUS":
+            underflowed = any(
+                converted == 0 and _is_nonzero_number(value)
+                for value, converted in zip(raw.flat, values.flat)
+            )
+        else:
+            underflowed = False
+        if underflowed:
+            raise ValueError("a nonzero value is too small to represent as a float")
+    except (
+        TypeError,
+        ValueError,
+        OverflowError,
+        FloatingPointError,
+        InvalidOperation,
+    ) as exc:
+        raise ValueError(
+            f"{name} must contain only finite real numbers in the supported float range."
+        ) from exc
 
     if values.ndim != 1:
         raise ValueError(f"{name} must be a one-dimensional iterable of real numbers.")
+    if (
+        preserve_integers
+        and (raw.dtype.kind in "iuO" or not isinstance(x, np.ndarray))
+        and np.any(np.abs(values) >= 2**53)
+        and np.all(np.isfinite(values))
+    ):
+        # A mixed input may already have been coerced to float by np.asarray,
+        # so consult the original values before declaring the support exact.
+        original = np.asarray(x, dtype=object)
+        if any(
+            isinstance(value, Integral) and int(value) != float(narrowed)
+            for value, narrowed in zip(original, values)
+        ):
+            if raw.dtype.kind in "iu":
+                return raw
+            exact = [
+                int(value) if isinstance(value, Integral) else float(narrowed)
+                for value, narrowed in zip(original, values)
+            ]
+            return np.asarray(exact, dtype=object)
     return values
 
 
 def _sample_array(x: Iterable[float]) -> np.ndarray:
     """Validate a nonempty array of finite samples."""
-    values = _as_1d_float_array(x, name="Input samples")
+    values = _as_1d_float_array(x, name="Input samples", preserve_integers=True)
     if values.size == 0:
         raise ValueError("Input samples must be non-empty.")
-    if not np.all(np.isfinite(values)):
+    if values.dtype.kind != "O" and not np.all(np.isfinite(values)):
         raise ValueError("Input samples must be finite real numbers.")
     return values
 
 
 def _to_np(
-    x: Iterable[float], w: Iterable[float] | None = None
+    x: Iterable[float],
+    w: Iterable[float] | None = None,
+    *,
+    preserve_integer_weights: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Return validated samples and their weights normalized to sum to 1.
+    """Return validated samples and their weights, usually normalized.
 
     Negative weights count as 0.  Without weights, or when none is
     positive, every sample weighs the same.
@@ -77,9 +152,11 @@ def _to_np(
     Args:
         x: Samples.
         w (default: None): One weight per sample.
+        preserve_integer_weights: Keep integral weights that need exact
+            normalization before they can be rounded to floats.
 
     Returns:
-        ``(values, weights)`` as float arrays of equal length.
+        Numeric ``(values, weights)`` arrays of equal length.
 
     Raises:
         ValueError: If ``x`` is empty, not 1-D, or not finite, or ``w`` is
@@ -91,9 +168,13 @@ def _to_np(
         weights = np.full(values.shape, 1.0 / values.size, dtype=float)
         return values, weights
 
-    weights = _as_1d_float_array(w, name="Weights")
+    weights = _as_1d_float_array(
+        w, name="Weights", preserve_integers=preserve_integer_weights
+    )
     if weights.shape != values.shape:
         raise ValueError("Weights must have the same length as samples.")
+    if weights.dtype.kind != "f":
+        return values, weights
     if not np.all(np.isfinite(weights)):
         raise ValueError("Weights must be finite real numbers.")
 
@@ -107,12 +188,13 @@ def _to_np(
 
     # Scale by the maximum first so summation cannot overflow for very large
     # finite weights and tiny values are preserved proportionally.
-    scaled = weights / max_weight
-    total_scaled = float(np.sum(scaled, dtype=float))
-    if total_scaled <= 0.0:
-        weights = np.full(values.shape, 1.0 / values.size, dtype=float)
-    else:
-        weights = scaled / total_scaled
+    with np.errstate(under="ignore"):
+        scaled = weights / max_weight
+        total_scaled = float(np.sum(scaled, dtype=float))
+        if total_scaled <= 0.0:
+            weights = np.full(values.shape, 1.0 / values.size, dtype=float)
+        else:
+            weights = scaled / total_scaled
     return values, weights
 
 
@@ -135,12 +217,15 @@ def weighted_cdf(
     Raises:
         ValueError: If the samples or weights are invalid.
     """
-    xs, weights = _weighted_support(x, w)
+    xs, weights = _weighted_support(x, w, preserve_integer_weights=True)
     return xs, _normalized_cumsum(weights)
 
 
 def _weighted_support(
-    x: Iterable[float], w: Iterable[float] | None
+    x: Iterable[float],
+    w: Iterable[float] | None,
+    *,
+    preserve_integer_weights: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Return the ordered distinct sample values and the mass at each one."""
     if w is None:
@@ -149,7 +234,18 @@ def _weighted_support(
         values, counts = np.unique(_sample_array(x), return_counts=True)
         return values, counts
 
-    values, weights = _to_np(x, w)
+    values, weights = _to_np(x, w, preserve_integer_weights=preserve_integer_weights)
+    if weights.dtype.kind != "f":
+        masses = _integer_masses(values, weights)
+        support = sorted(masses)
+        return np.asarray(support, dtype=values.dtype), np.asarray(
+            [masses[point] for point in support], dtype=object
+        )
+    if np.all(weights == weights[0]):
+        # Explicit uniform weights and the all-nonpositive fallback define
+        # the same empirical CDF as an unweighted sample.
+        values, counts = np.unique(values, return_counts=True)
+        return values, counts
     order = np.argsort(values)
     xs_sorted = values[order]
     ws_sorted = weights[order]
@@ -240,10 +336,29 @@ def _aligned_cdfs(
 
 
 def _integer_scale(values: np.ndarray) -> tuple[list[int], int]:
-    """Express binary floats as integers with a common power-of-two denominator."""
-    ratios = [float(value).as_integer_ratio() for value in values]
+    """Express numbers as integers with a common power-of-two denominator."""
+    ratios = [
+        (
+            (int(value), 1)
+            if isinstance(value, Integral)
+            else float(value).as_integer_ratio()
+        )
+        for value in values
+    ]
     scale = max(denominator for _, denominator in ratios)
     return [numerator * (scale // divisor) for numerator, divisor in ratios], scale
+
+
+def _integer_masses(x: np.ndarray, w: np.ndarray | None) -> dict[int | float, int]:
+    """Sum the sample weights per coordinate with a common integer scale."""
+    if w is None or np.max(w) <= 0.0:
+        weights = [1] * len(x)
+    else:
+        weights, _ = _integer_scale(np.maximum(w, 0))
+    result: dict[int | float, int] = {}
+    for point, weight in zip(x.tolist(), weights):
+        result[point] = result.get(point, 0) + weight
+    return result
 
 
 def _exact_distance(
@@ -256,17 +371,7 @@ def _exact_distance(
 ) -> float:
     """Compute ill-conditioned CDF differences before rounding their probabilities."""
 
-    def masses(x: np.ndarray, w: np.ndarray | None) -> dict[float, int]:
-        if w is None or np.max(w) <= 0.0:
-            weights = [1] * len(x)
-        else:
-            weights, _ = _integer_scale(np.maximum(w, 0.0))
-        result: dict[float, int] = {}
-        for point, weight in zip(x, weights):
-            result[point] = result.get(point, 0) + weight
-        return result
-
-    a, b = masses(x1, w1), masses(x2, w2)
+    a, b = _integer_masses(x1, w1), _integer_masses(x2, w2)
     total_a, total_b = sum(a.values()), sum(b.values())
     denominator = total_a * total_b
     coords, coord_scale = _integer_scale(grid)
@@ -299,10 +404,24 @@ def _distance(
 ) -> float:
     # Keep the original weights for cases where the two CDFs nearly cancel,
     # including generator inputs that cannot be iterated a second time.
-    a = _as_1d_float_array(x1, name="Input samples")
-    b = _as_1d_float_array(x2, name="Input samples")
-    wa = None if w1 is None else _as_1d_float_array(w1, name="Weights")
-    wb = None if w2 is None else _as_1d_float_array(w2, name="Weights")
+    a = _as_1d_float_array(x1, name="Input samples", preserve_integers=True)
+    b = _as_1d_float_array(x2, name="Input samples", preserve_integers=True)
+    wa = (
+        None
+        if w1 is None
+        else _as_1d_float_array(w1, name="Weights", preserve_integers=True)
+    )
+    wb = (
+        None
+        if w2 is None
+        else _as_1d_float_array(w2, name="Weights", preserve_integers=True)
+    )
+    if any(array is not None and array.dtype.kind != "f" for array in (a, b, wa, wb)):
+        _to_np(a, wa)
+        _to_np(b, wb)
+        grid = np.asarray(sorted(set(a.tolist()) | set(b.tolist())), dtype=object)
+        return _exact_distance(grid, a, b, wa, wb, metric)
+
     grid, c1, c2 = _aligned_cdfs(a, b, wa, wb, center_upper_tail=True)
     delta = np.abs(c1 - c2)
 
@@ -311,8 +430,6 @@ def _distance(
             return float(np.max(heights))
         return _integrate_piecewise_constant(heights, grid, squared=metric == "cvm")
 
-    if wa is None and wb is None:
-        return measure(delta)
     # Extremely disparate weights can underflow during normalization before
     # any subtraction is attempted.
     if any(
@@ -322,12 +439,20 @@ def _distance(
     ):
         return _exact_distance(grid, a, b, wa, wb, metric)
 
-    result = measure(delta)
+    try:
+        result = measure(delta)
+    except ValueError:
+        # A rounded CDF can push an area just beyond float range even when
+        # the exact statistic fits. Validation already ran on these inputs.
+        return _exact_distance(grid, a, b, wa, wb, metric)
+    if wa is None and wb is None:
+        return result
     # An interval whose difference is smaller than sqrt(eps) times the
     # operands may have lost half its significant digits. Compare the
     # magnitude of these uncertain intervals with the whole statistic, so an
     # isolated crossing in two otherwise different CDFs stays vectorized.
-    bound = np.maximum(np.abs(c1), np.abs(c2)) * np.sqrt(np.finfo(float).eps)
+    with np.errstate(under="ignore"):
+        bound = np.maximum(np.abs(c1), np.abs(c2)) * np.sqrt(np.finfo(float).eps)
     uncertain = (bound > 0.0) & (delta <= bound)
     if np.any(uncertain) and measure(np.where(uncertain, bound, 0.0)) >= result:
         return _exact_distance(grid, a, b, wa, wb, metric)
@@ -393,16 +518,19 @@ def _integrate_piecewise_constant(
     # Multiply by the interval width before squaring the CDF difference:
     # a tiny probability squared alone can underflow on a very wide interval.
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-        terms = np.diff(grid) * heights
+        widths = np.diff(grid)
+        terms = widths * heights
         if squared:
             terms *= heights
         area = float(np.sum(terms, dtype=float))
-    if np.isfinite(area):
+    if np.isfinite(area) and not np.any(
+        (np.abs(terms) < np.finfo(float).tiny) & (widths > 0.0) & (heights != 0.0)
+    ):
         return area
 
     # Opposite-sign finite endpoints can have an unrepresentable difference,
-    # even when multiplying by a small height gives a finite area. On this
-    # exceptional path accumulate the binary floats exactly before rounding.
+    # even when the area is finite. Subnormal interval contributions also need
+    # to be added before rounding because together they can be representable.
     total = Fraction()
     for lower, upper, height in zip(grid[:-1], grid[1:], heights):
         width = Fraction(float(upper)) - Fraction(float(lower))

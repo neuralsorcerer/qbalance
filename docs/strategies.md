@@ -10,13 +10,13 @@ A strategy is represented by `qbalance.StrategySpec`. It is immutable and combin
 | `layout_method` | `Optional[str]` | `None` | Qiskit layout method or `"qbalance_noise_aware"`. See the note below for how it places qubits. |
 | `routing_method` | `Optional[str]` | `None` | Qiskit routing method, commonly `"sabre"`. |
 | `translation_method` | `Optional[str]` | `None` | Qiskit translation method. |
-| `seed_transpiler` | `Optional[int]` | `0` | Transpiler seed; must be non-negative. |
+| `seed_transpiler` | `Optional[int]` | `0` | Transpiler seed, from 0 through $2^{64}-1$ when set. |
 | `pauli_twirling` | `bool` | `False` | Twirls CX, CZ, ECR, and iSWAP gates in the *compiled* circuit and produces `num_twirls` target-native instances. Execution distributes the shot budget as evenly as possible and skips instances assigned zero shots. |
 | `num_twirls` | `int` | `1` | Number of randomized instances for Pauli and/or measurement twirling; must be at least `1`. |
 | `dynamical_decoupling` | `bool` | `False` | Adds a DD pass manager after compilation when supported. |
 | `dd_sequence` | `str` | `"XY4"` | One of `"XY4"`, `"XX"`, or `"YY"` (case-insensitive, stored upper-case). If no physical qubit supports the complete requested sequence, the resolver tries `XX` then `YY`. |
 | `measurement_twirling` | `bool` | `False` | Flips each terminal measurement at random and records the flips, per instance (`measurement_flip_maps`), so every instance's counts are untwirled with its own pattern. Readout error is symmetrized only on average over the instances: with `num_twirls=1` the single fixed pattern just relabels which outcomes suffer the larger error, so use several instances (the default candidates use 8). |
-| `seed_suppression` | `Optional[int]` | `0` | Seed for suppression transforms; must be non-negative. Instance `i` of a measurement-twirled ensemble uses `seed_suppression + i`. |
+| `seed_suppression` | `Optional[int]` | `0` | Non-negative seed for suppression transforms. Pauli twirling accepts at most $2^{64}-1$. Instance $i$ of a measurement-twirled ensemble uses `seed_suppression + i`. |
 | `mthree` | `bool` | `False` | Enables M3 mitigation during execution workflows. |
 | `zne` | `bool` | `False` | Enables zero-noise extrapolation during execution workflows. |
 | `zne_factors` | `tuple[float, ...]` | `(1.0, 3.0, 5.0)` | All factors must be finite. When `zne=True`, they must also be sorted, include `1.0`, and be `>= 1.0`. Global folding realizes odd integer factors, so each factor is rounded up to the next odd integer (`2.0` runs at `3`); extrapolation uses these realized factors, which are recorded as `zne_realized_factors`. The default asks for three distinct noise levels (the former default `(1, 2, 3)` ran at `(1, 3, 3)`). |

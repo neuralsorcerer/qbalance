@@ -16,7 +16,7 @@ import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from statistics import mean
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, cast
 
 import numpy as np
 
@@ -32,9 +32,16 @@ from qbalance.cutting.addon_cutting import (
     evaluate_cutting_experiment,
     prepare_cutting_experiment,
 )
-from qbalance.dataset import DATASET_INDEX, CircuitDataset
+from qbalance.dataset import (
+    DATASET_INDEX,
+    CircuitDataset,
+)
 from qbalance.dataset import CircuitRecord as DatasetCircuitRecord
-from qbalance.dataset import check_dataset_output_file, load_dataset
+from qbalance.dataset import (
+    check_dataset_output_directory,
+    check_dataset_output_file,
+    load_dataset,
+)
 from qbalance.diagnostics.distribution import cvm_1d, emd_1d, ks_1d
 from qbalance.errors import QBalanceError, error_message
 from qbalance.execution.ensemble import run_ensemble
@@ -44,11 +51,17 @@ from qbalance.objectives import Objective, _sum_finite_terms, default_objective
 from qbalance.search import BanditSearcher, default_candidate_strategies, pareto_front
 from qbalance.strategies import Strategy, StrategySpec, coerce_strategy_specs
 from qbalance.transpile.pipeline import _backend_basis_gates, compile_ensemble
+from qbalance.transpile.suppression import (
+    _backend_instruction_durations,
+    restore_measurement_flip_maps,
+)
 from qbalance.utils import (
     backend_display_name,
     dump_json,
     finite_float_or_none,
+    load_json,
     replacing_directory,
+    stable_hash_bytes,
     stable_hash_str,
     strict_json_value,
     validate_flag,
@@ -138,8 +151,10 @@ class BalancedWorkload:
                 # empty samples, and reporting must not fail on an empty run.
                 lines.append(f"  dist[{k}]: n/a (no comparable samples)")
                 continue
+            distances = _distribution_distances(x1, x2)
             lines.append(
-                f"  dist[{k}]: EMD={emd_1d(x1, x2):.4g}  CVM={cvm_1d(x1, x2):.4g}  KS={ks_1d(x1, x2):.4g}"
+                f"  dist[{k}]: EMD={distances['emd']:.4g}  "
+                f"CVM={distances['cvm']:.4g}  KS={distances['ks']:.4g}"
             )
 
         diagnostics = self.selection_diagnostics()
@@ -227,8 +242,7 @@ class BalancedWorkload:
             # Compare only the objective terms both sides report -- the rule the
             # regression guard applies.  A term only one side has (a
             # mitigation metric, the cut sampling overhead of a legacy result)
-            # says nothing about improvement.  With identical term sets this
-            # is exactly selected_score - baseline_score.
+            # says nothing about improvement.
             comparable_terms = [
                 key
                 for key, _ in self.objective._valid_weights
@@ -237,25 +251,18 @@ class BalancedWorkload:
                 and key in baseline_terms
                 and key in selected_terms
             ]
-            shared_scores = (
-                _shared_term_scores(self.objective, baseline, selected_metrics)
+            shared_delta = (
+                _shared_term_delta(baseline_terms, selected_terms)
                 if baseline_score is not None and selected_score is not None
-                else None
-            )
-            score_delta = (
-                finite_float_or_none(shared_scores[1] - shared_scores[0])
-                if shared_scores is not None
                 else None
             )
             diagnostics[name] = {
                 "baseline_objective_score": baseline_score,
                 "selected_objective_score": selected_score,
-                "objective_delta": score_delta,
+                "objective_delta": finite_float_or_none(shared_delta),
                 "comparable_objective_terms": comparable_terms,
                 "objective_improved": (
-                    shared_scores[1] <= shared_scores[0]
-                    if shared_scores is not None
-                    else None
+                    shared_delta <= 0 if shared_delta is not None else None
                 ),
                 "objective_terms": {
                     "baseline": baseline_terms,
@@ -282,6 +289,9 @@ class BalancedWorkload:
         for name in dict.fromkeys((*self.evaluation_history, *self.selections)):
             strategies = self.evaluation_history.get(name, [])
             selected = self.selections.get(name)
+            selected_metrics = (
+                _ranking_metrics(selected.metrics) if selected is not None else None
+            )
             rows: List[Dict[str, Any]] = []
             matched = False
             for original_index, strategy in enumerate(strategies):
@@ -289,7 +299,7 @@ class BalancedWorkload:
                     not matched
                     and selected is not None
                     and strategy.spec == selected.spec
-                    and strategy.metrics == _without_guard_metadata(selected.metrics)
+                    and _ranking_metrics(strategy.metrics) == selected_metrics
                 )
                 rows.append(
                     _candidate_ranking_row(
@@ -340,7 +350,8 @@ class BalancedWorkload:
 
         For ``depth``, ``two_qubit_ops`` and ``estimated_error``: the EMD, CvM
         and KS distances (see :mod:`qbalance.diagnostics`) between the
-        baseline's and the selection's finite values; NaN when a side has none.
+        baseline's and the selection's finite values. Unavailable or
+        unrepresentable distances are NaN.
 
         Returns:
             ``{metric: {"emd": ..., "cvm": ..., "ks": ...}}``.
@@ -351,13 +362,7 @@ class BalancedWorkload:
         for k in ["depth", "two_qubit_ops", "estimated_error"]:
             x1 = _finite_samples(base_ms, k)
             x2 = _finite_samples(sel_ms, k)
-            if not x1 or not x2:
-                # Match ``agg``: an empty sample set reports NaN rather than
-                # raising out of the distance helpers.
-                nan = float("nan")
-                out[k] = {"emd": nan, "cvm": nan, "ks": nan}
-                continue
-            out[k] = {"emd": emd_1d(x1, x2), "cvm": cvm_1d(x1, x2), "ks": ks_1d(x1, x2)}
+            out[k] = _distribution_distances(x1, x2)
         return out
 
     def save(self, out_dir: Path, overwrite: bool = False) -> None:
@@ -375,8 +380,10 @@ class BalancedWorkload:
         Raises:
             FileExistsError: If ``out_dir`` exists and ``overwrite`` is false.
             NotADirectoryError: If ``out_dir`` exists but is not a directory.
-            ValueError: If overwriting would delete this workload's own dataset.
+            ValueError: If ``overwrite`` is not a boolean or overwriting would
+                delete this workload's own dataset.
         """
+        overwrite = validate_flag("overwrite", overwrite)
         out_dir = Path(out_dir)
         # is_symlink() catches a dangling link, which exists() reports as absent.
         if out_dir.exists() or out_dir.is_symlink():
@@ -388,13 +395,7 @@ class BalancedWorkload:
                 raise NotADirectoryError(
                     f"Cannot overwrite {out_dir}: it exists and is not a directory."
                 )
-            dataset_root = Path(self.dataset.root).resolve()
-            out_resolved = out_dir.resolve()
-            if dataset_root == out_resolved or out_resolved in dataset_root.parents:
-                raise ValueError(
-                    f"Cannot overwrite {out_dir}: it contains this workload's "
-                    "source dataset. Save to a different directory."
-                )
+            check_dataset_output_directory(self.dataset, out_dir)
 
         # Written beside out_dir and swapped in at the end, so a save that
         # fails midway leaves an existing one intact rather than deleted.
@@ -458,8 +459,11 @@ class BalancedWorkload:
 
         Raises:
             FileExistsError: If ``zip_path`` exists and ``overwrite`` is false.
-            ValueError: If the destination is a file in the source dataset.
+            IsADirectoryError: If ``zip_path`` is a directory and ``overwrite`` is true.
+            ValueError: If ``overwrite`` is not a boolean or the destination
+                is a file in the source dataset.
         """
+        overwrite = validate_flag("overwrite", overwrite)
         zip_path = Path(zip_path)
         if (zip_path.exists() or zip_path.is_symlink()) and not overwrite:
             raise FileExistsError(f"{zip_path} exists (use overwrite=True)")
@@ -513,13 +517,22 @@ def _candidate_ranking_row(
     }
 
 
-def _without_guard_metadata(metrics: Mapping[str, Any]) -> Dict[str, Any]:
-    """Return ``metrics`` without the keys the regression guard adds.
+def _ranking_metrics(metrics: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return the metrics in their saved form for matching a selection.
 
     A candidate the guard selects is stored with that metadata, but its
-    evaluation-history entry is not, so rankings compare without it.
+    evaluation-history entry is not. JSON also equates tuples with lists and
+    replaces non-finite values with null.
     """
-    return {k: v for k, v in metrics.items() if k not in _GUARD_METADATA_KEYS}
+    normalized = strict_json_value(
+        {k: v for k, v in metrics.items() if k not in _GUARD_METADATA_KEYS}
+    )
+    try:
+        # A measurement flip map can use integer keys in memory and string
+        # keys after save/load. Use the same key conversion as the artifact.
+        return cast(Dict[str, Any], json.loads(json.dumps(normalized, allow_nan=False)))
+    except (TypeError, ValueError):
+        return cast(Dict[str, Any], normalized)
 
 
 def _require_json_object(value: Any, field: str) -> Mapping[str, Any]:
@@ -544,7 +557,9 @@ def _strategy_from_result_entry(entry: Any, field: str) -> Strategy:
     metrics_payload = entry_obj.get("metrics", {})
     if metrics_payload is None:
         metrics_payload = {}
-    metrics = dict(_require_json_object(metrics_payload, f"{field} metrics"))
+    metrics = restore_measurement_flip_maps(
+        _require_json_object(metrics_payload, f"{field} metrics")
+    )
 
     try:
         spec = StrategySpec(**dict(spec_payload))
@@ -606,17 +621,17 @@ def load_balanced_workload(out_dir: Path | str) -> BalancedWorkload:
     results_path = out_dir / "results.json"
     dataset_dir = out_dir / "dataset"
     try:
-        payload = json.loads(results_path.read_text(encoding="utf-8"))
+        data = load_json(results_path)
     except OSError as exc:
         raise ValueError(
             f"Could not read balanced workload results from {results_path}"
         ) from exc
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ValueError(
             f"Invalid balanced workload JSON in {results_path}: {exc}"
         ) from exc
 
-    payload = _require_json_object(payload, "results")
+    payload = _require_json_object(data, "results")
 
     backend_spec = payload.get("backend_spec")
     if not isinstance(backend_spec, str) or not backend_spec:
@@ -629,7 +644,12 @@ def load_balanced_workload(out_dir: Path | str) -> BalancedWorkload:
         objective_payload = {}
     objective = Objective(dict(_require_json_object(objective_payload, "objective")))
 
-    dataset = load_dataset(dataset_dir)
+    try:
+        dataset = load_dataset(dataset_dir)
+    except OSError as exc:
+        raise ValueError(
+            f"Could not read balanced workload dataset from {dataset_dir}: {exc}"
+        ) from exc
     dataset_names = set(dataset.names())
 
     raw_selections = _require_json_object(payload.get("selections"), "selections")
@@ -663,7 +683,7 @@ def load_balanced_workload(out_dir: Path | str) -> BalancedWorkload:
     for name, metrics in baseline_payload.items():
         if not isinstance(name, str):
             raise ValueError("Balanced workload baseline metric names must be strings.")
-        baseline_metrics[name] = dict(
+        baseline_metrics[name] = restore_measurement_flip_maps(
             _require_json_object(metrics, f"baseline metrics for {name!r}")
         )
 
@@ -1050,6 +1070,7 @@ _GUARD_METADATA_KEYS = (
     "rejected_candidate_spec",
     "rejected_candidate_objective_score",
 )
+_OBJECTIVE_METADATA_KEYS = frozenset(("objective_score", *_GUARD_METADATA_KEYS))
 
 
 def _guard_against_regression(
@@ -1084,14 +1105,17 @@ def _guard_against_regression(
     the rejected top candidate.
     """
     baseline_score = _objective_score(baseline_metrics, objective)
+    baseline_terms = _objective_metric_terms(objective, baseline_metrics)
 
     def regresses(metrics: Mapping[str, Any]) -> bool:
         if not math.isfinite(baseline_score):
             return False
         if not math.isfinite(_objective_score(metrics, objective)):
             return True
-        shared = _shared_term_scores(objective, baseline_metrics, metrics)
-        return shared is not None and shared[1] > shared[0]
+        delta = _shared_term_delta(
+            baseline_terms, _objective_metric_terms(objective, metrics)
+        )
+        return delta is not None and delta > 0
 
     if not regresses(chosen_metrics):
         return chosen_spec, chosen_metrics
@@ -1114,23 +1138,21 @@ def _guard_against_regression(
     return baseline_spec, guarded_metrics
 
 
-def _shared_term_scores(
-    objective: Objective, first: Mapping[str, Any], second: Mapping[str, Any]
-) -> Optional[Tuple[float, float]]:
-    """Score two metric sets on the objective terms both report finitely.
+def _shared_term_delta(
+    first_terms: Mapping[str, float], second_terms: Mapping[str, float]
+) -> Optional[float]:
+    """Return the second score minus the first over their common terms.
 
-    Returns ``None`` when no weighted term is finite on both sides.
+    Sum signed terms together so either side's subtotal can overflow or round
+    without erasing a representable difference. Return ``None`` only when
+    the two scores share no terms.
     """
-    first_terms = _objective_metric_terms(objective, first)
-    second_terms = _objective_metric_terms(objective, second)
     shared = first_terms.keys() & second_terms.keys()
     if not shared:
         return None
-    first_total = _sum_finite_terms([first_terms[key] for key in shared])
-    second_total = _sum_finite_terms([second_terms[key] for key in shared])
-    if not (math.isfinite(first_total) and math.isfinite(second_total)):
-        return None
-    return first_total, second_total
+    terms = [second_terms[key] for key in shared]
+    terms.extend(-first_terms[key] for key in shared)
+    return _sum_finite_terms(terms)
 
 
 def _evaluate_candidate(
@@ -1228,20 +1250,26 @@ def _evaluate_candidate(
             )
             m["raw_counts_entropy"] = _entropy_from_counts(run.counts)
             m["raw_top_prob"] = _top_prob(run.counts)
-            m["raw_parity_expval"] = parity_expectation_value(run.counts)
+            m["raw_parity_expval"] = parity_expectation_value(
+                run.counts, clbits=run.parity_clbits
+            )
         except Exception as e:
             m["exec_error"] = error_message(e)
         else:
             if run.mthree_error is not None:
                 m["mthree_error"] = run.mthree_error
             elif run.mthree_probs is not None:
-                _summarize_mitigated(m, run.mthree_probs, "mitigated", "mthree_error")
+                _summarize_mitigated(
+                    m, run.mthree_probs, "mitigated", "mthree_error", run.parity_clbits
+                )
             if run.zne_realized_factors is not None:
                 m["zne_realized_factors"] = run.zne_realized_factors
             if run.zne_error is not None:
                 m["zne_error"] = run.zne_error
             elif run.zne_probs is not None:
-                _summarize_mitigated(m, run.zne_probs, "zne", "zne_error")
+                _summarize_mitigated(
+                    m, run.zne_probs, "zne", "zne_error", run.parity_clbits
+                )
 
     return _score_candidate(m, spec, objective=objective, execute=execute)
 
@@ -1294,12 +1322,16 @@ def _evaluate_cut_experiment(
 
 
 def _summarize_mitigated(
-    m: Dict[str, Any], probs: Mapping[str, float], prefix: str, error_key: str
+    m: Dict[str, Any],
+    probs: Mapping[str, float],
+    prefix: str,
+    error_key: str,
+    clbits: Optional[tuple[int, ...]],
 ) -> None:
     """Record the top probability and parity of a mitigated distribution."""
     try:
         m[f"{prefix}_top_prob"] = float(max(probs.values()) if probs else 0.0)
-        m[f"{prefix}_parity_expval"] = parity_expectation_value(probs)
+        m[f"{prefix}_parity_expval"] = parity_expectation_value(probs, clbits=clbits)
     except Exception as e:
         m[error_key] = error_message(e)
 
@@ -1317,8 +1349,12 @@ def _score_candidate(
         m["objective_score"] = float("inf")
     else:
         measured = (
-            {key: value for key, value in m.items() if key != "objective_score"}
-            if "objective_score" in m
+            {
+                key: value
+                for key, value in m.items()
+                if key not in _OBJECTIVE_METADATA_KEYS
+            }
+            if _OBJECTIVE_METADATA_KEYS.intersection(m)
             else m
         )
         m["objective_score"] = objective.score(measured)
@@ -1369,12 +1405,30 @@ def _finite_samples(metrics: Iterable[Mapping[str, Any]], key: str) -> List[floa
     return samples
 
 
+def _distribution_distances(
+    first: List[float], second: List[float]
+) -> Dict[str, float]:
+    """Report each representable distance between validated finite samples."""
+    distances = dict.fromkeys(("emd", "cvm", "ks"), float("nan"))
+    if first and second:
+        for name, measure in (("emd", emd_1d), ("cvm", cvm_1d), ("ks", ks_1d)):
+            try:
+                distances[name] = measure(first, second)
+            except ValueError:
+                # An area can exceed the float range even for finite endpoints.
+                # Keep the other distances available in the report.
+                pass
+    return distances
+
+
 def _objective_metric_terms(
     objective: Objective, metrics: Mapping[str, Any]
 ) -> Dict[str, float]:
-    """Return weighted measured terms, excluding the generated score itself."""
+    """Return weighted measured terms, excluding workflow-generated metadata."""
     return {
-        key: term for key, term in objective._terms(metrics) if key != "objective_score"
+        key: term
+        for key, term in objective._terms(metrics)
+        if key not in _OBJECTIVE_METADATA_KEYS
     }
 
 
@@ -1399,7 +1453,7 @@ def _derived_objective_score(metrics: Mapping[str, Any], objective: Objective) -
     """Compute a finite-safe score from metrics and objective weights."""
     derived, terms = _diagnostic_objective_score(objective, metrics)
     if not terms and not any(
-        key != "objective_score" and key in metrics
+        key not in _OBJECTIVE_METADATA_KEYS and key in metrics
         for key, _ in objective._valid_weights
     ):
         return float("nan")
@@ -1417,7 +1471,18 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
         return float("inf")
     assert isinstance(metrics, Mapping)
 
-    score = finite_float_or_none(metrics.get("objective_score"))
+    stored = metrics.get("objective_score")
+    if (
+        isinstance(stored, np.ndarray)
+        and stored.ndim == 0
+        and stored.dtype.kind in "bO"
+    ):
+        stored = stored.item()
+    # A legacy boolean is not a recorded score. Fall back to the weighted
+    # metrics instead of letting false rank as zero.
+    score = (
+        None if isinstance(stored, (bool, np.bool_)) else finite_float_or_none(stored)
+    )
     derived = _derived_objective_score(metrics, objective)
     if score is not None:
         return float("inf") if math.isinf(derived) else score
@@ -1431,7 +1496,38 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 # Bump whenever compile_ensemble's output for unchanged inputs changes, so
 # entries written by the previous pipeline are no longer served.
-_COMPILE_CACHE_VERSION = 12
+_COMPILE_CACHE_VERSION = 16
+
+
+def _target_operation_key(operation: Any) -> tuple[Any, ...]:
+    """Identify the operation and its fixed or symbolic parameter constraints."""
+    from qiskit.circuit import ParameterExpression
+
+    if isinstance(operation, type):
+        return operation.__module__, operation.__qualname__
+
+    base_class = getattr(operation, "base_class", type(operation))
+    params: list[Any] = []
+    for param in operation.params:
+        if isinstance(param, np.ndarray) and not param.dtype.hasobject:
+            params.append(
+                (param.dtype.str, param.shape, stable_hash_bytes(param.tobytes()))
+            )
+        elif isinstance(
+            param, (ParameterExpression, int, float, complex, str, np.number)
+        ):
+            params.append(repr(param))
+        else:
+            raise TypeError("Unsupported target operation parameter")
+
+    return (
+        base_class.__module__,
+        base_class.__qualname__,
+        operation.name,
+        operation.num_qubits,
+        operation.num_clbits,
+        tuple(params),
+    )
 
 
 def _calibration_fingerprint(backend: Any) -> str:
@@ -1441,13 +1537,29 @@ def _calibration_fingerprint(backend: Any) -> str:
     backend's error rates and coherence times, which on hardware change with
     every calibration while the backend's name and spec stay the same.  Keying
     the compile cache on this digest stops yesterday's layouts and error
-    estimates from being served as today's. Legacy backends can constrain
-    translation through their basis gates even without a transpiler target.
+    estimates from being served as today's. Include backend-selected transpiler
+    stages, routing overrides, and legacy calibration data used independently
+    of the transpiler target.
     Returns ``"none"`` when the backend exposes no relevant data and
     ``"unknown"`` when the constraints cannot be fingerprinted reliably.
     """
     items: List[Any] = []
     try:
+        from qiskit.providers import BackendV2
+
+        if isinstance(backend, BackendV2):
+            for stage in ("translation", "scheduling"):
+                get_plugin = getattr(backend, f"get_{stage}_stage_plugin", None)
+                if get_plugin is not None:
+                    plugin_name = get_plugin()
+                    if plugin_name is not None and not isinstance(plugin_name, str):
+                        return "unknown"
+                    items.append((f"{stage}_plugin", plugin_name))
+        coupling_map = getattr(backend, "coupling_map", None)
+        if coupling_map is not None:
+            get_edges = getattr(coupling_map, "get_edges", None)
+            edges = get_edges() if callable(get_edges) else coupling_map
+            items.append(("coupling_map", sorted(tuple(edge) for edge in edges)))
         target = getattr(backend, "target", None)
         if target is not None:
             has_angle_bounds = getattr(target, "has_angle_bounds", None)
@@ -1465,6 +1577,9 @@ def _calibration_fingerprint(backend: Any) -> str:
             ):
                 items.append((attr, getattr(target, attr, None)))
             for name in sorted(str(n) for n in target.operation_names):
+                items.append(
+                    (name, _target_operation_key(target.operation_from_name(name)))
+                )
                 for qargs, props in sorted(
                     target[name].items(), key=lambda item: repr(item[0])
                 ):
@@ -1484,9 +1599,24 @@ def _calibration_fingerprint(backend: Any) -> str:
                     )
                 )
         else:
-            basis_gates = _backend_basis_gates(backend, target)
+            basis_gates = _backend_basis_gates(backend, target, strict=True)
             if basis_gates is not None:
                 items.append(("basis_gates", basis_gates))
+            durations = _backend_instruction_durations(backend)
+            if durations is not None:
+                from qiskit.transpiler import InstructionDurations
+
+                if not isinstance(durations, InstructionDurations):
+                    return "unknown"
+                items.append(
+                    (
+                        "legacy_durations",
+                        durations.dt,
+                        durations.duration_by_name,
+                        durations.duration_by_name_qubits,
+                        durations.duration_by_name_qubits_params,
+                    )
+                )
         properties = getattr(backend, "properties", None)
         if callable(properties):
             calibration = properties()
@@ -1494,6 +1624,25 @@ def _calibration_fingerprint(backend: Any) -> str:
                 items.append(
                     ("updated", str(getattr(calibration, "last_update_date", "")))
                 )
+                serialize = getattr(calibration, "to_dict", None)
+                if callable(serialize):
+                    items.append(("legacy_calibration", serialize()))
+                else:
+                    if callable(getattr(calibration, "gate_error", None)):
+                        # A lookup without a serializable table can change
+                        # independently of the reported calibration date.
+                        return "unknown"
+                    qubits = getattr(calibration, "qubits", None)
+                    if qubits is not None:
+                        items.append(
+                            (
+                                "legacy_qubits",
+                                [
+                                    [(prop.name, prop.value) for prop in qubit]
+                                    for qubit in qubits
+                                ],
+                            )
+                        )
     except Exception:
         # A failed lookup is different from a backend with no calibration
         # data. The caller cannot identify the calibration for this run.
@@ -1570,10 +1719,13 @@ def _compile_cached(
     # silently -- as if it had been produced by the running code.
     toolchain = f"cache=v{_COMPILE_CACHE_VERSION}|qiskit={_qiskit_version()}"
     key = f"{toolchain}:{backend_id}:{fpr}:{spec.model_dump_json()}:profile={profile}"
-    import hashlib
-
-    key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
-    entry = get_entry(key_hash, root=cache_root)
+    key_hash = stable_hash_str(key)
+    try:
+        entry = get_entry(key_hash, root=cache_root)
+    except (OSError, RuntimeError) as e:
+        # Cache root discovery can fail even when compilation can proceed.
+        log.warning("Could not locate the compile cache: %s", e)
+        return compile_ensemble(circuit, backend=backend, spec=spec, profile=profile)
     try:
         hit = load_compiled_ensemble(entry)
         if hit is not None and len(hit[0]) != hit[1].get("twirl_instances", 1):

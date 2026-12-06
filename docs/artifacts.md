@@ -166,7 +166,11 @@ print(balanced.summary())
 }
 ```
 
-The top-level `metadata` block records the run context used to produce the artifact: dataset path, backend specs, execution/profile flags, shot count, and seed. `results` contains one row per backend/circuit/strategy combination. When `execute=True`, metrics can include counts, shot totals, M3-mitigated probabilities (`mthree_probs`), ZNE probabilities (`zne_probs`) with their realized fold factors, the reconstructed parity of a cut circuit (`cut_parity_expval`), and the reason a stage failed (`exec_error`, `mthree_error`, `zne_error`; `compile_error` and `cutting_error` replace the compile metrics of a strategy the backend could not compile or a circuit that could not be cut), depending on the strategy and backend.
+The top-level `metadata` records the dataset path, backend specs, execution and profiling flags, shot count, and seed. `results` contains one row per backend, circuit, and strategy combination.
+
+With `execute=True`, uncut rows include `counts`, `shots`, and `raw_parity_expval`. M3 can add `mthree_probs` and `mitigated_parity_expval`. ZNE can add `zne_probs`, `zne_realized_factors`, and `zne_parity_expval`. These parity values use `parity_clbits` when present, a list of classical bit indices counted from the right of an outcome. An empty list means no measurement outputs remain. Cut rows include the reconstructed `cut_parity_expval` and `cut_shots_total`.
+
+Rows record failures as `compile_error`, `cutting_error`, `exec_error`, `mthree_error`, or `zne_error`. An error during mitigation preserves the raw counts.
 
 ## Reports
 

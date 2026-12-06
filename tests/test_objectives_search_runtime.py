@@ -91,6 +91,15 @@ def test_load_objective_accepts_supported_json_shapes(tmp_path):
     assert loaded_saved.weights == {"compile_time_s": 0.25}
 
 
+def test_load_direct_objective_with_metric_names_also_used_by_wrappers(tmp_path):
+    path = tmp_path / "objective.json"
+    path.write_text('{"weights": 2, "objective": 3, "depth": 4}', encoding="utf-8")
+
+    objective = load_objective(path)
+    assert objective.weights == {"weights": 2.0, "objective": 3.0, "depth": 4.0}
+    assert objective.score({"weights": 4, "objective": 2, "depth": 1}) == 18.0
+
+
 def test_load_objective_rejects_malformed_files(tmp_path):
 
     cases = {
@@ -116,6 +125,14 @@ def test_load_objective_reports_unreadable_path(tmp_path):
 
     with pytest.raises(ValueError, match="Could not read objective JSON"):
         load_objective(tmp_path / "missing.json")
+
+
+@pytest.mark.parametrize("weight", ["1e-400", '"1e-400"'])
+def test_load_objective_rejects_nonzero_weight_that_underflows(tmp_path, weight):
+    path = tmp_path / "objective.json"
+    path.write_text(f'{{"depth": {weight}}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="too small to represent"):
+        load_objective(path)
 
 
 def test_adjust_cli_loads_custom_objective(monkeypatch, tmp_path):
@@ -613,6 +630,21 @@ def test_bandit_proposes_with_tiny_positive_noise_variance(variance):
     # A draw perpendicular to (1, 3) is not informed by the observation.
     # The prior must still allow it to outweigh the positive mean slope.
     assert searcher.propose([low, high], rng=FixedRng(60, -20)) == high
+
+
+def test_bandit_proposes_with_subnormal_prior_precision():
+    twirl = StrategySpec(optimization_level=2, pauli_twirling=True, num_twirls=100)
+    plain = StrategySpec(optimization_level=0)
+    searcher = BanditSearcher(alpha=1e-308, sigma2=1e308)
+    searcher.observe(twirl, 1.0)
+
+    class MeanDraw:
+        def standard_normal(self, size):
+            return np.zeros(size)
+
+    # The posterior mean points along the observed feature vector. The
+    # plain strategy has a smaller dot product, so it must win the draw.
+    assert searcher.propose([twirl, plain], rng=MeanDraw()) == plain
 
 
 def test_objective_is_immutable_and_owns_its_weights():

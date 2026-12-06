@@ -7,13 +7,12 @@
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 from statistics import mean
 from typing import Any, Dict, List, Mapping, cast
 
 from qbalance.strategies import StrategySpec
-from qbalance.utils import atomic_write_bytes
+from qbalance.utils import atomic_write_bytes, finite_float_or_none, load_json
 
 
 def load_matrix(path: Path) -> Dict[str, Any]:
@@ -32,8 +31,8 @@ def load_matrix(path: Path) -> Dict[str, Any]:
     """
     source = Path(path)
     try:
-        data = json.loads(source.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        data = load_json(source)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ValueError(f"Invalid matrix JSON in {source}: {exc}") from exc
     except OSError as exc:
         raise ValueError(f"Could not read matrix JSON from {source}: {exc}") from exc
@@ -43,12 +42,22 @@ def load_matrix(path: Path) -> Dict[str, Any]:
     return cast(Dict[str, Any], dict(data))
 
 
-def write_report(matrix_json: Path, destination: Path, content: str) -> Path:
-    """Publish a complete report and preserve the matrix it was rendered from."""
+def check_report_output(matrix_json: Path, destination: Path) -> None:
+    """Reject a report destination that is a directory or the input matrix."""
+    matrix_json = Path(matrix_json)
+    if not matrix_json.exists():
+        return
+    if destination.is_dir():
+        raise IsADirectoryError(f"Report output {destination} is a directory")
     if destination.exists() and destination.samefile(matrix_json):
         raise ValueError(
             f"Report output {destination} would overwrite the input matrix"
         )
+
+
+def write_report(matrix_json: Path, destination: Path, content: str) -> Path:
+    """Publish a complete report and preserve the matrix it was rendered from."""
+    check_report_output(matrix_json, destination)
     atomic_write_bytes(destination, content.encode("utf-8"))
     return destination
 
@@ -88,6 +97,16 @@ def matrix_results(data: Mapping[str, Any]) -> List[Dict[str, Any]]:
         if not isinstance(strategy, Mapping):
             raise ValueError(
                 f"Matrix result at index {index} must contain a 'strategy' object."
+            )
+        factors = strategy.get("zne_factors")
+        if (
+            strategy.get("zne")
+            and factors is not None
+            and not isinstance(factors, (list, tuple))
+        ):
+            raise ValueError(
+                f"Matrix result at index {index} has invalid 'zne_factors'. "
+                "Expected an array or null."
             )
         metrics = row.get("metrics", {})
         if metrics is None:
@@ -196,11 +215,8 @@ def sort_value(value: Any) -> float:
     input order. Mapping NaN (and any unparsable value) to +inf keeps report
     tables deterministic.
     """
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return float("inf")
-    return number if math.isfinite(number) else float("inf")
+    number = finite_float_or_none(value)
+    return number if number is not None else float("inf")
 
 
 # Metrics a matrix trial records when one of its stages fails.  A failed
@@ -220,7 +236,10 @@ def failed_trials(rows: List[Dict[str, Any]]) -> int:
     failed = 0
     for row in rows:
         metrics = row.get("metrics")
-        if isinstance(metrics, Mapping) and any(metrics.get(k) for k in FAILURE_KEYS):
+        # Older matrix writers stored str(exception), which may be empty.
+        if isinstance(metrics, Mapping) and any(
+            metrics.get(key) is not None for key in FAILURE_KEYS
+        ):
             failed += 1
     return failed
 
@@ -247,16 +266,9 @@ def aggregate(rows: List[Dict[str, Any]]) -> Dict[str, float]:
         if not isinstance(metrics, Mapping):
             continue
         for key in keys:
-            value = metrics.get(key)
-            if value is None:
-                continue
-            try:
-                number = float(value)
-            except (TypeError, ValueError, OverflowError):
-                continue
-            if not math.isfinite(number):
-                continue
-            samples[key].append(number)
+            number = finite_float_or_none(metrics.get(key))
+            if number is not None:
+                samples[key].append(number)
 
     # A finite mean may have a sum larger than any float. statistics.mean
     # accumulates floats as exact ratios before converting the result.

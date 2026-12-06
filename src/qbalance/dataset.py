@@ -18,9 +18,11 @@ from qbalance.errors import OptionalDependencyError
 from qbalance.logging import get_logger
 from qbalance.utils import (
     dump_json,
+    linked_path_targets,
     load_json,
     replacing_directory,
     stable_hash_str,
+    validate_flag,
 )
 
 log = get_logger(__name__)
@@ -372,11 +374,12 @@ def save_dataset(
     Raises:
         FileExistsError: If ``dataset_dir`` exists and ``overwrite`` is
             false.
-        ValueError: If ``metadata`` does not match ``circuits`` in length,
-            or an entry is neither a dict nor ``None``, has a non-string
-            key, or is not JSON-serializable.
+        ValueError: If ``overwrite`` is not a boolean, ``metadata`` does not
+            match ``circuits`` in length, or an entry is neither a dict nor
+            ``None``, has a non-string key, or is not JSON-serializable.
         OptionalDependencyError: If qiskit is not installed.
     """
+    overwrite = validate_flag("overwrite", overwrite)
     dataset_dir = Path(dataset_dir)
     # is_symlink() catches a dangling link, which exists() reports as absent.
     if (dataset_dir.exists() or dataset_dir.is_symlink()) and not overwrite:
@@ -529,25 +532,14 @@ def load_dataset(dataset_dir: Path) -> CircuitDataset:
     return CircuitDataset(dataset_dir, records)
 
 
-def check_dataset_output_file(dataset: CircuitDataset, path: Path) -> None:
-    """Reject an output file that would replace the dataset index or a circuit."""
-    if not path.exists():
-        return
+def _dataset_files(dataset: CircuitDataset) -> Iterable[Path]:
+    """Yield the index and artifact paths, including records in other splits."""
     root = dataset.root
     index = root / DATASET_INDEX
-
-    def protect(source: Path) -> None:
-        # File identity also handles alternate spellings on case-insensitive
-        # filesystems and links. An in-memory dataset need not have an index.
-        if source.is_file() and source.samefile(path):
-            raise ValueError(
-                f"Cannot overwrite {path}: it belongs to the source dataset."
-            )
-
-    protect(index)
+    yield index
     artifacts = {record.artifact for record in dataset.records}
     for name in artifacts:
-        protect(root / name)
+        yield root / name
 
     # A split retains the same root as its sibling. An export must also
     # preserve the records omitted from this view. Manually assembled datasets
@@ -565,7 +557,51 @@ def check_dataset_output_file(dataset: CircuitDataset, path: Path) -> None:
                 and _is_safe_artifact_path(artifact)
                 and artifact not in artifacts
             ):
-                protect(root / artifact)
+                yield root / artifact
+
+
+def check_dataset_output_file(dataset: CircuitDataset, path: Path) -> None:
+    """Reject a directory or an output that would replace a dataset file."""
+    if path.is_dir():
+        raise IsADirectoryError(f"Output path {path} is a directory")
+    if not path.exists():
+        return
+    # File identity also handles alternate spellings on case-insensitive
+    # filesystems and links. An in-memory dataset need not have an index.
+    if any(
+        source.is_file() and source.samefile(path) for source in _dataset_files(dataset)
+    ):
+        raise ValueError(f"Cannot overwrite {path}: it belongs to the source dataset.")
+
+
+def check_dataset_output_directory(dataset: CircuitDataset, path: Path) -> None:
+    """Reject replacing a directory that holds the dataset or one of its files."""
+    if not path.is_dir():
+        return
+    destination = path.resolve()
+    root = Path(dataset.root).absolute()
+    resolved_root = root.resolve()
+    source_directories = {root, resolved_root, *root.parents, *resolved_root.parents}
+    inspected: set[Path] = set()
+    for source in _dataset_files(dataset):
+        if source.is_file():
+            source = source.absolute()
+            source_directories.update(source.resolve().parents)
+            source_directories.update(source.parents)
+            # A link or ancestor may pass through the output directory even
+            # when the final destination is elsewhere.
+            for target in linked_path_targets(source, inspected):
+                source_directories.update(target.parents)
+                if target.is_dir():
+                    source_directories.add(target)
+
+    if destination in source_directories or any(
+        parent.is_dir() and destination.samefile(parent)
+        for parent in source_directories
+    ):
+        raise ValueError(
+            f"Cannot overwrite {path}: it contains the source dataset or one of its files."
+        )
 
 
 def load_data(name: str) -> CircuitDataset:

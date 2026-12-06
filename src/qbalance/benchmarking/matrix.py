@@ -21,6 +21,7 @@ from qbalance.dataset import check_dataset_output_file, load_dataset
 from qbalance.errors import error_message
 from qbalance.execution.ensemble import run_ensemble
 from qbalance.logging import get_logger
+from qbalance.mitigation.zne import parity_expectation_value
 from qbalance.strategies import StrategySpec, coerce_strategy_specs
 from qbalance.transpile.pipeline import compile_ensemble
 from qbalance.utils import (
@@ -118,6 +119,11 @@ def run_matrix(
             f"{n_records} records but {n_circuits} loaded circuits."
         )
 
+    # Resolve the entire matrix before compiling or submitting any trial.
+    # A bad spec late in the list can otherwise waste earlier hardware runs.
+    backend_entries = [(spec, resolve_backend(spec)) for spec in backend_specs]
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+
     # Strategy serialization is pure; compute once and reuse in inner loops.
     strategy_entries = tuple(
         (
@@ -133,8 +139,7 @@ def run_matrix(
     )
 
     results: List[TrialResult] = []
-    for bspec in backend_specs:
-        backend = resolve_backend(bspec)
+    for bspec, backend in backend_entries:
         for qc, rec in zip(circuits, ds.records):
             for spec, serialized_spec, zne_factors in strategy_entries:
                 m = _evaluate_trial(
@@ -156,7 +161,6 @@ def run_matrix(
                     )
                 )
 
-    out_json.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "version": 1,
         "metadata": {
@@ -237,18 +241,38 @@ def _evaluate_trial(
         return m
     m["counts"] = run.counts
     m["shots"] = int(sum(run.counts.values()))
+    if run.parity_clbits is not None:
+        m["parity_clbits"] = list(run.parity_clbits)
+    try:
+        m["raw_parity_expval"] = parity_expectation_value(
+            run.counts, clbits=run.parity_clbits
+        )
+    except (TypeError, ValueError, OverflowError) as e:
+        m["exec_error"] = error_message(e)
+        return m
+
     # A failed mitigation keeps the unmitigated counts and is reported as
     # mthree_error or zne_error, not as a failed execution.
-    if run.mthree_error is not None:
-        m["mthree_error"] = run.mthree_error
-    elif run.mthree_probs is not None:
-        m["mthree_probs"] = run.mthree_probs
     if run.zne_realized_factors is not None:
         m["zne_realized_factors"] = run.zne_realized_factors
-    if run.zne_error is not None:
-        m["zne_error"] = run.zne_error
-    elif run.zne_probs is not None:
-        m["zne_probs"] = run.zne_probs
+    mitigations = (
+        ("mthree", "mitigated", run.mthree_probs, run.mthree_error),
+        ("zne", "zne", run.zne_probs, run.zne_error),
+    )
+    for method, prefix, probabilities, error in mitigations:
+        error_key = f"{method}_error"
+        if error is not None:
+            m[error_key] = error
+        elif probabilities is not None:
+            try:
+                parity = parity_expectation_value(
+                    probabilities, clbits=run.parity_clbits
+                )
+            except (TypeError, ValueError, OverflowError) as e:
+                m[error_key] = error_message(e)
+            else:
+                m[f"{method}_probs"] = probabilities
+                m[f"{prefix}_parity_expval"] = parity
     return m
 
 
