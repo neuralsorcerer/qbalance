@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
+from decimal import Decimal
 from sys import float_info
 from types import SimpleNamespace
 
@@ -109,6 +110,24 @@ def test_generated_score_is_excluded_from_objective_terms(
     assert reloaded.selection_diagnostics() == result.selection_diagnostics()
 
 
+@pytest.mark.parametrize("weight", [np.array(2.0), Decimal("2.0")])
+def test_workload_saves_an_objective_with_float_coercible_weights(
+    measured_workload, tmp_path, weight
+):
+    result = measured_workload.adjust(
+        objective={"depth": weight},
+        strategies=[StrategySpec(optimization_level=0)],
+        cache_root=tmp_path / "cache",
+    )
+
+    output = tmp_path / "results"
+    result.save(output)
+    restored = workload.load_balanced_workload(output)
+    assert restored.objective.weights == {"depth": 2.0}
+    assert restored.selection_diagnostics() == result.selection_diagnostics()
+    assert restored.candidate_rankings() == result.candidate_rankings()
+
+
 def test_ranking_matches_evaluated_selection_before_and_after_save(
     measured_workload, tmp_path
 ):
@@ -179,6 +198,26 @@ def test_unrepresentable_distribution_areas_do_not_prevent_workload_save(
         encoding="utf-8"
     )
     assert workload.load_balanced_workload(output).summary() == result.summary()
+
+
+def test_workload_reports_keep_distinct_large_integer_metrics(measured_workload):
+    base = 2**53
+    result = workload.BalancedWorkload(
+        measured_workload.dataset,
+        "fake:generic:2",
+        {"trial": Strategy(StrategySpec(), {"depth": float(base)})},
+        baseline_metrics={"trial": {"depth": np.int64(base + 1)}},
+    )
+
+    assert result.covars()["depth"] == {"emd": 1.0, "cvm": 1.0, "ks": 1.0}
+    assert "dist[depth]: EMD=1  CVM=1  KS=1" in result.summary()
+    depth = result.selection_diagnostics()["trial"]["metric_deltas"]["depth"]
+    assert depth == {
+        "baseline": base + 1,
+        "selected": float(base),
+        "delta": -1.0,
+        "relative_delta": -1 / (base + 1),
+    }
 
 
 def test_adjust_warns_for_terms_unused_by_feasible_candidates(

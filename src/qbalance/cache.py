@@ -10,6 +10,7 @@ import io
 import json
 import threading
 from dataclasses import dataclass
+from math import isfinite
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -86,6 +87,49 @@ def get_entry(key: str, root: Optional[Path] = None) -> CacheEntry:
     return CacheEntry(key=key, dir=d)
 
 
+def _circuit_schedule(circuit: Any) -> dict[str, Any] | None:
+    """Collect schedule fields omitted from QPY by Qiskit 2."""
+    starts = getattr(circuit, "op_start_times", None)
+    if starts is None:
+        return None
+    return {
+        "start_times": list(starts),
+        "duration": circuit._duration,
+        "unit": circuit._unit,
+    }
+
+
+def _is_schedule_time(value: Any) -> bool:
+    if type(value) not in (int, float):
+        return False
+    return value >= 0 and (isinstance(value, int) or isfinite(value))
+
+
+def _restore_schedules(circuits: list[Any], schedules: Any) -> None:
+    """Restore per-instruction timing from the compile-cache metadata."""
+    if not isinstance(schedules, list) or len(schedules) != len(circuits):
+        raise ValueError("Invalid cache schedules: circuit count mismatch")
+    for circuit, schedule in zip(circuits, schedules):
+        if schedule is None:
+            continue
+        if not isinstance(schedule, dict):
+            raise ValueError("Invalid cache schedule")
+        starts = schedule.get("start_times")
+        duration = schedule.get("duration")
+        unit = schedule.get("unit")
+        if (
+            not isinstance(starts, list)
+            or len(starts) != len(circuit.data)
+            or not all(_is_schedule_time(start) for start in starts)
+            or (duration is not None and not _is_schedule_time(duration))
+            or not isinstance(unit, str)
+        ):
+            raise ValueError("Invalid cache schedule")
+        circuit._op_start_times = starts
+        circuit._duration = duration
+        circuit._unit = unit
+
+
 def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]]:
     """Load every cached circuit of an entry, with its metadata.
 
@@ -97,7 +141,7 @@ def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]
 
     Raises:
         OptionalDependencyError: If qiskit is unavailable.
-        ValueError: If the entry holds no circuit.
+        ValueError: If the entry holds no circuit or its metadata is invalid.
     """
     meta = entry.dir / "meta.json"
     qpy_path = entry.dir / "compiled.qpy"
@@ -116,18 +160,25 @@ def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]
     except FileNotFoundError:
         return None
 
+    schedules = None
     if isinstance(stored, list):
-        if len(stored) != 2 or not isinstance(stored[1], dict):
+        if len(stored) not in (2, 3) or not isinstance(stored[1], dict):
             raise ValueError(f"Invalid cache metadata in {meta}")
-        digest, stored = stored
+        digest, stored, *schedule_section = stored
         if digest != stable_hash_bytes(payload):
             return None
+        if schedule_section:
+            schedules = schedule_section[0]
+            if schedules is None:
+                raise ValueError(f"Invalid cache schedules in {meta}")
     elif not isinstance(stored, dict):
         raise ValueError(f"Invalid cache metadata in {meta}")
     m = restore_measurement_flip_maps(stored)
     circuits = list(qpy.load(io.BytesIO(payload)))
     if not circuits:
         raise ValueError(f"Cache entry {entry.dir} holds no circuit")
+    if schedules is not None:
+        _restore_schedules(circuits, schedules)
     return circuits, m
 
 
@@ -153,9 +204,9 @@ def load_compiled(entry: CacheEntry) -> Optional[Tuple[Any, Dict]]:
 def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
     """Persist a compiled circuit, or a list of them, with its metadata.
 
-    Both files are serialized before publication. The metadata records the
-    digest of the circuit bytes, so a reader that observes an interrupted or
-    overlapping update treats the entry as a miss.
+    Both files are serialized before publication. The metadata records circuit
+    schedules and the digest of the circuit bytes, so a reader that observes
+    an interrupted or overlapping update treats the entry as a miss.
 
     Args:
         entry: Where to store the circuits.
@@ -169,7 +220,8 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
         Exception: Whatever QPY raises for a circuit it cannot serialize;
             nothing is written then.
     """
-    if isinstance(circuit, (list, tuple)) and not circuit:
+    circuits = circuit if isinstance(circuit, (list, tuple)) else (circuit,)
+    if not circuits:
         raise ValueError("Cache entries must contain one or more circuits")
     if not isinstance(meta, dict):
         raise ValueError("Cache metadata must be a dictionary")
@@ -181,12 +233,11 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
     buffer = io.BytesIO()
     qpy.dump(circuit, buffer)
     payload = buffer.getvalue()
-    metadata = json.dumps(
-        [stable_hash_bytes(payload), strict_json_value(meta)],
-        indent=2,
-        sort_keys=True,
-        allow_nan=False,
-    )
+    stored = [stable_hash_bytes(payload), strict_json_value(meta)]
+    schedules = [_circuit_schedule(instance) for instance in circuits]
+    if any(schedule is not None for schedule in schedules):
+        stored.append(strict_json_value(schedules))
+    metadata = json.dumps(stored, indent=2, sort_keys=True, allow_nan=False)
 
     with _CACHE_WRITE_LOCK:
         atomic_write_bytes(entry.dir / "meta.json", metadata.encode("utf-8"))

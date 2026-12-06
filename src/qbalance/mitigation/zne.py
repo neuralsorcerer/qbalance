@@ -216,12 +216,46 @@ def zne_sampling_overhead(factors: Sequence[float], degree: int = 1) -> float:
         raise ValueError("ZNE sampling overhead exceeds the numerical range") from exc
 
 
+def _inverse_fold_segment(circuit: Any) -> Any:
+    """Invert a folding segment, preserving reversible static loops."""
+    copy_empty_like = getattr(circuit, "copy_empty_like", None)
+    if not callable(copy_empty_like):
+        return circuit.inverse()
+
+    from qiskit.circuit import ForLoopOp
+
+    data = [instruction_parts(entry) for entry in circuit.data]
+    if not any(isinstance(operation, ForLoopOp) for operation, _, _ in data):
+        return circuit.inverse()
+
+    inverse = copy_empty_like()
+    inverse.global_phase = -circuit.global_phase
+    for operation, qubits, clbits in reversed(data):
+        if isinstance(operation, ForLoopOp):
+            indices, parameter, body = operation.params
+            if not indices:
+                continue
+            # Iterations can apply different unitaries through a loop
+            # parameter. U† reverses both the iterations and each body.
+            inverse_operation = ForLoopOp(
+                indices[::-1],
+                parameter,
+                _inverse_fold_segment(body),
+                label=operation.label,
+            )
+        else:
+            inverse_operation = operation.inverse()
+        inverse.append(inverse_operation, qubits, clbits)
+    return inverse
+
+
 def fold_global(circuit: Any, scale: float) -> Any:
     """Globally fold ``circuit`` to scale its noise by an odd integer factor.
 
     Args:
         circuit: QuantumCircuit to fold.  Every measurement must be terminal,
             and every reset must act on a qubit before anything else does.
+            Reversible static loops are inverted without unrolling them.
         scale: Requested noise scale factor, ``>= 1.0``; it is rounded up to the
             odd factor reported by :func:`realized_fold_factor`.
 
@@ -240,7 +274,7 @@ def fold_global(circuit: Any, scale: float) -> Any:
         return circuit
 
     leading_resets, base, terminal_suffix = _split_terminal_suffix(circuit)
-    inv = base.inverse()
+    inv = _inverse_fold_segment(base)
     copy_empty_like = getattr(base, "copy_empty_like", None)
     if callable(copy_empty_like):
         # Build on one set of classical declarations. Composing circuit

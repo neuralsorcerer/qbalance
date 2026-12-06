@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+from collections import Counter, deque
 from copy import copy
 from dataclasses import dataclass, field
+from itertools import groupby
 from numbers import Integral
 from types import SimpleNamespace
 from typing import (
@@ -268,6 +270,42 @@ def _drop_zero_weight_cut_terms(circuit: Any) -> None:
         circuit.data[index] = entry.replace(operation=compact)
 
 
+def _expand_cut_wires(circuit: Any) -> Any:
+    """Turn each wire cut into a move on distinct segments of its qubit."""
+    from qiskit_addon_cutting import cut_wires
+
+    cut_bits = [entry.qubits[0] for entry in circuit.get_instructions("cut_wire")]
+    counts = Counter(cut_bits)
+    if sum(1 for _ in groupby(cut_bits)) == len(counts):
+        return cut_wires(circuit)
+
+    # The add-on counts consecutive runs of cuts on each qubit. Interleaved
+    # cuts can overwrite an earlier run's count and alias two wire segments.
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Qubit
+    from qiskit_addon_cutting.instructions import Move
+    from qiskit_addon_cutting.qpd import TwoQubitQPDGate
+
+    wired = QuantumCircuit(name=circuit.name, global_phase=circuit.global_phase)
+    segments = {
+        qubit: deque([Qubit() for _ in range(counts[qubit])] + [qubit])
+        for qubit in circuit.qubits
+    }
+    # The original bit is the last segment, where expand_observables puts Z.
+    wired.add_bits([bit for wire in segments.values() for bit in wire])
+    wired.add_register(*circuit.qregs)
+    for entry in circuit.data:
+        if entry.operation.name == "cut_wire":
+            wire = segments[entry.qubits[0]]
+            start = wire.popleft()
+            wired.append(TwoQubitQPDGate.from_instruction(Move()), [start, wire[0]])
+        else:
+            wired.append(
+                entry.replace(qubits=tuple(segments[bit][0] for bit in entry.qubits))
+            )
+    return wired
+
+
 def prepare_cutting_experiment(
     circuit: Any,
     max_subcircuit_qubits: int,
@@ -301,9 +339,11 @@ def prepare_cutting_experiment(
         OptionalDependencyError: If the circuit exceeds the width limit and
             qiskit-addon-cutting is not installed.
         ValueError: If a circuit to be cut has non-terminal measurements or
-            classically controlled operations, or needs too many subexperiments.
+            classically controlled operations, or no cut fits the width or
+            subexperiment limit.
     """
-    if circuit.num_qubits <= int(max_subcircuit_qubits):
+    width_limit = int(max_subcircuit_qubits)
+    if circuit.num_qubits <= width_limit:
         return None
 
     try:
@@ -321,7 +361,7 @@ def prepare_cutting_experiment(
         # the measured qubits is exactly +1 whichever way it runs.
         return None
     cut_circuit, meta = find_cuts_best_effort(
-        compact, max_subcircuit_qubits, max_backjumps=max_backjumps, max_gamma=max_gamma
+        compact, width_limit, max_backjumps=max_backjumps, max_gamma=max_gamma
     )
     cuts = [tuple(cut) for cut in meta.get("cuts", [])]
 
@@ -334,10 +374,16 @@ def prepare_cutting_experiment(
     label = "".join(
         "Z" if width - 1 - position in observed else "I" for position in range(width)
     )
-    wired = addon.cut_wires(cut_circuit)
+    wired = _expand_cut_wires(cut_circuit)
     _drop_zero_weight_cut_terms(wired)
     observables = addon.expand_observables(PauliList([label]), compact, wired)
     problem = addon.partition_problem(circuit=wired, observables=observables)
+    labels = sorted(problem.subcircuits, key=str)
+    widths = [int(problem.subcircuits[lab].num_qubits) for lab in labels]
+    if any(width > width_limit for width in widths):
+        raise ValueError(
+            f"Cut partition width {max(widths)} exceeds the limit of {width_limit} qubits."
+        )
 
     terms = 1
     for basis in problem.bases:
@@ -354,15 +400,12 @@ def prepare_cutting_experiment(
         observables=problem.subobservables,
         num_samples=np.inf,
     )
-    labels = sorted(problem.subcircuits, key=str)
     metadata: Dict[str, Any] = {
         "cut_count": len(cuts),
         "cut_types": [str(cut[0]) for cut in cuts],
         "sampling_overhead": float(meta.get("sampling_overhead", 1.0)),
         "num_subcircuits": len(labels),
-        "subcircuit_widths": [
-            int(problem.subcircuits[lab].num_qubits) for lab in labels
-        ],
+        "subcircuit_widths": widths,
         "num_subexperiments": int(sum(len(v) for v in subexperiments.values())),
     }
     base_name = str(getattr(circuit, "name", None) or "circuit")

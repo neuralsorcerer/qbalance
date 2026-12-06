@@ -338,7 +338,7 @@ def test_builtin_make_tiny_and_get_dataset_dir(tmp_path, monkeypatch):
         saved["root"] = root
         saved["count"] = len(circuits)
         (root / "qbalance_dataset.json").parent.mkdir(parents=True, exist_ok=True)
-        (root / "qbalance_dataset.json").write_text("{}", encoding="utf-8")
+        (root / "qbalance_dataset.json").write_text('{"records": []}', encoding="utf-8")
 
     monkeypatch.setattr(builtin_data, "save_dataset", fake_save_dataset)
     root = builtin_data.get_builtin_dataset_dir("tiny")

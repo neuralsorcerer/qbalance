@@ -11,7 +11,7 @@ from typing import Any, List
 
 from platformdirs import user_data_dir
 
-from qbalance.dataset import DATASET_INDEX, save_dataset
+from qbalance.dataset import load_dataset, save_dataset
 from qbalance.logging import get_logger
 
 log = get_logger(__name__)
@@ -51,12 +51,22 @@ def _make_tiny() -> List[Any]:
     return circuits
 
 
+def _is_materialized(root: Path) -> bool:
+    """Check the saved index and the presence of its referenced circuits."""
+    try:
+        load_dataset(root)
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError, ValueError):
+        return False
+    return True
+
+
 def get_builtin_dataset_dir(name: str) -> Path:
     """Return the directory of a built-in dataset, writing it on first use.
 
     The dataset lives under the platform's user data directory
     (``platformdirs.user_data_dir("qbalance")/datasets/NAME``) and is
-    reused once its index exists.
+    reused while its index and referenced files are intact. Incomplete copies
+    are rebuilt.
 
     Args:
         name: Built-in dataset name; ``"tiny"`` is the only one.
@@ -75,8 +85,7 @@ def get_builtin_dataset_dir(name: str) -> Path:
         raise KeyError(f"Unknown built-in dataset: {name}")
 
     root = Path(user_data_dir("qbalance")) / "datasets" / name
-    index = root / DATASET_INDEX
-    if index.is_file():
+    if _is_materialized(root):
         return root
 
     circuits = _make_tiny()
@@ -85,6 +94,6 @@ def get_builtin_dataset_dir(name: str) -> Path:
     except FileExistsError:
         # A concurrent first caller may have finished while we built the
         # circuits. Replace only a pre-existing, incomplete dataset.
-        if not index.is_file():
+        if not _is_materialized(root):
             save_dataset(root, circuits, overwrite=True)
     return root

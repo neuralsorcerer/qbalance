@@ -160,6 +160,54 @@ def test_cut_subexperiment_limit_counts_nonzero_qpd_terms():
         prepare_cutting_experiment(circuit, 1, max_subexperiments=71)
 
 
+def test_interleaved_wire_cuts_keep_every_segment_and_final_observable():
+    pytest.importorskip("qiskit_addon_cutting")
+    circuit = QuantumCircuit(7, 1)
+    # Dense interactions alternate between two separate groups. The finder
+    # cuts wire 0, then wire 3, then wire 0 again.
+    for control, target in ((0, 1), (3, 4), (0, 2), (3, 5), (0, 6)):
+        for _ in range(3):
+            circuit.cx(control, target)
+    circuit.rz(0.37, 6)
+    circuit.measure(0, 0)
+
+    experiment = prepare_cutting_experiment(circuit, 2, max_subexperiments=3000)
+
+    assert experiment.metadata["cut_types"] == ["Wire Cut"] * 3
+    assert experiment.metadata["subcircuit_widths"] == [2] * 5
+    assert experiment.metadata["num_subexperiments"] == 2560
+    observed = [
+        label
+        for label, observables in experiment.subobservables.items()
+        if "Z" in observables[0].to_label()
+    ]
+    final_segment = [
+        label
+        for label, subexperiments in experiment.subexperiments.items()
+        if any(
+            entry.operation.name == "rz" and entry.operation.params == [0.37]
+            for entry in subexperiments[0].data
+        )
+    ]
+    assert len(final_segment) == 1
+    assert observed == final_segment
+
+
+def test_cutting_rejects_an_oversized_partition(monkeypatch):
+    pytest.importorskip("qiskit_addon_cutting")
+    circuit = QuantumCircuit(3, 1)
+    circuit.cx(0, 1)
+    circuit.cx(1, 2)
+    circuit.measure(2, 0)
+    monkeypatch.setattr(
+        "qbalance.cutting.addon_cutting.find_cuts_best_effort",
+        lambda compact, *args, **kwargs: (compact, {}),
+    )
+
+    with pytest.raises(ValueError, match="partition width 3 exceeds the limit of 2"):
+        prepare_cutting_experiment(circuit, 2)
+
+
 def test_cut_prunes_zero_weight_maps_before_enumerating():
     pytest.importorskip("qiskit_addon_cutting")
     circuit = QuantumCircuit(2, 2)

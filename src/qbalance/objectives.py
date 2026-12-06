@@ -14,6 +14,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Collection, Iterator, Mapping, Tuple
 
+import numpy as np
+
 from qbalance.utils import finite_float_or_none
 
 
@@ -42,17 +44,26 @@ class Objective:
         """Copy ``weights`` and keep the usable ones for scoring.
 
         Zero and non-finite weights are kept in ``weights`` but do not
-        contribute to scoring or comparison.
+        contribute to scoring or comparison. Usable non-native scalars are
+        stored as their float value so later mutation cannot change the
+        advertised weights or the score reconstructed from them.
         """
         copied_weights = dict(self.weights)
-        object.__setattr__(self, "weights", MappingProxyType(copied_weights))
-
         valid_weights: list[tuple[str, float]] = []
         for key, weight in copied_weights.items():
+            if isinstance(weight, np.ndarray) and weight.ndim == 0:
+                # Scalar arrays can be mutated even when the outer mapping
+                # is frozen. Keep temporal scalars invalid as numeric weights.
+                weight = weight[()] if weight.dtype.kind in "Mm" else weight.item()
+                copied_weights[key] = weight
             weight_f = finite_float_or_none(weight)
-            if weight_f is None or weight_f == 0.0:
+            if weight_f is None:
                 continue
-            valid_weights.append((key, weight_f))
+            if type(weight) not in (bool, int, float, str):
+                copied_weights[key] = weight_f
+            if weight_f != 0.0:
+                valid_weights.append((key, weight_f))
+        object.__setattr__(self, "weights", MappingProxyType(copied_weights))
         object.__setattr__(self, "_valid_weights", tuple(valid_weights))
 
     def __reduce__(self) -> tuple[type[Objective], tuple[dict[str, float]]]:

@@ -722,6 +722,60 @@ def test_scheduled_measurement_twirls_respect_acquisition_alignment(monkeypatch,
             assert start % 16 == 0
 
 
+def _target_with_sparse_pauli_basis(h_qubits):
+    target = Target(num_qubits=2)
+    native = InstructionProperties(error=0.01)
+    target.add_instruction(XGate(), {(q,): native for q in range(2)})
+    if h_qubits:
+        target.add_instruction(HGate(), {(q,): native for q in h_qubits})
+    target.add_instruction(CXGate(), {(0, 1): native, (1, 0): native})
+    target.add_instruction(Measure(), {(q,): native for q in range(2)})
+    return target
+
+
+def test_pauli_twirl_translates_unsupported_gates_when_the_target_can_realize_them():
+    target = _target_with_sparse_pauli_basis([0, 1])
+    circuit = QuantumCircuit(2)
+    circuit.cx(0, 1)
+    spec = StrategySpec(
+        optimization_level=0, pauli_twirling=True, num_twirls=8, seed_suppression=0
+    )
+
+    instances, metrics = pipeline.compile_ensemble(
+        circuit, SimpleNamespace(target=target), spec
+    )
+
+    assert metrics["twirl_instances"] == len(instances) == 8
+    assert any(instance.count_ops().get("h", 0) for instance in instances)
+    for instance in instances:
+        for entry in instance.data:
+            assert target.instruction_supported(
+                operation_name=entry.operation.name,
+                qargs=tuple(instance.find_bit(qubit).index for qubit in entry.qubits),
+            )
+        assert instance.layout is not None
+        assert Operator.from_circuit(instance).equiv(Operator(circuit))
+
+
+@pytest.mark.parametrize("h_qubits", [[], [1]])
+def test_pauli_twirl_rejects_gates_unavailable_on_the_physical_qubit(h_qubits):
+    target = _target_with_sparse_pauli_basis(h_qubits)
+    circuit = QuantumCircuit(2)
+    circuit.cx(0, 1)
+    spec = StrategySpec(
+        optimization_level=0, pauli_twirling=True, num_twirls=8, seed_suppression=0
+    )
+
+    with pytest.raises(QBalanceError, match="Pauli twirling failed"):
+        pipeline.compile_ensemble(circuit, SimpleNamespace(target=target), spec)
+
+
+@pytest.mark.parametrize("bad", [0, -1, True])
+def test_public_pauli_twirling_rejects_invalid_ensemble_sizes(bad):
+    with pytest.raises(ValueError, match="num_twirls must be a positive integer"):
+        apply_pauli_twirling(QuantumCircuit(1), num_twirls=bad)
+
+
 def test_public_pauli_twirling_validates_qiskits_seed_range():
     circuit = QuantumCircuit(2)
     circuit.cx(0, 1)

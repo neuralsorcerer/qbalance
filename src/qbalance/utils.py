@@ -480,7 +480,8 @@ def _classical_operands(operation: Any, *, include_write_target: bool) -> Iterat
         from qiskit.circuit.classical import expr
 
         if include_write_target:
-            yield operation.lvalue
+            indexed_bit = _static_indexed_clbit(operation.lvalue)
+            yield operation.lvalue if indexed_bit is None else indexed_bit
         elif isinstance(operation.lvalue, expr.Index):
             yield operation.lvalue.index
         yield operation.rvalue
@@ -853,6 +854,22 @@ def measured_output_clbits(circuit: Any) -> Optional[tuple[int, ...]]:
     return tuple(sorted(bit_index(circuit, bit) for bit in outputs))
 
 
+def _static_indexed_clbit(target: Any) -> Any | None:
+    """Resolve a literal classical-register index to the one bit it addresses."""
+    from qiskit.circuit import ClassicalRegister
+    from qiskit.circuit.classical import expr
+
+    if (
+        isinstance(target, expr.Index)
+        and isinstance(target.index, expr.Value)
+        and isinstance(target.target, expr.Var)
+        and isinstance(target.target.var, ClassicalRegister)
+        and 0 <= target.index.value < len(target.target.var)
+    ):
+        return target.target.var[target.index.value]
+    return None
+
+
 def _reachable_measurement_blocks(operation: Any) -> tuple[Any, ...]:
     """Return blocks that may execute, excluding zero-trip static loops."""
     if getattr(operation, "name", "") == "for_loop" and not operation.params[0]:
@@ -864,7 +881,6 @@ def _measured_output_bits(
     circuit: Any, incoming: set[Any] | None = None
 ) -> tuple[set[Any], bool]:
     """Collect remaining readout slots and record whether measurements occurred."""
-    from qiskit.circuit import ClassicalRegister
     from qiskit.circuit.classical import expr
 
     outputs = set() if incoming is None else incoming.copy()
@@ -876,16 +892,11 @@ def _measured_output_bits(
             outputs.update(cargs)
         elif operation.name == "store":
             target = operation.lvalue
-            if isinstance(target, expr.Var):
-                outputs.difference_update(_stored_clbits(operation, cargs))
-            elif (
-                isinstance(target, expr.Index)
-                and isinstance(target.index, expr.Value)
-                and isinstance(target.target, expr.Var)
-                and isinstance(target.target.var, ClassicalRegister)
-                and 0 <= target.index.value < len(target.target.var)
+            if (
+                isinstance(target, expr.Var)
+                or _static_indexed_clbit(target) is not None
             ):
-                outputs.discard(target.target.var[target.index.value])
+                outputs.difference_update(_stored_clbits(operation, cargs))
 
         blocks = _reachable_measurement_blocks(operation)
         branch_outputs: set[Any] = set()
@@ -1036,7 +1047,10 @@ def _measurement_map(circuit: Any, *, reject_feedback: bool = False) -> Dict[int
 
                     # A direct assignment replaces the readout on every shot.
                     # A store in a block or through an index might not.
-                    if isinstance(inst.lvalue, expr.Var):
+                    if (
+                        isinstance(inst.lvalue, expr.Var)
+                        or _static_indexed_clbit(inst.lvalue) is not None
+                    ):
                         live_readouts.difference_update(stored)
     except Exception:
         if reject_feedback:
@@ -1077,9 +1091,18 @@ def _read_clbits(operation: Any, cargs: tuple[Any, ...]) -> Iterator[Any]:
 def _stored_clbits(operation: Any, cargs: tuple[Any, ...]) -> Iterator[Any]:
     """Storage targets in the parent circuit, including writes within blocks."""
     if getattr(operation, "name", "") == "store":
+        from qiskit.circuit.classical import expr
         from qiskit.circuit.controlflow import node_resources
 
-        yield from node_resources(operation.lvalue).clbits
+        target = operation.lvalue
+        indexed_bit = _static_indexed_clbit(target)
+        if indexed_bit is not None:
+            yield indexed_bit
+        else:
+            # An unknown index may write any bit of the destination register.
+            # The index expression itself is read, so it is not a destination.
+            destination = target.target if isinstance(target, expr.Index) else target
+            yield from node_resources(destination).clbits
     for block in _reachable_measurement_blocks(operation):
         for entry in block.data:
             nested, _, nested_cargs = instruction_parts(entry)

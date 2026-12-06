@@ -8,9 +8,15 @@ from zipfile import ZipFile
 
 import numpy as np
 import pytest
-from qiskit import QuantumCircuit, qpy
+from qiskit import QuantumCircuit, qpy, transpile
+from qiskit.providers.fake_provider import GenericBackendV2
 
-from qbalance.cache import get_entry, load_compiled, save_compiled
+from qbalance.cache import (
+    get_entry,
+    load_compiled,
+    load_compiled_ensemble,
+    save_compiled,
+)
 from qbalance.dataset import CircuitDataset, load_dataset, save_dataset
 from qbalance.reports.common import strategy_key
 
@@ -161,6 +167,45 @@ def test_compiled_cache_persists_numpy_metrics_as_strict_json(tmp_path):
     assert metadata["available"] is True
 
 
+def test_compiled_cache_preserves_circuit_schedules(tmp_path):
+    circuit = QuantumCircuit(2, 2)
+    circuit.h(0)
+    circuit.cx(0, 1)
+    circuit.measure([0, 1], [0, 1])
+    scheduled = transpile(
+        circuit, GenericBackendV2(2, seed=0), scheduling_method="alap"
+    )
+    entry = get_entry("scheduled", tmp_path)
+    metrics = {"twirl_instances": 2}
+    save_compiled(entry, [scheduled, circuit], metrics)
+
+    (restored, unscheduled), restored_metrics = load_compiled_ensemble(entry)
+
+    assert restored_metrics == metrics
+    assert restored.data == scheduled.data
+    assert restored.op_start_times == scheduled.op_start_times
+    assert restored._duration == scheduled._duration
+    assert restored._unit == scheduled._unit
+    assert getattr(unscheduled, "op_start_times", None) is None
+
+
+def test_compiled_cache_rejects_schedule_for_a_different_instruction_count(tmp_path):
+    circuit = QuantumCircuit(2)
+    circuit.x(0)
+    scheduled = transpile(
+        circuit, GenericBackendV2(2, seed=0), scheduling_method="alap"
+    )
+    entry = get_entry("invalid-schedule", tmp_path)
+    save_compiled(entry, scheduled, {})
+    meta_path = entry.dir / "meta.json"
+    stored = json.loads(meta_path.read_bytes())
+    stored[2][0]["start_times"].pop()
+    meta_path.write_text(json.dumps(stored), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Invalid cache schedule"):
+        load_compiled(entry)
+
+
 @pytest.mark.parametrize("invalid_field", ["circuits", "metadata"])
 def test_invalid_cache_update_keeps_previous_entry(tmp_path, invalid_field):
     entry = get_entry("b" * 64, tmp_path)
@@ -198,6 +243,20 @@ def test_first_dataset_writer_wins_without_overwrite(tmp_path, monkeypatch):
         saved = list(pool.map(save, ["first", "second"]))
     (winner,) = [name for name in saved if name is not None]
     assert load_dataset(destination).names() == [winner]
+
+
+@pytest.mark.parametrize("group_type, count", [(list, 0), (tuple, 2)])
+def test_nested_circuits_cannot_replace_a_dataset(tmp_path, group_type, count):
+    destination = tmp_path / "dataset"
+    original = QuantumCircuit(1, name="original")
+    save_dataset(destination, [original])
+    nested = group_type(QuantumCircuit(1, name=f"new_{i}") for i in range(count))
+
+    with pytest.raises(TypeError):
+        save_dataset(destination, [nested], overwrite=True)
+
+    assert load_dataset(destination).load_circuits() == [original]
+    assert list(tmp_path.iterdir()) == [destination]
 
 
 def test_dataset_rejects_complex_fraction_and_cyclic_metadata(tmp_path):
@@ -574,3 +633,21 @@ def test_builtin_dataset_repairs_incomplete_materialization(tmp_path, monkeypatc
     assert builtin_data.get_builtin_dataset_dir("tiny") == incomplete
     assert load_dataset(incomplete).names() == ["bell", "ghz3", "qft4"]
     assert not (incomplete / "interrupted.qpy").exists()
+
+
+@pytest.mark.parametrize("missing_record", [0, 2])
+def test_builtin_dataset_repairs_an_index_that_references_a_missing_artifact(
+    tmp_path, monkeypatch, missing_record
+):
+    from qbalance import builtin_data, load_data
+
+    monkeypatch.setattr(builtin_data, "user_data_dir", lambda _: str(tmp_path))
+    dataset = load_data("tiny")
+    expected_circuits = dataset.load_circuits()
+    artifact = dataset.root / dataset.records[missing_record].artifact
+    artifact.unlink()
+
+    recovered = load_data("tiny")
+
+    assert recovered.root == dataset.root
+    assert recovered.load_circuits() == expected_circuits

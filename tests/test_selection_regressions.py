@@ -79,6 +79,18 @@ def test_advertised_objective_weights_agree_with_scoring():
     assert restored.score({"depth": 3.0}) == objective.score({"depth": 3.0}) == 6.0
 
 
+@pytest.mark.parametrize("weight, expected", [(2.0, 6.0), (float("nan"), 0.0)])
+def test_objective_snapshots_scalar_array_weights(weight, expected):
+    source = np.array(weight)
+    objective = Objective({"depth": source})
+    source[...] = 7
+
+    assert isinstance(objective.weights["depth"], float)
+    assert objective.score({"depth": 3}) == expected
+    restored = pickle.loads(pickle.dumps(objective))
+    assert restored.score({"depth": 3}) == expected
+
+
 def test_pareto_treats_unrepresentable_numeric_metrics_as_missing():
     items = [("huge", {"depth": 10**400}), ("small", {"depth": 1})]
     assert pareto_front(items, ["depth"]) == [1]

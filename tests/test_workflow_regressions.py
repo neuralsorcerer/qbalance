@@ -523,6 +523,38 @@ def test_backend_stage_plugin_changes_invalidate_workload_cache(
     assert adjust("shared") == updated
 
 
+def test_workload_passes_the_same_schedule_to_execution_on_cache_hits(
+    tmp_path, monkeypatch
+):
+    circuit = QuantumCircuit(2, 2, name="q")
+    circuit.h(0)
+    circuit.cx(0, 1)
+    circuit.measure([0, 1], [0, 1])
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    backend = GenericBackendV2(2, seed=0)
+    monkeypatch.setattr(backend, "get_scheduling_stage_plugin", lambda: "alap", False)
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    work = workload.Workload.from_dataset(dataset).set_target("backend")
+    schedules = []
+
+    def record_run(backend, instances, metrics, *, shots, **options):
+        schedules.append(instances[0].op_start_times)
+        return EnsembleRun(counts={"00": shots})
+
+    monkeypatch.setattr(workload, "run_ensemble", record_run)
+    spec = StrategySpec(optimization_level=1, routing_method="sabre")
+    options = {"strategies": [spec], "execute": True, "cache_root": tmp_path / "shared"}
+    work.adjust(**options)
+
+    def unexpected_compile(*args, **kwargs):
+        pytest.fail("expected the compiled circuit to come from the cache")
+
+    monkeypatch.setattr(workload, "compile_ensemble", unexpected_compile)
+    work.adjust(**options)
+    assert len(schedules) == 2
+    assert schedules[0] == schedules[1]
+
+
 @pytest.mark.parametrize(
     "seed_options, compile_count",
     [

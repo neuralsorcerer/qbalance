@@ -119,6 +119,58 @@ def test_mthree_preserves_a_classically_stored_bit():
     assert result.mthree_probs == {"11": 1.0}
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_static_indexed_store_keeps_independent_readouts_mitigatable(nested):
+    pytest.importorskip("mthree")
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    circuit = QuantumCircuit(1, 2)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    if nested:
+        with circuit.for_loop(range(1)):
+            circuit.store(expr.index(circuit.cregs[0], 1), True)
+    else:
+        circuit.store(expr.index(circuit.cregs[0], 1), True)
+    original = circuit.copy()
+
+    result = run_ensemble(
+        aer.AerSimulator(),
+        [circuit],
+        {},
+        shots=8,
+        seed=0,
+        mthree=True,
+        zne_factors=() if nested else (1, 3),
+    )
+    assert result.counts == {"11": 8}
+    assert result.parity_clbits == (0,)
+    assert result.mthree_error is None
+    assert result.mthree_probs == {"11": 1.0}
+    if not nested:
+        assert result.zne_error is None
+        assert result.zne_probs == {"11": 1.0}
+    assert circuit == original
+
+
+def test_static_indexed_store_overwrites_only_the_addressed_measurement():
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    from qbalance.utils import measured_output_clbits, measurement_mitigation_layout
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.measure([0, 1], [0, 1])
+    circuit.store(expr.index(circuit.cregs[0], 1), True)
+    assert measured_output_clbits(circuit) == (0,)
+    with pytest.raises(ValueError, match=r"classical bits \[1\]"):
+        measurement_mitigation_layout(circuit)
+    with pytest.raises(ValueError, match="all measurements are terminal"):
+        fold_global(circuit, 3)
+
+
 def test_mthree_calibrates_the_active_generic_simulator_readout_model():
     pytest.importorskip("mthree")
     pytest.importorskip("qiskit_aer")
@@ -450,6 +502,42 @@ def test_zne_fold_reuses_the_same_classical_variable_declaration():
         "store",
         "measure",
     ]
+
+
+def test_zne_reverses_parameterized_static_loop_iterations():
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Parameter
+    from qiskit.quantum_info import Operator
+    from qiskit.transpiler import PassManager
+    from qiskit.transpiler.passes import UnrollForLoops
+
+    circuit = QuantumCircuit(1, 1, global_phase=0.2)
+    index = Parameter("index")
+    with circuit.for_loop(range(1, 4), index):
+        circuit.rx(index * 0.23, 0)
+        circuit.rz(0.3, 0)
+
+    folded = fold_global(circuit, 3)
+    assert [list(entry.operation.params[0]) for entry in folded.data] == [
+        [1, 2, 3],
+        [3, 2, 1],
+        [1, 2, 3],
+    ]
+    unroll = PassManager(UnrollForLoops())
+    np.testing.assert_allclose(
+        Operator(unroll.run(folded)).data,
+        Operator(unroll.run(circuit)).data,
+        atol=1e-12,
+    )
+
+    circuit.measure(0, 0)
+    result = run_ensemble(
+        aer.AerSimulator(), [circuit], {}, shots=32, seed=0, zne_factors=(1, 3)
+    )
+    assert result.zne_error is None
+    assert result.zne_realized_factors == [1.0, 3.0]
+    assert sum(result.zne_probs.values()) == pytest.approx(1.0)
 
 
 @pytest.mark.parametrize("seed", [(1 << 63) - 1, 1 << 90])

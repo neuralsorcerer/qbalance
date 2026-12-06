@@ -53,8 +53,9 @@ def _install_fake_qiskit(
     qiskit = types.ModuleType("qiskit")
     qpy = types.SimpleNamespace()
 
-    def dump(circuit: _DummyCircuit, handle: io.BufferedWriter) -> None:
+    def dump(circuits: list[_DummyCircuit], handle: io.BufferedWriter) -> None:
 
+        (circuit,) = circuits
         payload = json.dumps({"name": circuit.name}).encode("utf-8")
         handle.write(payload)
 

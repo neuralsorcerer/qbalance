@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from importlib import import_module
-from math import isclose, isfinite, lcm
+from math import isclose, isfinite, lcm, pi
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 import numpy as np
@@ -85,6 +85,69 @@ def _clear_schedule(circuit: Any) -> None:
         circuit._duration = None
 
 
+def _first_unsupported_gate(
+    circuit: Any, target: Any, aliases: Mapping[str, list[str]]
+) -> tuple[str, tuple[int, ...]] | None:
+    """Find the first off-target gate, mapping nested block wires physically."""
+    from qiskit.circuit import Gate
+
+    def find(
+        block: Any, physical: tuple[int, ...]
+    ) -> tuple[str, tuple[int, ...]] | None:
+        for entry in block.data:
+            operation, qargs, _ = instruction_parts(entry)
+            qubits = tuple(physical[bit_index(block, bit)] for bit in qargs)
+            if (
+                qubits
+                and isinstance(operation, Gate)
+                and not any(
+                    target.instruction_supported(
+                        operation_name=name, qargs=qubits, parameters=operation.params
+                    )
+                    for name in aliases.get(operation.name, [operation.name])
+                )
+            ):
+                return operation.name, qubits
+            for child in getattr(operation, "blocks", None) or ():
+                unsupported = find(child, qubits)
+                if unsupported is not None:
+                    return unsupported
+        return None
+
+    return find(circuit, tuple(range(circuit.num_qubits)))
+
+
+def _pauli_translator(target: Any) -> Any:
+    """Build a target translator with exact equivalences for sparse Pauli bases."""
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import EquivalenceLibrary
+    from qiskit.circuit.equivalence_library import SessionEquivalenceLibrary
+    from qiskit.circuit.library import IGate, YGate, ZGate
+    from qiskit.transpiler import PassManager
+    from qiskit.transpiler.passes import BasisTranslator
+
+    # Qiskit's one-qubit synthesizer can leave inserted Paulis untouched
+    # when the target's basis is not universal, even when these exact
+    # decompositions are available.
+    library = EquivalenceLibrary(base=SessionEquivalenceLibrary)
+    identity = QuantumCircuit(1)
+    identity.x(0)
+    identity.x(0)
+    library.add_equivalence(IGate(), identity)
+    z = QuantumCircuit(1)
+    z.h(0)
+    z.x(0)
+    z.h(0)
+    library.add_equivalence(ZGate(), z)
+    y = QuantumCircuit(1, global_phase=pi / 2)
+    y.z(0)
+    y.x(0)
+    library.add_equivalence(YGate(), y)
+    return PassManager(
+        BasisTranslator(library, sorted(target.operation_names), target=target)
+    )
+
+
 def apply_pauli_twirling(
     circuit: Any, num_twirls: int = 1, seed: Optional[int] = None, target: Any = None
 ) -> List[Any]:
@@ -96,7 +159,7 @@ def apply_pauli_twirling(
 
     Args:
         circuit: Circuit to twirl.
-        num_twirls (default: 1): Number of randomized copies.
+        num_twirls (default: 1): Positive number of randomized copies.
         seed (default: None): Unsigned 64-bit integer seed of the Pauli draws.
         target (default: None): Target whose native gates the inserted
             Paulis are synthesized into.
@@ -105,9 +168,11 @@ def apply_pauli_twirling(
         The twirled circuits, as a list even for one copy.
 
     Raises:
-        ValueError: If the seed falls outside Qiskit's supported range.
+        ValueError: If the number of twirls or the seed is invalid.
+        QBalanceError: If the twirl cannot be represented by the target gates.
         OptionalDependencyError: If qiskit is not installed.
     """
+    num_twirls = validate_integral("num_twirls", num_twirls, positive=True)
     if seed is not None:
         seed = validate_integral("seed", seed, non_negative=True)
         if seed > QISKIT_MAX_SEED:
@@ -120,6 +185,32 @@ def apply_pauli_twirling(
 
     out = pauli_twirl_2q_gates(circuit, seed=seed, num_twirls=num_twirls, target=target)
     instances = out if isinstance(out, list) else [out]
+
+    supports = getattr(target, "instruction_supported", None)
+    if callable(supports):
+        from qbalance.transpile.noise_aware_layout import _registered_gate_names
+
+        aliases = _registered_gate_names(target)
+        translator = None
+        for index, instance in enumerate(instances):
+            if _first_unsupported_gate(instance, target, aliases) is None:
+                continue
+            if translator is None:
+                translator = _pauli_translator(target)
+            try:
+                translated = translator.run(instance)
+            except Exception as exc:
+                raise QBalanceError(f"Could not translate Pauli twirl: {exc}") from exc
+            unsupported = _first_unsupported_gate(translated, target, aliases)
+            if unsupported is not None:
+                name, qubits = unsupported
+                raise QBalanceError(
+                    f"Pauli twirl uses unsupported {name!r} on {qubits}"
+                )
+            if getattr(translated, "_layout", None) is None:
+                translated._layout = getattr(instance, "_layout", None)
+            instances[index] = translated
+
     for instance in instances:
         _clear_schedule(instance)
     return instances

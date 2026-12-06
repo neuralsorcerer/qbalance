@@ -14,6 +14,8 @@ import shutil
 import tempfile
 import zipfile
 from dataclasses import asdict, dataclass, field
+from fractions import Fraction
+from numbers import Integral
 from pathlib import Path
 from statistics import mean
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, cast
@@ -220,17 +222,10 @@ class BalancedWorkload:
 
             metric_deltas: Dict[str, Dict[str, Optional[float]]] = {}
             for key in metric_keys:
-                base_value = finite_float_or_none(baseline.get(key))
-                selected_value = finite_float_or_none(selected_metrics.get(key))
-                delta = (
-                    finite_float_or_none(selected_value - base_value)
-                    if base_value is not None and selected_value is not None
-                    else None
-                )
-                relative_delta = (
-                    _relative_delta(selected_value, base_value)
-                    if selected_value is not None and base_value is not None
-                    else None
+                base_value = _finite_report_value(baseline.get(key))
+                selected_value = _finite_report_value(selected_metrics.get(key))
+                delta, relative_delta = _report_metric_deltas(
+                    selected_value, base_value
                 )
                 metric_deltas[key] = {
                     "baseline": base_value,
@@ -1390,23 +1385,52 @@ def _is_finite_number(value: Any) -> bool:
     return finite_float_or_none(value) is not None
 
 
-def _finite_samples(metrics: Iterable[Mapping[str, Any]], key: str) -> List[float]:
+def _finite_report_value(value: Any) -> int | float | None:
+    """Keep integer metrics exact while enforcing the existing finite range."""
+    if isinstance(value, np.ndarray) and value.ndim == 0 and value.dtype.kind in "iuO":
+        value = value.item()
+    converted = finite_float_or_none(value)
+    if converted is not None and isinstance(value, Integral):
+        integer = int(value)
+        if integer != converted:
+            return integer
+    return converted
+
+
+def _report_metric_deltas(
+    value: int | float | None, baseline: int | float | None
+) -> tuple[float | None, float | None]:
+    """Return the absolute and relative changes before narrowing large integers."""
+    if value is None or baseline is None:
+        return None, None
+    if value != float(value) or baseline != float(baseline):
+        # A mixed int/float subtraction would round a count before comparing
+        # it, potentially collapsing distinct values into the same float.
+        difference = Fraction(value) - Fraction(baseline)
+        relative = difference / abs(Fraction(baseline)) if baseline else None
+        return finite_float_or_none(difference), finite_float_or_none(relative)
+    return finite_float_or_none(value - baseline), _relative_delta(value, baseline)
+
+
+def _finite_samples(
+    metrics: Iterable[Mapping[str, Any]], key: str
+) -> List[int | float]:
     """Return the finite values of ``key`` across metric mappings.
 
     A missing or malformed value is left out rather than counted as ``0.0``:
     an invented zero is a data point of its own, and it drags distribution
     distances toward whichever side is missing the metric.
     """
-    samples: List[float] = []
+    samples: List[int | float] = []
     for m in metrics:
-        value = finite_float_or_none(m.get(key))
+        value = _finite_report_value(m.get(key))
         if value is not None:
             samples.append(value)
     return samples
 
 
 def _distribution_distances(
-    first: List[float], second: List[float]
+    first: List[int | float], second: List[int | float]
 ) -> Dict[str, float]:
     """Report each representable distance between validated finite samples."""
     distances = dict.fromkeys(("emd", "cvm", "ks"), float("nan"))
@@ -1496,7 +1520,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 # Bump whenever compile_ensemble's output for unchanged inputs changes, so
 # entries written by the previous pipeline are no longer served.
-_COMPILE_CACHE_VERSION = 16
+_COMPILE_CACHE_VERSION = 17
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:

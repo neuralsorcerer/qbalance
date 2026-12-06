@@ -18,6 +18,7 @@ from qbalance.utils import (
     _classical_operands,
     _contains_measurement,
     _reachable_measurement_blocks,
+    _static_indexed_clbit,
     instruction_parts,
 )
 
@@ -71,30 +72,32 @@ def _prepare_aer_classical_circuits(backend: Any, circuits: Iterable[Any]) -> li
         return prepared
 
     for index, circuit in enumerate(prepared):
-        has_bool, reads, anchor = _aer_classical_requirements(circuit)
+        has_bool, reads, rewrite = _aer_classical_requirements(circuit)
         if reads:
             raise ValueError(
                 f"Aer {aer_version} cannot safely execute reads of standalone "
                 "classical variables in conditions or stores."
             )
-        if has_bool or anchor:
+        if has_bool or rewrite:
             prepared[index] = _copy_aer_classical_circuit(circuit, drop_vars=has_bool)
     return prepared
 
 
 def _aer_classical_requirements(circuit: Any) -> tuple[bool, bool, bool]:
-    """Find unsupported variable declarations, reads, and classical-only branches."""
+    """Find unsupported declarations, unsafe reads, and instructions to rewrite."""
     has_vars = getattr(circuit, "num_vars", 0) > 0
     has_control_flow = getattr(circuit, "has_control_flow_op", None)
     if not has_vars and callable(has_control_flow) and not has_control_flow():
-        return False, False, False
+        count_ops = getattr(circuit, "count_ops", None)
+        if callable(count_ops) and "store" not in count_ops():
+            return False, False, False
 
     from qiskit.circuit.classical import expr, types
 
     has_bool = has_vars and any(
         isinstance(var.type, types.Bool) for var in circuit.iter_vars()
     )
-    anchor = False
+    rewrite = False
     for entry in getattr(circuit, "data", None) or ():
         operation, qubits, _ = instruction_parts(entry)
         if has_vars and any(
@@ -102,18 +105,25 @@ def _aer_classical_requirements(circuit: Any) -> tuple[bool, bool, bool]:
             for operand in _classical_operands(operation, include_write_target=False)
             for variable in expr.iter_vars(expr.lift(operand))
         ):
-            return has_bool, True, anchor
+            return has_bool, True, rewrite
         blocks = _reachable_measurement_blocks(operation)
-        anchor = anchor or _classical_control_needs_anchor(operation, qubits, blocks)
+        rewrite = (
+            rewrite
+            or _classical_control_needs_anchor(operation, qubits, blocks)
+            or (
+                operation.name == "store"
+                and _static_indexed_clbit(operation.lvalue) is not None
+            )
+        )
         for block in blocks:
-            block_has_bool, block_reads, block_anchor = _aer_classical_requirements(
+            block_has_bool, block_reads, block_rewrite = _aer_classical_requirements(
                 block
             )
             has_bool = has_bool or block_has_bool
-            anchor = anchor or block_anchor
+            rewrite = rewrite or block_rewrite
             if block_reads:
-                return has_bool, True, anchor
-    return has_bool, False, anchor
+                return has_bool, True, rewrite
+    return has_bool, False, rewrite
 
 
 def _classical_control_needs_anchor(
@@ -128,7 +138,7 @@ def _classical_control_needs_anchor(
 
 def _copy_aer_classical_circuit(circuit: Any, *, drop_vars: bool) -> Any:
     """Copy a circuit with compatible classical storage and branch wiring for Aer."""
-    from qiskit.circuit import Qubit
+    from qiskit.circuit import Qubit, Store
     from qiskit.circuit.classical import expr
 
     # Aer allocates Bool declarations using a type width that Bool lacks.
@@ -136,12 +146,16 @@ def _copy_aer_classical_circuit(circuit: Any, *, drop_vars: bool) -> Any:
     prepared = circuit.copy_empty_like(vars_mode="drop" if drop_vars else "alike")
     for entry in circuit.data:
         operation, qubits, clbits = instruction_parts(entry)
-        if drop_vars and operation.name == "store":
+        if operation.name == "store":
             target = operation.lvalue
-            if isinstance(target, expr.Index):
-                target = target.target
-            if isinstance(target, expr.Var) and target.standalone:
+            variable = target.target if isinstance(target, expr.Index) else target
+            if drop_vars and isinstance(variable, expr.Var) and variable.standalone:
                 continue
+            indexed_bit = _static_indexed_clbit(target)
+            if indexed_bit is not None:
+                # Aer rejects indexed Store targets. A literal register index
+                # selects exactly the same memory slot as a direct bit store.
+                operation = Store(expr.lift(indexed_bit), operation.rvalue)
         blocks = _reachable_measurement_blocks(operation)
         if operation.name == "for_loop" and not blocks:
             # Its body cannot execute. In particular, it may reference an

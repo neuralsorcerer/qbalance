@@ -148,7 +148,7 @@ Reads and validates the index: it must be a JSON object with a `records` list, a
 
 `qbalance.load_data(name) -> CircuitDataset`
 
-Loads a built-in dataset. `"tiny"` holds `bell` (2 qubits), `ghz3` (3 qubits), and `qft4` (a 4-qubit QFT using reversed input qubit order); it is written to the platform's user data directory on first use and reused afterwards. An unknown name raises `KeyError`.
+Loads a built-in dataset. `"tiny"` holds `bell` (2 qubits), `ghz3` (3 qubits), and `qft4` (a 4-qubit QFT using reversed input qubit order). It is written to the platform's user data directory on first use and rebuilt when its index is invalid or a referenced file is missing. An unknown name raises `KeyError`.
 
 ```pycon
 >>> from qbalance import load_data
@@ -818,7 +818,7 @@ True
 
 `qbalance.transpile.apply_pauli_twirling(circuit, num_twirls=1, seed=None, target=None) -> list[QuantumCircuit]`
 
-Wraps Qiskit's `pauli_twirl_2q_gates` and returns `num_twirls` circuits. It applies random Pauli gates around each CX, CZ, ECR, and iSWAP while preserving the circuit's unitary. With `target`, the inserted Paulis are synthesized into native gates.
+Wraps Qiskit's `pauli_twirl_2q_gates` and returns `num_twirls` circuits. It applies random Pauli gates around each CX, CZ, ECR, and iSWAP while preserving the circuit's unitary. With `target`, qbalance checks each gate against its physical qubits, including inside control-flow blocks. It translates remaining off-target gates where possible and raises `QBalanceError` if the twirl cannot be represented on the target.
 
 ```pycon
 >>> from qiskit.quantum_info import Operator
@@ -939,7 +939,7 @@ Structural metrics of any circuit, with the definitions of the compile metrics: 
 
 `qbalance.execution.run_counts(backend, circuit, shots=1024, seed_simulator=None, seed_transpiler=None) -> dict[str, int]`
 
-Runs a compiled circuit and returns its counts. A backend without `run` is wrapped in `AerSimulator.from_backend`. Seeds are passed only to `run` methods that accept them. `shots` must be a positive integer and the seeds integers or `None`. Boolean values are rejected. Circuits need at least one measurement, which can be inside control flow. Numeric outcomes are formatted using the circuit's classical memory width. Count keys are flat if classical registers do not partition the memory slots in order. For Aer through 0.18.4, the runner prepares an execution copy when needed to remove unread standalone `Bool` declarations or supply a quantum wire for classical-only two-arm `if/else` instructions, multi-case switches, and while loops. Standalone classical-variable reads on those versions raise an error before submission because they can abort the simulator.
+Runs a compiled circuit and returns its counts. A backend without `run` is wrapped in `AerSimulator.from_backend`. Seeds are passed only to `run` methods that accept them. `shots` must be a positive integer and the seeds integers or `None`. Boolean values are rejected. Circuits need at least one measurement, which can be inside control flow. Numeric outcomes are formatted using the circuit's classical memory width. Count keys are flat if classical registers do not partition the memory slots in order. For Aer through 0.18.4, the runner prepares an execution copy when needed to remove unread standalone `Bool` declarations, convert a store with a literal register index to a direct bit write, or supply a quantum wire for classical-only two-arm `if/else` instructions, multi-case switches, and while loops. Standalone classical-variable reads on those versions raise an error before submission because they can abort the simulator.
 
 ```pycon
 >>> from qbalance.execution import run_counts
@@ -980,12 +980,14 @@ Runs a compiled ensemble the way `Workload.adjust` and `run_matrix` do. `split_s
 >>> from qbalance.execution.ensemble import run_ensemble
 >>> members, members_metrics = compile_ensemble(ghz(3), backend, StrategySpec(measurement_twirling=True, num_twirls=4, zne=True))
 >>> ensemble_run = run_ensemble(backend, members, members_metrics, shots=1000, seed=7, mthree=True, zne_factors=(1.0, 3.0, 5.0))
->>> sum(ensemble_run.counts.values()), sorted(ensemble_run.counts.items(), key=lambda item: -item[1])[:2]
-(1000, [('000', 503), ('111', 472)])
->>> {key: round(value, 4) for key, value in sorted(ensemble_run.mthree_probs.items()) if value > 0.005}
-{'000': 0.5052, '001': 0.0054, '101': 0.0066, '111': 0.4757}
->>> ensemble_run.zne_realized_factors, {key: round(value, 4) for key, value in sorted(ensemble_run.zne_probs.items()) if value > 0.005}
-([1.0, 3.0, 5.0], {'000': 0.499, '001': 0.0071, '101': 0.0069, '111': 0.4761})
+>>> counts = ensemble_run.counts
+>>> sum(counts.values()), sorted(key for key, count in counts.items() if count > 400)
+(1000, ['000', '111'])
+>>> mthree_probs, zne_probs = ensemble_run.mthree_probs, ensemble_run.zne_probs
+>>> round(sum(mthree_probs.values()), 8), round(sum(zne_probs.values()), 8)
+(1.0, 1.0)
+>>> ensemble_run.zne_realized_factors, sorted(key for key, value in zne_probs.items() if value > 0.4)
+([1.0, 3.0, 5.0], ['000', '111'])
 >>> ensemble_run.mthree_error, ensemble_run.zne_error
 (None, None)
 >>> run_ensemble(backend, members, members_metrics, shots=1000, seed=7, zne_factors=(1.0, 3.0), zne_degree=2).zne_error
@@ -1081,7 +1083,7 @@ $$
 U \left(U^\dagger U\right)^{(k-1)/2}
 $$
 
-and re-appends the terminal measurements and independent classical stores in their original relative order. It returns `circuit` itself when $k = 1$. The split is made per qubit, so gates listed after another qubit's measurement are folded too. Every measurement must be terminal (nothing later touches its qubit or classical bit), or `ValueError` is raised. A reset that acts on its qubit before anything else does only re-prepares $|0\rangle$, so it runs once, ahead of the folded unitary (Qiskit keeps a `reset(range(n))` preamble at every optimization level); any other reset is part of the unitary and cannot be inverted, so folding raises `CircuitError`. Folding appends `circuit.inverse()`, whose adjoint gates (for example `sxdg`) may lie outside a backend's basis; fold compiled circuits with `fold_global_for_backend`.
+and re-appends the terminal measurements and independent classical stores in their original relative order. It returns `circuit` itself when $k = 1$. The split is made per qubit, so gates listed after another qubit's measurement are folded too. Every measurement must be terminal (nothing later touches its qubit or classical bit), or `ValueError` is raised. A reset that acts on its qubit before anything else does only re-prepares $|0\rangle$, so it runs once, ahead of the folded unitary (Qiskit keeps a `reset(range(n))` preamble at every optimization level); any other reset is part of the unitary and cannot be inverted, so folding raises `CircuitError`. Folding reverses the iteration order and inverts the body of reversible static `for` loops. Adjoint gates such as `sxdg` may lie outside a backend's basis. Use `fold_global_for_backend` to fold compiled circuits.
 
 ```pycon
 >>> from qbalance.mitigation import fold_global
@@ -1413,7 +1415,7 @@ Matrix: `tiny_matrix.json`
 - `get_entry(key, root=None) -> CacheEntry`: the entry at `<cache_dir>/<key[:2]>/<key>`.
 - `fingerprint_circuit(circuit) -> str`: the SHA-256 hex digest of the circuit's QPY serialization.
 - `save_compiled(entry, circuit, meta)`: serializes the circuits and metadata before writing either file. It writes `compiled.qpy` and `meta.json` atomically and records a digest of the QPY bytes in the metadata.
-- `load_compiled_ensemble(entry) -> (circuits, meta) | None`: returns every cached circuit and the metadata, with flip-map keys restored to integers. A missing file or mismatched QPY digest is a cache miss, which can happen after an interrupted write or during concurrent writes. Older entries without a digest also load.
+- `load_compiled_ensemble(entry) -> (circuits, meta) | None`: returns every cached circuit and the metadata, with flip-map keys restored to integers. Cached schedules restore each circuit's instruction start times, duration, and time unit. A missing file or mismatched QPY digest is a cache miss, which can happen after an interrupted write or during concurrent writes. Older entries without schedules or a digest also load.
 - `load_compiled(entry) -> (circuit, meta) | None`: the first circuit only.
 
 ```pycon

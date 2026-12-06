@@ -377,6 +377,7 @@ def save_dataset(
         ValueError: If ``overwrite`` is not a boolean, ``metadata`` does not
             match ``circuits`` in length, or an entry is neither a dict nor
             ``None``, has a non-string key, or is not JSON-serializable.
+        TypeError: If an entry in ``circuits`` is not a single circuit.
         OptionalDependencyError: If qiskit is not installed.
     """
     overwrite = validate_flag("overwrite", overwrite)
@@ -416,7 +417,9 @@ def save_dataset(
             used_artifacts.add(artifact.casefold())
             out = tmp_dir / artifact
             with out.open("wb") as f:
-                qpy.dump(qc, f)
+                # A record represents exactly one circuit. Let QPY reject an
+                # accidental nested collection instead of writing an ensemble.
+                qpy.dump([qc], f)
             records.append(
                 CircuitRecord(
                     name=name,
