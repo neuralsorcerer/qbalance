@@ -243,6 +243,15 @@ class BanditSearcher:
         with np.errstate(under="ignore"):
             w = self._draw_weights(z)
             features = np.vstack([_featurize(c) for c in candidates])
-            scores = features @ (w / (float(np.max(np.abs(w))) or 1.0))
+            # Shared feature contributions, including the intercept, cancel
+            # when comparing candidates. Remove them before scaling so a
+            # large common term cannot round different scores to a tie.
+            differences = features - features[0]
+            varying = np.any(differences != 0.0, axis=0)
+            if not np.any(varying):
+                return candidates[0]
+            weights = w[varying]
+            scale = float(np.max(np.abs(weights))) or 1.0
+            scores = differences[:, varying] @ (weights / scale)
         best_idx = int(np.argmin(scores))
         return candidates[best_idx]

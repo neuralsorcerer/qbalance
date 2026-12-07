@@ -231,6 +231,147 @@ def test_summary_counts_comparable_out_of_range_deltas(
     assert f"objective deltas: {expected} unchanged=0/{len(names)}" in result.summary()
 
 
+def test_summary_keeps_comparison_when_delta_underflows(measured_workload):
+    base = 1.0
+    result = workload.BalancedWorkload(
+        measured_workload.dataset,
+        "fake:generic:2",
+        {
+            "trial": Strategy(
+                StrategySpec(), {"compile_time_s": math.nextafter(base, math.inf)}
+            )
+        },
+        baseline_metrics={"trial": {"compile_time_s": base}},
+        objective=Objective({"compile_time_s": math.ulp(0.0)}),
+    )
+    diagnostics = result.selection_diagnostics()["trial"]
+    assert diagnostics["objective_delta"] is None
+    assert diagnostics["objective_improved"] is False
+    assert "objective deltas: mean=n/a improved=0/1 unchanged=0/1" in result.summary()
+
+
+@pytest.mark.parametrize("allow_regression", [False, True])
+@pytest.mark.parametrize(
+    "key, baseline, candidate, weight",
+    [
+        (
+            "compile_time_s",
+            0.010000000000000005,
+            math.nextafter(0.010000000000000005, math.inf),
+            0.1,
+        ),
+        ("depth", 2**53, 2**53 + 1, 1.0),
+    ],
+    ids=["adjacent-floats", "large-integers"],
+)
+def test_rounding_shared_weighted_terms_does_not_hide_a_regression(
+    measured_workload, monkeypatch, allow_regression, key, baseline, candidate, weight
+):
+    assert weight * baseline == weight * candidate
+
+    baseline_spec = StrategySpec(optimization_level=1, routing_method="sabre")
+    candidate_spec = StrategySpec(optimization_level=3)
+
+    def evaluate(circuit, backend, spec, *, objective, execute, **options):
+        value = baseline if spec == baseline_spec else candidate
+        return workload._score_candidate(
+            {key: value}, spec, objective=objective, execute=execute
+        )
+
+    monkeypatch.setattr(workload, "_evaluate_candidate", evaluate)
+    result = measured_workload.adjust(
+        objective={key: weight},
+        strategies=[candidate_spec],
+        allow_regression=allow_regression,
+    )
+    diagnostics = result.selection_diagnostics()["trial"]
+    if allow_regression:
+        assert result.selections["trial"].spec == candidate_spec
+        assert diagnostics["objective_improved"] is False
+        assert diagnostics["objective_delta"] == weight * (candidate - baseline)
+    else:
+        assert result.selections["trial"].spec == baseline_spec
+        assert (
+            result.selections["trial"].metrics["selected_by_regression_guard"] is True
+        )
+
+
+@pytest.mark.parametrize("pareto", [False, True])
+def test_candidate_selection_resolves_equal_rounded_scores(
+    measured_workload, monkeypatch, pareto
+):
+    fast_time = 0.010000000000000005
+    slow_time = math.nextafter(fast_time, math.inf)
+    weight = 0.1
+    assert weight * fast_time == weight * slow_time
+    slow = StrategySpec(optimization_level=0)
+    fast = StrategySpec(optimization_level=3)
+
+    def evaluate(circuit, backend, spec, *, objective, execute, **options):
+        compile_time = fast_time if spec == fast else slow_time
+        return workload._score_candidate(
+            {"compile_time_s": compile_time}, spec, objective=objective, execute=execute
+        )
+
+    monkeypatch.setattr(workload, "_evaluate_candidate", evaluate)
+    result = measured_workload.adjust(
+        objective={"compile_time_s": weight},
+        strategies=[slow, fast],
+        pareto=pareto,
+    )
+
+    assert result.selections["trial"].spec == fast
+    ranked_fast, ranked_slow = result.candidate_rankings()["trial"]
+    assert ranked_fast["selection_score"] == ranked_slow["selection_score"]
+    assert ranked_fast["selected"] is True
+    assert ranked_fast["original_index"] == 1
+
+
+def test_historical_score_ties_keep_their_recorded_order():
+    first = StrategySpec(optimization_level=0)
+    second = StrategySpec(optimization_level=3)
+    chosen, _ = workload._choose(
+        [
+            (first, {"depth": 10, "objective_score": 2.0}),
+            (second, {"depth": 2, "objective_score": 2.0}),
+        ],
+        pareto=False,
+        objective=Objective({"depth": 1.0}),
+    )
+    assert chosen == first
+
+
+def test_candidate_rankings_match_selection_order_for_rounded_ties(
+    measured_workload, tmp_path
+):
+    objective = Objective({"depth": 1.0, "compile_time_s": 0.1})
+    fast = 0.01
+    middle = math.nextafter(fast, math.inf)
+    slow = math.nextafter(middle, math.inf)
+    candidates = [
+        (StrategySpec(optimization_level=index), {"depth": 1, "compile_time_s": time})
+        for index, time in enumerate((slow, middle, fast))
+    ]
+    assert len({objective.score(metrics) for _, metrics in candidates}) == 1
+    ordered = workload._rank_candidates(candidates, False, objective)
+    result = workload.BalancedWorkload(
+        measured_workload.dataset,
+        "fake:generic:2",
+        {"trial": Strategy(*ordered[0])},
+        objective=objective,
+        evaluation_history={
+            "trial": [Strategy(*candidate) for candidate in candidates]
+        },
+    )
+    rows = result.candidate_rankings()["trial"]
+    assert [row["original_index"] for row in rows] == [2, 1, 0]
+    assert [row["selected"] for row in rows] == [True, False, False]
+
+    output = tmp_path / "results"
+    result.save(output)
+    assert workload.load_balanced_workload(output).candidate_rankings()["trial"] == rows
+
+
 def test_workload_reports_keep_distinct_large_integer_metrics(measured_workload):
     base = 2**53
     result = workload.BalancedWorkload(

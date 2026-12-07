@@ -454,26 +454,32 @@ def test_cli_help_keeps_the_extra_name_in_install_hints():
     assert "qbalance[report]" in rendered("report", "--help")
 
 
-def test_cli_echoes_a_path_containing_brackets_verbatim(tmp_path):
-    """A path the CLI reports back must be the path it actually wrote.
-
-    Confirmation lines interpolate user-supplied paths into a Rich markup
-    string, where a bracketed segment starting with a letter parses as a style
-    tag and disappears -- so ``run[cache]/ds`` was reported as ``run/ds``,
-    handing the user a path that does not exist.
-    """
+@pytest.mark.parametrize(
+    "name",
+    [
+        "run[cache]",
+        pytest.param(
+            "run:sparkles:",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32", reason="Windows disallows colons in file names"
+            ),
+        ),
+    ],
+)
+def test_cli_echoes_the_output_path_verbatim(tmp_path, name):
+    """The reported path must be the path the command wrote."""
     from typer.testing import CliRunner
 
     from qbalance.cli import app
 
-    out = tmp_path / "run[cache]" / "ds"
+    out = tmp_path / name / "ds"
     result = CliRunner().invoke(
         app, ["dataset", "examples", "-o", str(out)], env={"COLUMNS": "220"}
     )
 
     assert result.exit_code == 0, result.output
     assert out.is_dir()
-    assert "run[cache]" in " ".join(result.output.split())
+    assert name in " ".join(result.output.split())
 
 
 def test_cli_lists_entry_point_names_verbatim(tmp_path, monkeypatch):
@@ -644,6 +650,38 @@ def test_cli_report_keeps_outputs_if_html_cannot_render(
     )
 
 
+@pytest.mark.parametrize("existing_reports", [False, True])
+def test_cli_report_keeps_outputs_if_html_cannot_be_written(
+    tmp_path, monkeypatch, existing_reports
+):
+    from typer.testing import CliRunner
+
+    from qbalance.reports import common
+
+    pytest.importorskip("jinja2")
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    if existing_reports:
+        (tmp_path / "report.md").write_text("previous Markdown", encoding="utf-8")
+        (tmp_path / "report.html").write_text("previous HTML", encoding="utf-8")
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    atomic_write_bytes = common.atomic_write_bytes
+
+    def enforce_size_limit(path, payload):
+        if payload.startswith(b"<!doctype html>"):
+            raise OSError(errno.EFBIG, "File too large")
+        atomic_write_bytes(path, payload)
+
+    monkeypatch.setattr(common, "atomic_write_bytes", enforce_size_limit)
+    result = CliRunner().invoke(
+        cli.app, ["report", str(matrix), "-o", str(tmp_path), "--html"]
+    )
+
+    assert isinstance(result.exception, OSError)
+    assert result.exception.errno == errno.EFBIG
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
 def test_cli_reports_share_one_matrix_snapshot(tmp_path, monkeypatch):
     import json
     from pathlib import Path
@@ -685,6 +723,56 @@ def test_cli_reports_share_one_matrix_snapshot(tmp_path, monkeypatch):
         assert "second-backend" not in contents
         assert matrix.name in contents
     assert reads == [matrix]
+
+
+@pytest.mark.parametrize("html", [False, True])
+@pytest.mark.parametrize(
+    "raw_filename",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                sys.platform == "win32", reason="requires a POSIX byte filename"
+            ),
+        ),
+    ],
+)
+def test_cli_report_escapes_unencodable_labels(tmp_path, html, raw_filename):
+    import json
+
+    from typer.testing import CliRunner
+
+    if html:
+        pytest.importorskip("jinja2")
+    if raw_filename:
+        matrix = tmp_path / "matrix-\udcff.json"
+        backend = "backend-é"
+        label = r"matrix-\udcff.json"
+    else:
+        matrix = tmp_path / "matrix.json"
+        backend = "backend-é-\ud800"
+        label = r"backend-é-\ud800"
+    data = json.dumps({"results": [{"backend": backend, "strategy": {}}]})
+    try:
+        matrix.write_text(data, encoding="utf-8")
+    except OSError as exc:
+        if raw_filename and exc.errno in {errno.EILSEQ, errno.EINVAL}:
+            pytest.skip("filesystem does not support this byte filename")
+        raise
+    out = tmp_path / "reports"
+    args = ["report", str(matrix), "-o", str(out)]
+    if html:
+        args.append("--html")
+
+    result = CliRunner().invoke(cli.app, args)
+
+    assert result.exit_code == 0, result.exception
+    paths = [out / "report.md", out / "report.html"] if html else [out / "report.md"]
+    for path in paths:
+        contents = path.read_text(encoding="utf-8")
+        assert label in contents
+        assert "backend-é" in contents
 
 
 @pytest.mark.parametrize("stem", ["bell", "b" * 250], ids=["short-stem", "long-stem"])
@@ -1123,10 +1211,10 @@ def test_compile_reports_an_uncompilable_circuit_without_a_traceback(
         "Number of qubits greater than device." in output
     )
 
-    code, output = invoke("-b", "fake:generic:5", "--routing-method", "bogus")
+    code, output = invoke("-b", "fake:generic:5", "--routing-method", "bogus:sparkles:")
     assert code == 1
     assert "Traceback" not in output
-    assert "Invalid plugin name bogus for stage routing" in output
+    assert "Invalid plugin name bogus:sparkles: for stage routing" in output
     assert not (tmp_path / "o").exists()
 
 
@@ -1177,6 +1265,45 @@ def test_cli_checks_the_output_directory_before_running(tmp_path, monkeypatch):
     )
     assert result.exit_code == 2 and "use --overwrite" in _plain(result.output)
     assert ran == []  # nothing was computed
+
+
+@pytest.mark.parametrize("dangling_link", [False, True])
+def test_adjust_rejects_output_below_a_non_directory(tmp_path, dangling_link):
+    from typer.testing import CliRunner
+
+    from qbalance.builtin_data import _make_tiny
+    from qbalance.dataset import save_dataset
+
+    dataset = save_dataset(tmp_path / "dataset", _make_tiny()[:1])
+    blocked = tmp_path / "blocked-parent"
+    if dangling_link:
+        try:
+            blocked.symlink_to("missing", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks are not available here")
+    else:
+        blocked.write_text("preserve", encoding="utf-8")
+    cache_root = tmp_path / "cache"
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "adjust",
+            str(dataset.root),
+            "-b",
+            "fake:generic:5",
+            "-o",
+            str(blocked / "intermediate" / "output"),
+            "--max-candidates",
+            "1",
+            "--cache-root",
+            str(cache_root),
+        ],
+        env={"COLUMNS": "220"},
+    )
+
+    assert result.exit_code == 2, result.exception
+    assert "blocked-parent is not a directory" in _plain(result.output)
+    assert not cache_root.exists()
 
 
 @pytest.mark.parametrize("use_default_cache", [False, True])

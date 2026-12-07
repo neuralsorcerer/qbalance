@@ -17,10 +17,23 @@ import zipfile
 from dataclasses import dataclass, field
 from fractions import Fraction
 from importlib.metadata import Distribution, entry_points
+from itertools import groupby
 from numbers import Integral
+from operator import itemgetter
 from pathlib import Path
 from statistics import mean
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, cast
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    TypeVar,
+    cast,
+)
 
 import numpy as np
 
@@ -43,6 +56,7 @@ from qbalance.dataset import (
 from qbalance.dataset import CircuitRecord as DatasetCircuitRecord
 from qbalance.dataset import (
     _index_payload,
+    _unique_export_records,
     check_dataset_output_directory,
     check_dataset_output_file,
     load_dataset,
@@ -164,25 +178,28 @@ class BalancedWorkload:
 
         diagnostics = self.selection_diagnostics()
         comparable = [
-            item
-            for item in diagnostics.values()
+            (name, item)
+            for name, item in diagnostics.items()
             if item["objective_improved"] is not None
         ]
         if comparable:
-            deltas = [item["objective_delta"] for item in comparable]
+            deltas = [item["objective_delta"] for _, item in comparable]
             if None in deltas:
-                # Some individual changes can exceed the float range while
-                # their mean fits. Accumulate their signed terms exactly.
+                # Some individual changes can fall outside the float range
+                # while their mean fits. Accumulate the original terms.
                 total = sum(
                     (
-                        Fraction(item["objective_terms"]["selected"][key])
-                        - Fraction(item["objective_terms"]["baseline"][key])
-                        for item in comparable
-                        for key in item["comparable_objective_terms"]
+                        _shared_term_delta(
+                            self.objective,
+                            self.baseline_metrics[name],
+                            self.selections[name].metrics,
+                            item["comparable_objective_terms"],
+                        )
+                        for name, item in comparable
                     ),
                     Fraction(),
                 )
-                average = finite_float_or_none(total / len(comparable))
+                average = _reportable_delta(total / len(comparable))
             else:
                 average = mean(deltas)
             mean_text = f"{average:.4g}" if average is not None else "n/a"
@@ -190,7 +207,7 @@ class BalancedWorkload:
             # direction. Keep it in the counts alongside ordinary deltas.
             improved = sum(
                 item["objective_improved"] is True and item["objective_delta"] != 0.0
-                for item in comparable
+                for _, item in comparable
             )
             unchanged = sum(delta == 0.0 for delta in deltas)
             lines.append(
@@ -263,14 +280,18 @@ class BalancedWorkload:
                 and key in selected_terms
             ]
             shared_delta = (
-                _shared_term_delta(baseline_terms, selected_terms)
-                if baseline_score is not None and selected_score is not None
+                _shared_term_delta(
+                    self.objective, baseline, selected_metrics, comparable_terms
+                )
+                if baseline_score is not None
+                and selected_score is not None
+                and comparable_terms
                 else None
             )
             diagnostics[name] = {
                 "baseline_objective_score": baseline_score,
                 "selected_objective_score": selected_score,
-                "objective_delta": finite_float_or_none(shared_delta),
+                "objective_delta": _reportable_delta(shared_delta),
                 "comparable_objective_terms": comparable_terms,
                 "objective_improved": (
                     shared_delta <= 0 if shared_delta is not None else None
@@ -291,9 +312,9 @@ class BalancedWorkload:
         The raw ``evaluation_history`` preserves execution order, which is useful
         for reproducing grid or bandit searches but awkward for audit reports.
         This helper derives a stable, JSON-serializable leaderboard per circuit
-        from the already-collected metrics.  Entries with finite objective
-        scores sort ahead of incomparable entries; ties are resolved by original
-        evaluation order so repeated calls are deterministic.
+        from the already-collected metrics. Entries use the objective order
+        from selection. Remaining ties prefer the selection and then retain
+        the original evaluation order.
         """
 
         rankings: Dict[str, List[Dict[str, Any]]] = {}
@@ -303,7 +324,7 @@ class BalancedWorkload:
             selected_metrics = (
                 _ranking_metrics(selected.metrics) if selected is not None else None
             )
-            rows: List[Dict[str, Any]] = []
+            entries: List[Tuple[float, Mapping[str, Any], Dict[str, Any]]] = []
             matched = False
             for original_index, strategy in enumerate(strategies):
                 is_selected = (
@@ -312,8 +333,8 @@ class BalancedWorkload:
                     and strategy.spec == selected.spec
                     and _ranking_metrics(strategy.metrics) == selected_metrics
                 )
-                rows.append(
-                    _candidate_ranking_row(
+                entries.append(
+                    _candidate_ranking_entry(
                         strategy,
                         self.objective,
                         original_index=original_index,
@@ -325,8 +346,8 @@ class BalancedWorkload:
             # The guard may select a baseline outside the candidate pool, and
             # older saved workloads can omit the circuit's history entirely.
             if selected is not None and not matched:
-                rows.append(
-                    _candidate_ranking_row(
+                entries.append(
+                    _candidate_ranking_entry(
                         selected,
                         self.objective,
                         original_index=None,
@@ -334,24 +355,10 @@ class BalancedWorkload:
                     )
                 )
 
-            rows.sort(
-                key=lambda row: (
-                    row["selection_score"] is None,
-                    (
-                        float("inf")
-                        if row["selection_score"] is None
-                        else float(row["selection_score"])
-                    ),
-                    # The selection is first among equal scores, as selection
-                    # broke the tie in its favor; evaluation order breaks the
-                    # rest.
-                    not row["selected"],
-                    int(row["_tie_index"]),
-                )
-            )
+            entries.sort(key=lambda entry: not entry[2]["selected"])
+            rows = _order_by_objective(entries, self.objective)
             for rank, row in enumerate(rows, start=1):
                 row["rank"] = rank
-                del row["_tie_index"]
             rankings[name] = rows
 
         return rankings
@@ -419,11 +426,13 @@ class BalancedWorkload:
     def _write_to(self, out_dir: Path) -> None:
         """Write the workload's files into the empty directory ``out_dir``."""
         # Copy this workload's artifacts, plus selection metadata
-        (out_dir / "dataset").mkdir(parents=True, exist_ok=True)
-        for rec in self.dataset.records:
-            destination = out_dir / "dataset" / rec.artifact
-            shutil.copy2(self.dataset.root / rec.artifact, destination)
-            expected_digest = (rec.schedule or {}).get("qpy_sha256")
+        dataset_out = out_dir / "dataset"
+        dataset_out.mkdir(parents=True, exist_ok=True)
+        copied_records = _unique_export_records(self.dataset.records)
+        for original, copied in zip(self.dataset.records, copied_records, strict=True):
+            destination = dataset_out / copied.artifact
+            shutil.copy2(self.dataset.root / original.artifact, destination)
+            expected_digest = (copied.schedule or {}).get("qpy_sha256")
             if expected_digest is not None:
                 # Verify the actual copy in case the source changed after the
                 # index was loaded or while the artifact was being copied.
@@ -431,16 +440,13 @@ class BalancedWorkload:
                     digest = hashlib.file_digest(handle, "sha256").hexdigest()
                 if digest != expected_digest:
                     raise ValueError(
-                        f"Record {rec.name!r}: QPY file does not match its schedule"
+                        f"Record {copied.name!r}: QPY file does not match its schedule"
                     )
         # Write an index for exactly these records.  Copying the source index
         # instead breaks every workload built on a split(): that index still
         # lists the other half's records, whose artifacts are not copied, so
         # load_balanced_workload rejects its own output.
-        dump_json(
-            out_dir / "dataset" / DATASET_INDEX,
-            _index_payload(self.dataset.records),
-        )
+        dump_json(dataset_out / DATASET_INDEX, _index_payload(copied_records))
 
         # Save results
         results = {
@@ -499,7 +505,12 @@ class BalancedWorkload:
             content = tmp / "workload"
             self.save(content)
             archive = tmp / "archive.zip"
-            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            with zipfile.ZipFile(
+                archive,
+                "w",
+                compression=zipfile.ZIP_DEFLATED,
+                strict_timestamps=False,
+            ) as z:
                 for p in sorted(content.rglob("*")):
                     if p.is_file():
                         z.write(p, p.relative_to(content))
@@ -519,25 +530,26 @@ class BalancedWorkload:
         return zip_path
 
 
-def _candidate_ranking_row(
+def _candidate_ranking_entry(
     strategy: Strategy,
     objective: Objective,
     *,
     original_index: Optional[int],
     selected: bool,
-) -> Dict[str, Any]:
-    """Build one JSON-serializable candidate-ranking row."""
-    score, terms = _diagnostic_objective_score(objective, strategy.metrics or {})
+) -> Tuple[float, Mapping[str, Any], Dict[str, Any]]:
+    """Build a ranking entry and its JSON-serializable row."""
+    metrics = strategy.metrics or {}
+    score, terms = _diagnostic_objective_score(objective, metrics)
     sort_score = _objective_score(strategy.metrics, objective)
-    return {
+    row = {
         "original_index": original_index,
         "spec": strategy.spec.model_dump(),
         "objective_score": score,
         "selection_score": sort_score if math.isfinite(sort_score) else None,
         "objective_terms": terms,
         "selected": selected,
-        "_tie_index": original_index if original_index is not None else 1_000_000_000,
     }
+    return sort_score, metrics, row
 
 
 def _ranking_metrics(metrics: Mapping[str, Any]) -> Dict[str, Any]:
@@ -1136,10 +1148,10 @@ def _guard_against_regression(
             return False
         if not math.isfinite(_objective_score(metrics, objective)):
             return True
-        delta = _shared_term_delta(
-            baseline_terms, _objective_metric_terms(objective, metrics)
+        shared = (
+            baseline_terms.keys() & _objective_metric_terms(objective, metrics).keys()
         )
-        return delta is not None and delta > 0
+        return _shared_term_delta(objective, baseline_metrics, metrics, shared) > 0
 
     if not regresses(chosen_metrics):
         return chosen_spec, chosen_metrics
@@ -1163,20 +1175,30 @@ def _guard_against_regression(
 
 
 def _shared_term_delta(
-    first_terms: Mapping[str, float], second_terms: Mapping[str, float]
-) -> Optional[float]:
+    objective: Objective,
+    baseline: Mapping[str, Any],
+    selected: Mapping[str, Any],
+    shared: Iterable[str],
+) -> Fraction:
     """Return the second score minus the first over their common terms.
 
-    Sum signed terms together so either side's subtotal can overflow or round
-    without erasing a representable difference. Return ``None`` only when
-    the two scores share no terms.
+    A weighted term can round two distinct measurements to the same float.
+    Subtract before multiplying, and round only the final reported delta.
     """
-    shared = first_terms.keys() & second_terms.keys()
-    if not shared:
-        return None
-    terms = [second_terms[key] for key in shared]
-    terms.extend(-first_terms[key] for key in shared)
-    return _sum_finite_terms(terms)
+    weights = dict(objective._valid_weights)
+    total = Fraction()
+    for key in shared:
+        first = _finite_report_value(baseline.get(key))
+        second = _finite_report_value(selected.get(key))
+        if first is not None and second is not None and first != second:
+            total += Fraction(weights[key]) * (Fraction(second) - Fraction(first))
+    return total
+
+
+def _reportable_delta(delta: Fraction | None) -> float | None:
+    """Round a change to float, without reporting nonzero underflow as a tie."""
+    rounded = finite_float_or_none(delta)
+    return None if rounded == 0.0 and delta else rounded
 
 
 def _evaluate_candidate(
@@ -1546,7 +1568,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 # Bump whenever compile_ensemble's output for unchanged inputs changes, so
 # entries written by the previous pipeline are no longer served.
-_COMPILE_CACHE_VERSION = 21
+_COMPILE_CACHE_VERSION = 25
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:
@@ -1859,7 +1881,8 @@ def _rank_candidates(
     """Return the selection pool, best objective score first.
 
     The pool is every feasible candidate, or the Pareto front of them with
-    ``pareto=True``; ties keep the order of ``evals``.
+    ``pareto=True``. Rounded ties supported by the measured objective terms
+    are resolved before rounding. Remaining ties keep the order of ``evals``.
 
     Raises:
         RuntimeError: If no candidate was evaluated, or none is feasible.
@@ -1867,12 +1890,10 @@ def _rank_candidates(
     if not evals:
         raise QBalanceError("No candidate strategies were successfully evaluated")
 
-    feasible_evals = [
-        (spec, metrics)
-        for spec, metrics in evals
-        if not _is_infeasible_metrics(metrics)
-        and math.isfinite(_objective_score(metrics, objective))
+    scored = [
+        (spec, metrics, _objective_score(metrics, objective)) for spec, metrics in evals
     ]
+    feasible_evals = [trial for trial in scored if math.isfinite(trial[2])]
     if not feasible_evals:
         raise QBalanceError(
             "No feasible candidate strategies were successfully evaluated"
@@ -1891,11 +1912,48 @@ def _rank_candidates(
         # Failed or otherwise incomparable candidates are filtered before
         # Pareto construction so invalid low metric values cannot dominate
         # feasible work.
-        front_idx = pareto_front(feasible_evals, keys=pareto_keys)
+        front_idx = pareto_front(
+            [(spec, metrics) for spec, metrics, _ in feasible_evals], keys=pareto_keys
+        )
         pool = [feasible_evals[i] for i in front_idx]
-    # sorted() is stable, so equal scores keep evaluation order -- the same
-    # candidate min() picked.
-    return sorted(pool, key=lambda t: _objective_score(t[1], objective))
+
+    return _order_by_objective(
+        ((score, metrics, (spec, metrics)) for spec, metrics, score in pool), objective
+    )
+
+
+_RankedItem = TypeVar("_RankedItem")
+
+
+def _order_by_objective(
+    entries: Iterable[Tuple[float, Mapping[str, Any], _RankedItem]],
+    objective: Objective,
+) -> List[_RankedItem]:
+    """Order entries by their score, refining supported ties before rounding."""
+    ranked: List[_RankedItem] = []
+    score_key = itemgetter(0)
+    for score, group in groupby(sorted(entries, key=score_key), key=score_key):
+        tied = list(group)
+        if math.isfinite(score) and len(tied) > 1 and type(objective) is Objective:
+            terms = [
+                _objective_metric_terms(objective, metrics) for _, metrics, _ in tied
+            ]
+            if all(_sum_finite_terms(measured.values()) == score for measured in terms):
+                # A float score can hide a real weighted difference. Only
+                # refine ties supported by the recorded measurements, so
+                # explicit saved scores keep their established order.
+                exact = [
+                    _shared_term_delta(
+                        objective, dict.fromkeys(measured, 0.0), metrics, measured
+                    )
+                    for (_, metrics, _), measured in zip(tied, terms)
+                ]
+                tied = [
+                    candidate
+                    for _, candidate in sorted(zip(exact, tied), key=itemgetter(0))
+                ]
+        ranked.extend(item for _, _, item in tied)
+    return ranked
 
 
 def _describe_failures(evals: List[Tuple[StrategySpec, Dict[str, Any]]]) -> str:

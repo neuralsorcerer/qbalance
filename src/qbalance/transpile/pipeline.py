@@ -263,11 +263,11 @@ def _run_compilation(
     initial_layout: Any,
     profile_report: ProfileReport,
     run_options: dict[str, Any],
-) -> Any:
+) -> tuple[Any, int]:
     """Run the preset, enabling its scheduler if Qiskit requires one."""
     pm = _generate_pm(backend, spec, initial_layout=initial_layout)
     try:
-        return pm.run(circuit, **run_options)
+        compiled = pm.run(circuit, **run_options)
     except Exception as exc:
         message = str(exc)
         if "is not scheduled" not in message or "ConstrainedReschedule" not in message:
@@ -282,7 +282,10 @@ def _run_compilation(
             backend, spec, initial_layout=initial_layout, scheduling_method="alap"
         )
         profile_report.passes.clear()
-        return pm.run(circuit, **run_options)
+        compiled = pm.run(circuit, **run_options)
+    properties = getattr(pm, "property_set", None)
+    latency = properties.get("clbit_write_latency", 0) if properties is not None else 0
+    return compiled, int(latency or 0)
 
 
 def _rejected_initial_layout(error: Exception) -> bool:
@@ -333,16 +336,14 @@ def _translate_measurement_flips(circuit: Any, backend: Any) -> Any:
     return _restore_layout(translator.run(circuit), circuit)
 
 
-def _needs_timing_rebuild(circuit: Any, target: Any) -> bool:
-    """Check that start times survived suppression and acquisition is aligned."""
+def _needs_timing_rebuild(circuit: Any, target: Any, clbit_write_latency: int) -> bool:
+    """Check that scheduled operations remain aligned and nonoverlapping."""
     starts = getattr(circuit, "op_start_times", None)
     if starts is None or len(starts) != len(circuit.data):
         return True
-    acquire_alignment = getattr(target, "acquire_alignment", 1)
-    return any(
-        entry.operation.name in {"measure", "reset"} and start % acquire_alignment
-        for entry, start in zip(circuit.data, starts, strict=True)
-    )
+    from qbalance.transpile._dd_padding import schedule_requires_repair
+
+    return schedule_requires_repair(circuit, target, starts, clbit_write_latency)
 
 
 def _instance_seed(seed: Any, index: int) -> Any:
@@ -438,7 +439,7 @@ def compile_ensemble(
     run_options = {} if cb is None else {"callback": cb}
     layout_fallback = False
     try:
-        compiled = _run_compilation(
+        compiled, clbit_write_latency = _run_compilation(
             circuit, backend, spec, initial_layout, profile_report, run_options
         )
     except Exception as exc:
@@ -449,7 +450,7 @@ def compile_ensemble(
         fallback_spec = spec.model_copy(update={"layout_method": "sabre"})
         profile_report.passes.clear()
         try:
-            compiled = _run_compilation(
+            compiled, clbit_write_latency = _run_compilation(
                 circuit, backend, fallback_spec, None, profile_report, run_options
             )
         except Exception:
@@ -498,6 +499,7 @@ def compile_ensemble(
     dd_flags: List[bool] = []
     for index, instance in enumerate(instances):
         out = instance
+        schedule_latency = clbit_write_latency
         flip_map: Dict[int, int] = {}
         if spec.measurement_twirling:
             try:
@@ -517,6 +519,7 @@ def compile_ensemble(
             try:
                 padded, dd_applied = run_dd_pass_manager(dd_pm, out, dd_sequence)
                 out = _restore_layout(padded, instance)
+                schedule_latency = 0
             except Exception as e:
                 dd_applied = False
                 log.warning("DD insertion failed (continuing without DD): %s", e)
@@ -524,7 +527,7 @@ def compile_ensemble(
         if (
             preserve_schedule
             and target is not None
-            and _needs_timing_rebuild(out, target)
+            and _needs_timing_rebuild(out, target, schedule_latency)
         ):
             if timing_pm is None:
                 timing_pm = build_timing_pass_manager(target)

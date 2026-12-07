@@ -129,8 +129,8 @@ def _classical_control_needs_anchor(
 ) -> bool:
     """Whether affected Aer versions need a wire to run this control flow."""
     name = getattr(operation, "name", "")
-    return not qubits and (
-        name == "while_loop" or (name in {"if_else", "switch_case"} and len(blocks) > 1)
+    return (
+        not qubits and bool(blocks) and name in {"if_else", "switch_case", "while_loop"}
     )
 
 

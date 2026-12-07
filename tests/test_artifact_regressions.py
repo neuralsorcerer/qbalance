@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from threading import Barrier
+from unicodedata import normalize
 from zipfile import ZipFile
 
 import numpy as np
@@ -84,6 +87,142 @@ def test_workload_publishes_an_archive_with_a_long_name(tmp_path, long_destinati
             "summary.txt",
         }
     assert list(tmp_path.iterdir()) == [destination]
+
+
+@pytest.mark.parametrize(
+    ("year", "zip_date"), [(1975, (1980, 1, 1)), (2110, (2107, 12, 31))]
+)
+def test_workload_zip_accepts_artifact_timestamps_outside_zip_range(
+    tmp_path, year, zip_date
+):
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow.workload import BalancedWorkload, load_balanced_workload
+
+    circuit = QuantumCircuit(1, name="sample")
+    circuit.x(0)
+    source = save_dataset(tmp_path / "dataset", [circuit])
+    artifact = source.root / source.records[0].artifact
+    timestamp = datetime(year, 7, 1, tzinfo=timezone.utc).timestamp()
+    try:
+        os.utime(artifact, (timestamp, timestamp))
+    except (OSError, OverflowError):
+        pytest.skip("source filesystem does not support the fixture timestamp")
+    mtime = artifact.stat().st_mtime
+    if datetime.fromtimestamp(mtime, timezone.utc).year != year:
+        pytest.skip("source filesystem changed the fixture timestamp")
+
+    balanced = BalancedWorkload(
+        source, "fake:generic:2", {"sample": Strategy(StrategySpec(), {"depth": 1})}
+    )
+    extracted = tmp_path / "extracted"
+    with ZipFile(balanced.to_download(tmp_path / "workload.zip")) as archive:
+        assert archive.getinfo(f"dataset/{artifact.name}").date_time[:3] == zip_date
+        archive.extractall(extracted)
+
+    assert load_balanced_workload(extracted).dataset.load_circuits() == [circuit]
+    assert artifact.stat().st_mtime == mtime
+
+
+@pytest.mark.parametrize(
+    "stems",
+    [("Bell", "bell", "bell_1"), ("Café", "Cafe\u0301", "Cafe")],
+    ids=["case", "unicode-normalization"],
+)
+def test_workload_zip_disambiguates_legacy_artifact_names(tmp_path, stems):
+    from qbalance.dataset import DATASET_INDEX
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow.workload import BalancedWorkload, load_balanced_workload
+
+    circuits = [QuantumCircuit(1, name=stem) for stem in stems]
+    circuits[0].x(0)
+    circuits[1].h(0)
+    circuits[2].z(0)
+    source = save_dataset(tmp_path / "dataset", circuits)
+    index_path = source.root / DATASET_INDEX
+    index = json.loads(index_path.read_bytes())
+    desired = [f"{stem}.qpy" for stem in stems]
+
+    # Assemble a legacy dataset on a filesystem that can store the aliases.
+    payloads = [
+        (source.root / record.artifact).read_bytes() for record in source.records
+    ]
+    for record in source.records:
+        (source.root / record.artifact).unlink()
+    for filename, payload, row in zip(desired, payloads, index["records"], strict=True):
+        file = source.root / filename
+        if file.exists():
+            pytest.skip("source filesystem already treats the filenames as aliases")
+        file.write_bytes(payload)
+        row["artifact"] = filename
+    index_path.write_text(json.dumps(index), encoding="utf-8")
+    source = load_dataset(source.root)
+    balanced = BalancedWorkload(
+        source,
+        "fake:generic:2",
+        {name: Strategy(StrategySpec(), {"depth": 1}) for name in source.names()},
+    )
+
+    extracted = tmp_path / "extracted"
+    with ZipFile(balanced.to_download(tmp_path / "workload.zip")) as archive:
+        names = [name for name in archive.namelist() if name.endswith(".qpy")]
+        portable_names = {normalize("NFC", name).casefold() for name in names}
+        assert len(portable_names) == len(circuits)
+        archive.extractall(extracted)
+    copied = load_balanced_workload(extracted).dataset
+    assert copied.load_circuits() == circuits
+    assert copied.records[0].artifact == desired[0]
+    assert copied.records[2].artifact == desired[2]
+    assert [record.artifact for record in source.records] == desired
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fixture requires POSIX artifact filenames")
+def test_workload_zip_normalizes_filenames_that_windows_cannot_extract(tmp_path):
+    from qbalance.dataset import CircuitRecord
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow.workload import BalancedWorkload, load_balanced_workload
+
+    names = (
+        "readout.qpy",
+        "readout.qpy.",
+        "readout?.qpy",
+        "readout_.qpy",
+        "NUL.qpy",
+        "COM¹.qpy",
+        "untouched-µ.qpy",
+    )
+    root = tmp_path / "source"
+    root.mkdir()
+    records, circuits = [], []
+    for index, filename in enumerate(names):
+        circuit = QuantumCircuit(1, name=f"c{index}")
+        circuit.rz(index, 0)
+        with (root / filename).open("wb") as handle:
+            qpy.dump(circuit, handle)
+        records.append(CircuitRecord(circuit.name, filename, "qpy"))
+        circuits.append(circuit)
+    dataset = CircuitDataset(root, records)
+    workload = BalancedWorkload(
+        dataset,
+        "fake:generic:2",
+        {name: Strategy(StrategySpec(), {"depth": 1}) for name in dataset.names()},
+    )
+
+    extracted = tmp_path / "extracted"
+    with ZipFile(workload.to_download(tmp_path / "workload.zip")) as archive:
+        archive.extractall(extracted)
+    copied = load_balanced_workload(extracted).dataset
+
+    assert [record.artifact for record in copied.records] == [
+        "readout.qpy",
+        "readout_1.qpy",
+        "readout_2.qpy",
+        "readout_.qpy",
+        "_NUL.qpy",
+        "COM.qpy",
+        "untouched-µ.qpy",
+    ]
+    assert copied.load_circuits() == circuits
+    assert dataset.load_circuits() == circuits
 
 
 @pytest.mark.parametrize("kind", ["dataset", "workload", "archive", "directory"])
@@ -203,6 +342,71 @@ def test_compiled_cache_rejects_schedule_for_a_different_instruction_count(tmp_p
     meta_path.write_text(json.dumps(stored), encoding="utf-8")
 
     with pytest.raises(ValueError, match="Invalid cache schedule"):
+        load_compiled(entry)
+
+
+@pytest.mark.parametrize(
+    "damaged_maps", [[], [None], [{"0": "invalid"}], [{"wrong": 1}], [{"5": 1}]]
+)
+def test_workload_recompiles_when_cached_measurement_flip_maps_are_damaged(
+    tmp_path, damaged_maps
+):
+    from qbalance.strategies import StrategySpec
+    from qbalance.workflow.workload import Workload
+
+    circuit = QuantumCircuit(1, 1, name="measured")
+    circuit.x(0)
+    circuit.measure(0, 0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    workload = Workload.from_dataset(dataset).set_target("fake:generic:2")
+    spec = StrategySpec(measurement_twirling=True, seed_suppression=0)
+    cache_root = tmp_path / "cache"
+    cold = workload.adjust(strategies=[spec], cache_root=cache_root)
+    original = cold.selections["measured"].metrics["measurement_flip_maps"]
+    assert original == [{0: 1}]
+
+    (twirled_metadata,) = [
+        path
+        for path in cache_root.rglob("meta.json")
+        if json.loads(path.read_bytes())[1]["measurement_flip_map"]
+    ]
+    stored = json.loads(twirled_metadata.read_bytes())
+    stored[1]["measurement_flip_maps"] = damaged_maps
+    twirled_metadata.write_text(json.dumps(stored), encoding="utf-8")
+
+    warm = workload.adjust(strategies=[spec], cache_root=cache_root)
+
+    assert warm.selections["measured"].metrics["measurement_flip_maps"] == original
+    assert json.loads(twirled_metadata.read_bytes())[1]["measurement_flip_maps"] == [
+        {"0": 1}
+    ]
+
+
+def test_cache_does_not_replace_a_valid_entry_with_damaged_flip_maps(tmp_path):
+    original = QuantumCircuit(1, 1, name="original")
+    original.measure(0, 0)
+    entry = get_entry("flip-map", tmp_path)
+    save_compiled(entry, original, {"measurement_flip_maps": [{0: 1}]})
+
+    with pytest.raises(ValueError, match="cache measurement flip map"):
+        save_compiled(entry, original, {"measurement_flip_maps": [None]})
+
+    restored, metrics = load_compiled(entry)
+    assert restored == original
+    assert metrics["measurement_flip_maps"] == [{0: 1}]
+
+
+def test_cache_rejects_null_legacy_flip_map(tmp_path):
+    circuit = QuantumCircuit(1, 1)
+    circuit.measure(0, 0)
+    entry = get_entry("legacy-flip-map", tmp_path)
+    save_compiled(entry, circuit, {"measurement_flip_map": {0: 1}})
+    assert load_compiled(entry)[1]["measurement_flip_map"] == {0: 1}
+
+    meta_path = entry.dir / "meta.json"
+    meta_path.write_text('{"measurement_flip_map": null}', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="cache measurement flip map"):
         load_compiled(entry)
 
 

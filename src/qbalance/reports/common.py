@@ -9,10 +9,17 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from statistics import mean
+from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Mapping, cast
 
 from qbalance.strategies import StrategySpec
-from qbalance.utils import atomic_write_bytes, finite_float_or_none, load_json
+from qbalance.utils import (
+    _atomic_write_lock,
+    _replace_with_retry,
+    atomic_write_bytes,
+    finite_float_or_none,
+    load_json,
+)
 
 
 def load_matrix(path: Path) -> Dict[str, Any]:
@@ -58,8 +65,29 @@ def check_report_output(matrix_json: Path, destination: Path) -> None:
 def write_report(matrix_json: Path, destination: Path, content: str) -> Path:
     """Publish a complete report and preserve the matrix it was rendered from."""
     check_report_output(matrix_json, destination)
-    atomic_write_bytes(destination, content.encode("utf-8"))
+    # Filesystem names and legacy JSON labels can contain lone surrogates.
+    # Show them as literal escapes while preserving valid Unicode in the report.
+    atomic_write_bytes(destination, content.encode("utf-8", errors="backslashreplace"))
     return destination
+
+
+def write_report_pair(
+    matrix_json: Path, out_dir: Path, markdown: str, html: str
+) -> list[Path]:
+    """Stage both report files before publishing either one."""
+    reports = ((out_dir / "report.md", markdown), (out_dir / "report.html", html))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".qbalance-report-", dir=out_dir) as temporary:
+        staging = Path(temporary)
+        for destination, content in reports:
+            write_report(matrix_json, staging / destination.name, content)
+        # A destination could have changed while the files were staged.
+        for destination, _ in reports:
+            check_report_output(matrix_json, destination)
+        for destination, _ in reports:
+            with _atomic_write_lock(destination):
+                _replace_with_retry(staging / destination.name, destination)
+    return [destination for destination, _ in reports]
 
 
 def matrix_results(data: Mapping[str, Any]) -> List[Dict[str, Any]]:

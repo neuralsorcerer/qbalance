@@ -60,9 +60,9 @@ def _split_terminal_suffix(
 
     Leading resets and native ``Initialize`` instructions prepare a state
     before any gate touches their qubits. They run once ahead of the folded
-    unitary, preserving their relative order. Initialization cannot move
-    across a real delay on the same wire because that would move idle noise
-    from before to after state preparation.
+    unitary, preserving their relative order. Delays before those preparations
+    on the same wire run once in the preamble too, so their idle noise still
+    precedes the preparation that resets that wire.
     """
     copy_empty_like = getattr(circuit, "copy_empty_like", None)
     if not callable(copy_empty_like):
@@ -73,11 +73,12 @@ def _split_terminal_suffix(
 
     data = [instruction_parts(entry) for entry in list(getattr(circuit, "data", []))]
     unitary = copy_empty_like()
-    leading: list[_InstructionParts] = []
+    leading_indices: set[int] = set()
+    unitary_indices: list[int] = []
+    pending_delays: dict[Any, list[int]] = {}
     terminal: list[_InstructionParts] = []
     measured_qubits: list[Any] = []
     touched_qubits: list[Any] = []
-    delayed_qubits: list[Any] = []
     for index, (inst, qargs, cargs) in enumerate(data):
         name = getattr(inst, "name", "")
         if _is_zero_trip_loop(inst):
@@ -87,20 +88,17 @@ def _split_terminal_suffix(
             continue
         is_initialize = isinstance(inst, Initialize)
         if name == "reset" or is_initialize:
-            earlier_activity = (
-                touched_qubits + delayed_qubits if is_initialize else touched_qubits
-            )
-            if not shares_bit(qargs, earlier_activity):
-                leading.append((inst, qargs, cargs))
+            if not shares_bit(qargs, touched_qubits):
+                leading_indices.add(index)
+                for qubit in qargs:
+                    leading_indices.update(pending_delays.pop(qubit, []))
                 continue
             if is_initialize:
                 raise CircuitError(
                     "Global folding cannot invert an Initialize after a gate "
-                    "or delay on any of its qubits."
+                    "on any of its qubits."
                 )
-        if name == "delay" and getattr(inst, "duration", None) != 0:
-            delayed_qubits.extend(qargs)
-        elif name not in _SUFFIX_TRANSPARENT_OPS:
+        if name not in _SUFFIX_TRANSPARENT_OPS:
             touched_qubits.extend(qargs)
         if name == "measure":
             if not is_terminal_measurement(data, index):
@@ -115,8 +113,14 @@ def _split_terminal_suffix(
         ):
             terminal.append((inst, qargs, cargs))
             continue
-        unitary.append(inst, qargs, cargs)
+        unitary_indices.append(index)
+        if name == "delay" and qargs:
+            pending_delays.setdefault(qargs[0], []).append(index)
 
+    for index in unitary_indices:
+        if index not in leading_indices:
+            unitary.append(*data[index])
+    leading = [data[index] for index in sorted(leading_indices)]
     return leading, unitary, terminal
 
 
@@ -195,15 +199,15 @@ def zne_sampling_overhead(factors: Sequence[float], degree: int = 1) -> float:
     points of equal variance, its variance is ``sum(w_i**2)`` times that of one
     point. Matching the precision of a
     single unmitigated run therefore takes ``n * sum(w_i**2)`` times the shots
-    for ``n`` factors: 4.375 for the default linear fit at factors
+    for ``n`` runs: 4.375 for the default linear fit at factors
     ``(1, 3, 5)``, and about 15.7 for a quadratic one.  The fit uses the
     factors folding actually realizes (see :func:`realized_fold_factor`).
 
     Every factor that realizes 1 reuses the one unfolded run, as
     :func:`~qbalance.execution.ensemble.run_ensemble` executes it: those
     points are a single measurement, which counts once among the runs and
-    carries the sum of their weights.  With a single such factor this is the
-    formula above.
+    carries the sum of their weights. The unfolded circuit also runs when
+    omitted from the fit. It uses a shot budget and has zero fit weight.
 
     Args:
         factors: Requested noise scale factors, each ``>= 1.0``.
@@ -222,7 +226,7 @@ def zne_sampling_overhead(factors: Sequence[float], degree: int = 1) -> float:
         raise ValueError("not enough distinct realized factors for the degree")
     intercept_weights = _intercept_weights(realized, degree)
     unfolded = realized == 1.0
-    runs = int(np.any(unfolded)) + int(np.count_nonzero(~unfolded))
+    runs = 1 + int(np.count_nonzero(~unfolded))
     try:
         with np.errstate(over="raise", invalid="raise"):
             variance = np.sum(intercept_weights[unfolded]) ** 2 + np.sum(
@@ -279,10 +283,9 @@ def fold_global(circuit: Any, scale: float) -> Any:
 
     Args:
         circuit: QuantumCircuit to fold. Every measurement must be terminal.
-            Resets and native initializations must precede other quantum
-            operations on their qubits, and initializations cannot follow
-            a nonzero delay on those wires. Reversible static loops are inverted
-            without unrolling them.
+            Resets and native initializations must precede gates on their
+            qubits. Delays before a leading preparation run once. Reversible
+            static loops are inverted without unrolling them.
         scale: Requested noise scale factor, ``>= 1.0``; it is rounded up to the
             odd factor reported by :func:`realized_fold_factor`.
 
@@ -546,6 +549,17 @@ def parity_expectation_value(
     return float(signed / total)
 
 
+def _pooled_scale_counts(samples: Sequence[Dict[str, int]]) -> Mapping[str, int]:
+    """Combine the shots measured at one realized scale."""
+    if len(samples) == 1:
+        return samples[0]
+    pooled: dict[str, int] = {}
+    for counts in samples:
+        for outcome, count in counts.items():
+            pooled[outcome] = pooled.get(outcome, 0) + int(count)
+    return pooled
+
+
 def zne_extrapolate_counts(
     factors: Sequence[float],
     counts_per_factor: Sequence[Dict[str, int]],
@@ -560,8 +574,9 @@ def zne_extrapolate_counts(
     evaluated at 0.  The returned distribution is the one measured at the
     factor closest to 1 with its even- and odd-parity mass rescaled (each
     class keeping its shape) so its parity equals that value, clipped to
-    ``[-1, 1]``. For a parity class with no observed shots in the reference,
-    its shape comes from the lowest noise factor at which it was observed.
+    ``[-1, 1]``. Repeated runs at the reference factor are pooled to estimate
+    each class's shape. For a parity class with no observed reference shots,
+    its shape comes from the pooled shots at the lowest factor that observed it.
 
     Args:
         factors: Noise scale factors, each ``>= 1``; pass the realized ones
@@ -589,6 +604,8 @@ def zne_extrapolate_counts(
         raise ValueError("not enough points for requested polynomial degree")
 
     xs = np.asarray(factors, dtype=float)
+    if xs.ndim != 1:
+        raise ValueError("factors must be a one-dimensional sequence")
     if not np.all(np.isfinite(xs)):
         raise ValueError("factors must be finite real numbers")
     if np.any(xs < 1.0):
@@ -618,8 +635,11 @@ def zne_extrapolate_counts(
 
     # Build a pseudo distribution from the least-noisy (factor closest to 1) counts,
     # then gently adjust parity mass to match y0.
-    idx0 = int(np.argmin(np.abs(xs - 1.0)))
-    base = counts_per_factor[idx0]
+    samples_by_scale: dict[float, list[Dict[str, int]]] = {}
+    for factor, counts in zip(xs, counts_per_factor):
+        samples_by_scale.setdefault(float(factor), []).append(counts)
+    ordered_scales = sorted(samples_by_scale)
+    base = _pooled_scale_counts(samples_by_scale[ordered_scales[0]])
     probs = dict.fromkeys(base, 0.0)
     target_even = max(0.0, min(1.0, (1.0 + y0) / 2.0))
     for parity, target in enumerate((target_even, 1.0 - target_even)):
@@ -630,11 +650,11 @@ def zne_extrapolate_counts(
         }
         if not weights:
             # A synthetic outcome can change a fixed register bit. Recover this
-            # class from the least noisy reference that actually sampled it.
-            for index in np.argsort(xs, kind="stable"):
+            # class from the least noisy scale that actually sampled it.
+            for factor in ordered_scales[1:]:
                 weights = {
                     k: int(v)
-                    for k, v in counts_per_factor[index].items()
+                    for k, v in _pooled_scale_counts(samples_by_scale[factor]).items()
                     if v > 0 and _parity(k, clbits) == parity
                 }
                 if weights:

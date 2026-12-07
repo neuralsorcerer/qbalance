@@ -37,7 +37,7 @@ from qbalance.reports.common import (
     check_report_output,
     load_matrix,
     matrix_results,
-    write_report,
+    write_report_pair,
 )
 from qbalance.reports.html import _render_html_content
 from qbalance.reports.markdown import _render_markdown_content, render_markdown
@@ -64,8 +64,9 @@ app = typer.Typer(
     "strategy choices over a dataset of circuits.",
     rich_markup_mode="rich",
 )
-console = Console()
-err_console = Console(stderr=True)
+# Keep literal paths and diagnostic values suitable for copying.
+console = Console(emoji=False)
+err_console = Console(stderr=True, emoji=False)
 
 # Errors that describe bad input or an unusable environment: a missing or
 # existing path, an unknown backend, an invalid option or strategy, a
@@ -84,11 +85,19 @@ def _check_output_dir(
 
     Raises:
         BadParameter: If ``out`` exists without ``--overwrite``, is not a
-            directory, or contains ``source``.
+            directory, has a non-directory ancestor, or contains ``source``.
     """
     out = Path(out)
     # is_symlink() catches a dangling link, which exists() reports as absent.
     if not (out.exists() or out.is_symlink()):
+        for parent in out.parents:
+            if parent.is_dir():
+                break
+            if parent.exists() or parent.is_symlink():
+                raise typer.BadParameter(
+                    f"Output parent {parent} is not a directory",
+                    param_hint="--out",
+                )
         return False
     if not overwrite:
         raise typer.BadParameter(f"{out} exists (use --overwrite)")
@@ -437,14 +446,15 @@ def report_cmd(
     if html:
         check_report_output(matrix_json, out / "report.html")
         # Both reports describe the same matrix even if another process
-        # replaces it while we render. Prepare both before writing either.
+        # replaces it while we render. Prepare both before publishing either.
         results = matrix_results(load_matrix(matrix_json))
         matrix_name = Path(matrix_json).name
-        reports = (
-            (out / "report.md", _render_markdown_content(results, matrix_name)),
-            (out / "report.html", _render_html_content(results, matrix_name)),
+        paths = write_report_pair(
+            matrix_json,
+            out,
+            _render_markdown_content(results, matrix_name),
+            _render_html_content(results, matrix_name),
         )
-        paths = [write_report(matrix_json, path, content) for path, content in reports]
     else:
         paths = [render_markdown(matrix_json, out)]
     for path in paths:

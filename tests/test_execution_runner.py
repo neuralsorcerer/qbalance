@@ -405,6 +405,29 @@ def test_aer_preserves_classical_only_switch_and_while(control, expected):
     assert circuit == original
 
 
+@pytest.mark.parametrize("control", ["if", "switch"])
+@pytest.mark.parametrize("branch_taken", [True, False])
+def test_aer_respects_classical_only_single_block_condition(control, branch_taken):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(1, 2)
+    circuit.measure(0, 0)
+    circuit.store(circuit.clbits[1], not branch_taken)
+    if control == "if":
+        with circuit.if_test((circuit.clbits[1], 0)):
+            circuit.store(circuit.clbits[0], True)
+    else:
+        with circuit.switch(circuit.clbits[1]) as case:
+            with case(0):
+                circuit.store(circuit.clbits[0], True)
+    original = circuit.copy()
+
+    expected = "01" if branch_taken else "10"
+    assert runner.run_counts(aer.AerSimulator(), circuit, shots=4) == {expected: 4}
+    assert circuit == original
+
+
 @pytest.mark.parametrize(
     "control, expected", [("if", "11"), ("while", "01"), ("switch", "11")]
 )

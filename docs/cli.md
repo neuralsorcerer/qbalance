@@ -2,7 +2,7 @@
 
 All commands are available through either the installed `qbalance` console script or `python -m qbalance`.
 
-Errors in the input or environment (a missing dataset or strategy file, an unknown backend, an invalid option or strategy, a circuit with no feasible candidate, a circuit `compile` cannot compile for the backend) are reported as a single `Error: ...` line with exit status 1. Invalid command-line values exit with status 2. `adjust`, `compile`, and `dataset` check `--out` before compiling or writing anything. An existing output directory needs `--overwrite`. An output that is a file or contains the source dataset or one of its artifacts is refused.
+Errors in the input or environment (a missing dataset or strategy file, an unknown backend, an invalid option or strategy, a circuit with no feasible candidate, a circuit `compile` cannot compile for the backend) are reported as a single `Error: ...` line with exit status 1. Invalid command-line values exit with status 2. `adjust`, `compile`, and `dataset` check `--out` before compiling or writing anything. Every existing parent of `--out` must be a directory. An existing output directory needs `--overwrite`. An output that is a file or contains the source dataset or one of its artifacts is refused.
 
 JSON input files can use UTF-8, UTF-16, or UTF-32, including files with a byte order mark. qbalance writes JSON in UTF-8.
 
@@ -101,7 +101,7 @@ Each backend gets a table with one row per strategy: mean depth, two-qubit opera
 Options:
 
 - `--out, -o PATH`: report output directory, created if missing. Existing report files are replaced. The command checks each requested destination before writing. It rejects a destination that is a directory or would overwrite the input matrix.
-- `--html`: also render HTML output. This requires the `report` extra. Both formats use the same matrix data and must render successfully before either output file is written.
+- `--html`: also render HTML output. This requires the `report` extra. Both formats use the same matrix data. The command renders and stages both files before replacing either report.
 
 ## `plugins`
 

@@ -9,10 +9,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from io import BufferedRandom, BytesIO
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, cast
+from unicodedata import normalize
 
 import numpy as np
 
@@ -250,10 +251,10 @@ _STEM_DIGEST_LENGTH = 8
 # Device names Windows reserves in every directory, with or without an
 # extension: writing "con.qpy" there opens the console instead of a file.
 _WINDOWS_RESERVED_STEMS = frozenset(
-    {"CON", "PRN", "AUX", "NUL"}
-    | {f"COM{i}" for i in range(1, 10)}
-    | {f"LPT{i}" for i in range(1, 10)}
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {f"{prefix}{digit}" for prefix in ("COM", "LPT") for digit in "123456789¹²³"}
 )
+_WINDOWS_RESERVED_CHARACTERS = frozenset('<>:"/\\|?*')
 
 
 def _sanitize_artifact_stem(value: str, *, fallback: str) -> str:
@@ -303,7 +304,9 @@ def _is_safe_artifact_path(artifact: str) -> bool:
     return component not in {"", ".", ".."}
 
 
-def _build_unique_artifact(base_name: str, used_artifacts: set[str]) -> str:
+def _build_unique_artifact(
+    base_name: str, used_artifacts: set[str], *, extension: str = "qpy"
+) -> str:
     """Return an artifact filename not yet taken, ignoring case.
 
     macOS and Windows filesystems are case-insensitive by default, so
@@ -314,17 +317,54 @@ def _build_unique_artifact(base_name: str, used_artifacts: set[str]) -> str:
     Args:
         base_name: Sanitized artifact stem.
         used_artifacts: Case-folded artifact names already assigned.
+        extension: Artifact format suffix without a leading dot.
 
     Returns:
-        ``base_name.qpy``, or ``base_name_N.qpy`` for the smallest free
-        ``N >= 1`` (original case preserved).
+        The stem and extension, adding the smallest free suffix ``_N`` when
+        needed. The original case is preserved.
     """
     suffix = 0
     while True:
-        artifact = f"{base_name}.qpy" if suffix == 0 else f"{base_name}_{suffix}.qpy"
+        stem = base_name if suffix == 0 else f"{base_name}_{suffix}"
+        artifact = f"{stem}.{extension}"
         if artifact.casefold() not in used_artifacts:
             return artifact
         suffix += 1
+
+
+def _is_portable_artifact_name(artifact: str) -> bool:
+    """Whether a basename uses a valid Windows filename spelling."""
+    device = artifact.partition(".")[0].rstrip(" ").upper()
+    return (
+        device not in _WINDOWS_RESERVED_STEMS
+        and not artifact.endswith((" ", "."))
+        and not any(
+            char in _WINDOWS_RESERVED_CHARACTERS or ord(char) < 32 for char in artifact
+        )
+    )
+
+
+def _unique_export_records(records: Sequence[CircuitRecord]) -> list[CircuitRecord]:
+    """Give copied records distinct, portable artifact filenames."""
+
+    def key(artifact: str) -> str:
+        return normalize("NFC", artifact.casefold())
+
+    copied_records = []
+    used = {key(DATASET_INDEX)}
+    reserved = used | {key(record.artifact) for record in records}
+    for record in records:
+        artifact = record.artifact
+        if key(artifact) in used or not _is_portable_artifact_name(artifact):
+            stem = _sanitize_artifact_stem(
+                Path(artifact.rstrip(" .")).stem, fallback="circuit"
+            )
+            artifact = _build_unique_artifact(stem, reserved, extension=record.format)
+            record = replace(record, artifact=artifact)
+            reserved.add(key(artifact))
+        copied_records.append(record)
+        used.add(key(artifact))
+    return copied_records
 
 
 def _build_unique_name(base_name: str, used_names: set[str]) -> str:

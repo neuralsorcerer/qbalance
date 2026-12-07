@@ -37,6 +37,8 @@ Create datasets programmatically with `qbalance.save_dataset(...)` and load them
 
 The copied `dataset/` holds exactly the workload's own records: its index is written from them rather than copied from the source, so a workload adjusted on one half of a `split()` saves and reloads cleanly.
 
+Exports disambiguate copied filenames that differ only in case or Unicode normalization. They also assign safe names to files with Windows-incompatible characters, trailing periods or spaces, or reserved device names. The copied index records the resulting names.
+
 `results.json` includes:
 
 - `backend_spec`,
@@ -110,7 +112,7 @@ A minimal shape is:
 }
 ```
 
-`BalancedWorkload.to_download(zip_path, overwrite=False)` creates a ZIP bundle containing the same saved workload layout. The export protects the source dataset index and circuit artifacts even when `overwrite=True`.
+`BalancedWorkload.to_download(zip_path, overwrite=False)` creates a ZIP bundle containing the same saved workload layout. The export protects the source dataset index and circuit artifacts even when `overwrite=True`. File modification times outside the ZIP range are stored at the nearest supported date.
 
 Both write their output under a temporary name beside the destination and move it into place only once it is complete, so a failed save or export leaves an existing one intact; `save_dataset` and `qbalance compile` do the same.
 
@@ -126,7 +128,7 @@ Selection diagnostics are JSON-safe and finite-aware:
 
 Candidate rankings are derived from `evaluation_history` and are also JSON-safe:
 
-- entries are sorted by the same finite-safe selection score used for final strategy selection, with the selected candidate first among equal scores, then by `original_index` for deterministic ties;
+- entries use the same objective ordering as final strategy selection, including the exact weighted tie-break for supported rounded scores. Remaining ties place the selected candidate first and follow `original_index`.
 - `objective_score` is the diagnostic score recomputed from finite weighted objective terms;
 - `selection_score` mirrors selection semantics, including a valid stored `metrics["objective_score"]` when available, and becomes `null` for incomparable candidates;
 - `objective_terms` records the finite weighted terms used for the diagnostic score;

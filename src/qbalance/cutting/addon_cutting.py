@@ -36,6 +36,7 @@ from qbalance.utils import (
     bit_index,
     instruction_parts,
     is_terminal_measurement,
+    measured_clbits,
     validate_integral,
 )
 
@@ -100,10 +101,14 @@ def find_cuts_best_effort(
         and the finder's metadata (``cuts``, ``sampling_overhead``, ...).
 
     Raises:
+        ValueError: If the subcircuit width is not a positive integer.
         OptionalDependencyError: If qiskit-addon-cutting is not installed.
         QBalanceError: If the installed qiskit-addon-cutting does not
             expose the automated cut finder.
     """
+    subcircuit_qubits = validate_integral(
+        "max_subcircuit_qubits", max_subcircuit_qubits, positive=True
+    )
     try:
         import qiskit_addon_cutting
     except Exception as e:
@@ -135,7 +140,6 @@ def find_cuts_best_effort(
     optimization = OptimizationParameters(
         max_backjumps=max_backjumps, max_gamma=max_gamma
     )
-    subcircuit_qubits = int(max_subcircuit_qubits)
     try:
         constraints = DeviceConstraints(qubits_per_subcircuit=subcircuit_qubits)
     except TypeError:
@@ -165,9 +169,10 @@ class CuttingExperiment:
         coefficients: Quasi-probability coefficients, one per sample.
         subobservables: Observable per partition label.
         measured_qubits: Qubits the original circuit measured; the parity
-            observable is ``Z`` on each of them.  A measured qubit no gate acts
-            on stays in ``|0>`` and contributes exactly ``+1``, so it is left
-            out of the cut problem.
+            observable is ``Z`` on each of them. When there are active qubits,
+            idle measured qubits contribute ``+1`` analytically. A
+            measurement-only circuit keeps its measured qubits in the
+            subexperiments.
         metadata: JSON-safe description of the cut (``cut_count``,
             ``cut_types``, ``sampling_overhead``, ``num_subcircuits``,
             ``subcircuit_widths``, ``num_subexperiments``).
@@ -199,8 +204,8 @@ def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
 
     qiskit-addon-cutting rejects circuits with classical bits and gates on
     more than two qubits, so measurements are split off (they define the
-    observable instead). Scheduling directives, zero-trip loops and independent
-    classical stores are dropped, and wider gates are unrolled.
+    observable instead). Scheduling directives, zero-trip loops and
+    independent classical stores are dropped, and wider gates are unrolled.
     """
     from qiskit import QuantumCircuit
     from qiskit.transpiler import PassManager
@@ -230,28 +235,53 @@ def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
     return PassManager([Unroll3qOrMore()]).run(unitary), measured
 
 
-def _restrict_to_active_qubits(unitary: Any) -> Tuple[Any, List[int]]:
+def _cut_operations(
+    circuit: Any, wires: Sequence[int], width_limit: int
+) -> Iterable[tuple[Any, list[int]]]:
+    """Expose quantum operations from instructions too wide to keep intact."""
+    from qiskit.circuit import Gate
+
+    for inst, qargs, _ in map(instruction_parts, circuit.data):
+        if not qargs or inst.name in SCHEDULING_DIRECTIVES:
+            continue
+        indices = [wires[bit_index(circuit, qubit)] for qubit in qargs]
+        # The finder can cut a Gate directly. Non-gate instructions such as
+        # Initialize can expose resets and gates through their definitions.
+        if len(indices) > width_limit and not isinstance(inst, Gate):
+            definition = inst.definition
+            if definition is not None:
+                if definition.num_clbits or definition.num_vars:
+                    raise ValueError(
+                        f"Circuit cutting does not support {inst.name!r}, "
+                        "which uses classical data."
+                    )
+                yield from _cut_operations(definition, indices, width_limit)
+                continue
+        yield inst, indices
+
+
+def _restrict_to_active_qubits(unitary: Any, width_limit: int) -> Tuple[Any, List[int]]:
     """Return ``unitary`` over only the qubits some gate acts on, and those qubits.
 
     qiskit-addon-cutting labels a qubit no gate touches ``None`` when it
     partitions a circuit and then fails looking that partition up, so idle
     qubits have to be removed before the cut problem is built.  The compact
     circuit's qubit ``i`` is the ``i``-th entry of the returned list.
+    Ignore zero-qubit operations and scheduling directives exposed when
+    wider instructions were unrolled.
     """
     from qiskit import QuantumCircuit
 
-    data = [instruction_parts(entry) for entry in unitary.data]
-    active = sorted(
-        {bit_index(unitary, qubit) for _, qargs, _ in data for qubit in qargs}
-    )
+    data = list(_cut_operations(unitary, range(unitary.num_qubits), width_limit))
+    active = sorted({index for _, indices in data for index in indices})
     position = {qubit: index for index, qubit in enumerate(active)}
     compact = QuantumCircuit(
         len(active),
         name=getattr(unitary, "name", None),
         global_phase=getattr(unitary, "global_phase", 0.0),
     )
-    for inst, qargs, _ in data:
-        compact.append(inst, [position[bit_index(unitary, qubit)] for qubit in qargs])
+    for inst, indices in data:
+        compact.append(inst, [position[index] for index in indices])
     return compact, active
 
 
@@ -367,24 +397,28 @@ def prepare_cutting_experiment(
             would need more subexperiments than this.
 
     Returns:
-        The cutting experiment, or ``None`` when the circuit is no wider than
-        ``max_subcircuit_qubits`` (or no gate acts on any qubit) and so runs
-        uncut.  A wider circuit whose connected parts each fit needs no cut
-        but is still split into those parts, one subcircuit each.
+        The cutting experiment, or ``None`` when the circuit fits the width
+        limit or has neither quantum operations nor measurements. A wider
+        circuit whose connected parts each fit splits without cuts.
+        Measurements of an otherwise idle circuit are grouped into
+        subcircuits that fit the width limit.
 
     Raises:
         OptionalDependencyError: If the circuit exceeds the width limit and
             qiskit-addon-cutting is not installed.
-        ValueError: If a circuit to be cut has non-terminal measurements or
-            classically controlled operations, or no cut fits the width or
-            subexperiment limit.
+        ValueError: If the width is invalid, a circuit to be cut has
+            non-terminal measurements or classically controlled operations,
+            or no cut fits the width or subexperiment limit.
     """
-    width_limit = int(max_subcircuit_qubits)
+    width_limit = validate_integral(
+        "max_subcircuit_qubits", max_subcircuit_qubits, positive=True
+    )
     if circuit.num_qubits <= width_limit:
         return None
 
     try:
         import qiskit_addon_cutting as addon
+        from qiskit import QuantumCircuit
         from qiskit.converters import circuit_to_dag
         from qiskit.quantum_info import PauliList
     except Exception as e:
@@ -393,25 +427,29 @@ def prepare_cutting_experiment(
         ) from e
 
     unitary, measured = _unitary_part(circuit)
-    compact, active = _restrict_to_active_qubits(unitary)
+    compact, active = _restrict_to_active_qubits(unitary, width_limit)
+    measured_set = set(measured)
+    partitions: Optional[List[int]] = None
     if not active:
-        # Every qubit stays in |0>: there is nothing to cut, and the parity of
-        # the measured qubits is exactly +1 whichever way it runs.
-        return None
-    components = circuit_to_dag(compact).separable_circuits(remove_idle_qubits=True)
-    if any(component.num_qubits() > width_limit for component in components):
-        cut_circuit, meta = find_cuts_best_effort(
-            compact, width_limit, max_backjumps=max_backjumps, max_gamma=max_gamma
-        )
-    else:
-        cut_circuit, meta = compact, {}
+        if not measured_set:
+            return None
+        active = sorted(measured_set)
+        compact = QuantumCircuit(len(active), name=unitary.name)
+        # Automatic labeling drops idle wires. Keep the measured ones so
+        # even a readout-only circuit can run on a narrower device.
+        partitions = [index // width_limit for index in range(len(active))]
+    cut_circuit = compact
+    meta: Dict[str, Any] = {}
+    if partitions is None:
+        components = circuit_to_dag(compact).separable_circuits(remove_idle_qubits=True)
+        if any(component.num_qubits() > width_limit for component in components):
+            cut_circuit, meta = find_cuts_best_effort(
+                compact, width_limit, max_backjumps=max_backjumps, max_gamma=max_gamma
+            )
     cuts = [tuple(cut) for cut in meta.get("cuts", [])]
 
     width = compact.num_qubits
-    measured_set = set(measured)
-    # Idle measured qubits read |0>, i.e. Z = +1, so the observable covers the
-    # active measured qubits only.  Pauli labels are little-endian: the
-    # rightmost character is qubit 0.
+    # Pauli labels are little-endian: the rightmost character is qubit 0.
     observed = {index for index, qubit in enumerate(active) if qubit in measured_set}
     label = "".join(
         "Z" if width - 1 - position in observed else "I" for position in range(width)
@@ -419,7 +457,9 @@ def prepare_cutting_experiment(
     wired = _expand_cut_wires(cut_circuit)
     _drop_zero_weight_cut_terms(wired)
     observables = addon.expand_observables(PauliList([label]), compact, wired)
-    problem = addon.partition_problem(circuit=wired, observables=observables)
+    problem = addon.partition_problem(
+        circuit=wired, partition_labels=partitions, observables=observables
+    )
     labels = sorted(problem.subcircuits, key=str)
     widths = [int(problem.subcircuits[lab].num_qubits) for lab in labels]
     if any(width > width_limit for width in widths):
@@ -551,6 +591,45 @@ def _ordered_sampler_circuit(circuit: Any) -> Any:
     return ordered
 
 
+def _reconstruction_readouts(circuit: Any) -> dict[str, tuple[bool, ...]]:
+    """Identify which slots of each reconstruction register receive a measurement."""
+    registers = [
+        register
+        for register in circuit.cregs
+        if register.name in {"observable_measurements", "qpd_measurements"}
+    ]
+    if not registers:
+        return {}
+    measured = set(measured_clbits(circuit) or ())
+    return {
+        register.name: tuple(bit_index(circuit, bit) in measured for bit in register)
+        for register in registers
+    }
+
+
+def _validate_compiled_subexperiments(
+    experiment: CuttingExperiment, compiled: Mapping[Hashable, Sequence[Any]]
+) -> None:
+    """Check partition sizes and required readout slots before submitting jobs."""
+    if compiled.keys() != experiment.subexperiments.keys():
+        raise ValueError("Compiled cutting partitions do not match the experiment.")
+    for label, originals in experiment.subexperiments.items():
+        outputs = compiled[label]
+        if len(outputs) != len(originals):
+            raise ValueError(
+                f"Compiled cutting partition {label!r} has the wrong number of "
+                "subexperiments."
+            )
+        for index, (original, output) in enumerate(
+            zip(originals, outputs, strict=True)
+        ):
+            if _reconstruction_readouts(original) != _reconstruction_readouts(output):
+                raise ValueError(
+                    f"Compiled cut subexperiment {index} in partition {label!r} "
+                    "changed a reconstruction readout register or measurement slot."
+                )
+
+
 def _validate_sampler_outcomes(outcomes: Iterable[str], width: int) -> None:
     """Reject corrupted outcomes before the sampler extracts register bits."""
     for key in outcomes:
@@ -652,15 +731,17 @@ def run_cutting_experiment(
         The reconstructed ``<Z x ... x Z>`` over the measured qubits.
 
     Raises:
-        ValueError: If the original circuit measured nothing, compiled registers
-            overlap, an execution failed, or a measured subexperiment has no
-            complete and valid readout.
+        ValueError: If the original circuit measured nothing, compiled
+            partitions or reconstruction readouts do not match the experiment,
+            compiled registers overlap, an execution failed, or a measured
+            subexperiment has no complete and valid readout.
     """
     if not experiment.measured_qubits:
         raise ValueError(
             "Circuit has no measurements, so a cut execution has nothing to "
             "reconstruct."
         )
+    _validate_compiled_subexperiments(experiment, compiled)
     from qiskit.primitives import BackendSamplerV2
     from qiskit_addon_cutting import reconstruct_expectation_values
 

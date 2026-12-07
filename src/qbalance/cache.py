@@ -11,7 +11,7 @@ import json
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from qbalance.errors import OptionalDependencyError
 from qbalance.transpile.suppression import restore_measurement_flip_maps
@@ -99,6 +99,37 @@ def _restore_schedules(circuits: list[Any], schedules: Any) -> None:
             raise ValueError("Invalid cache schedule") from exc
 
 
+def _validate_flip_map(flip_map: Any, circuit: Any) -> None:
+    """Validate stored bit corrections before the runtime normalizes them."""
+    message = "Invalid cache measurement flip map"
+    if not isinstance(flip_map, dict):
+        raise ValueError(message)
+    width = getattr(circuit, "num_clbits", None)
+    for raw_index, flip in flip_map.items():
+        if type(raw_index) not in (int, str) or type(flip) not in (int, bool, str):
+            raise ValueError(message)
+        try:
+            index = int(raw_index)
+            int(flip)
+        except ValueError as exc:
+            raise ValueError(message) from exc
+        if index < 0 or (isinstance(width, int) and index >= width):
+            raise ValueError(message)
+
+
+def _validate_flip_maps(metrics: dict[str, Any], circuits: Sequence[Any]) -> None:
+    if "measurement_flip_map" in metrics:
+        _validate_flip_map(metrics["measurement_flip_map"], circuits[0])
+    if "measurement_flip_maps" in metrics:
+        maps = metrics["measurement_flip_maps"]
+        if not isinstance(maps, list) or len(maps) != len(circuits):
+            raise ValueError(
+                "Invalid cache measurement flip maps: expected one map per circuit"
+            )
+        for flip_map, circuit in zip(maps, circuits, strict=True):
+            _validate_flip_map(flip_map, circuit)
+
+
 def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]]:
     """Load every cached circuit of an entry, with its metadata.
 
@@ -142,10 +173,11 @@ def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]
                 raise ValueError(f"Invalid cache schedules in {meta}")
     elif not isinstance(stored, dict):
         raise ValueError(f"Invalid cache metadata in {meta}")
-    m = restore_measurement_flip_maps(stored)
     circuits = list(qpy.load(io.BytesIO(payload)))
     if not circuits:
         raise ValueError(f"Cache entry {entry.dir} holds no circuit")
+    _validate_flip_maps(stored, circuits)
+    m = restore_measurement_flip_maps(stored)
     if schedules is not None:
         _restore_schedules(circuits, schedules)
     return circuits, m
@@ -186,6 +218,7 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
         OptionalDependencyError: If qiskit is not installed.
         OSError: If the entry cannot be written.
         ValueError: If the ensemble is empty or metadata is not a dictionary.
+            Invalid measurement flip maps also raise this error.
         Exception: Whatever QPY raises for a circuit it cannot serialize;
             nothing is written then.
     """
@@ -194,6 +227,8 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
         raise ValueError("Cache entries must contain one or more circuits")
     if not isinstance(meta, dict):
         raise ValueError("Cache metadata must be a dictionary")
+    metadata_values = strict_json_value(meta)
+    _validate_flip_maps(metadata_values, circuits)
     try:
         from qiskit import qpy
     except Exception as e:  # pragma: no cover
@@ -202,7 +237,7 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
     buffer = io.BytesIO()
     qpy.dump(circuit, buffer)
     payload = buffer.getvalue()
-    stored = [stable_hash_bytes(payload), strict_json_value(meta)]
+    stored = [stable_hash_bytes(payload), metadata_values]
     schedules = [_circuit_schedule(instance) for instance in circuits]
     if any(schedule is not None for schedule in schedules):
         stored.append(schedules)

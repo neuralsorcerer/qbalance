@@ -632,6 +632,41 @@ def test_bandit_proposal_is_deterministic_for_a_given_seed():
     assert run() == run()
 
 
+@pytest.mark.parametrize(
+    ("observed", "worse", "better", "seed"),
+    [
+        (
+            StrategySpec(optimization_level=0),
+            StrategySpec(optimization_level=3),
+            StrategySpec(optimization_level=0),
+            1,
+        ),
+        (
+            StrategySpec(optimization_level=3),
+            StrategySpec(optimization_level=3, layout_method="sabre"),
+            StrategySpec(optimization_level=3),
+            0,
+        ),
+    ],
+)
+def test_bandit_common_feature_scores_do_not_hide_candidate_differences(
+    observed, worse, better, seed
+):
+    # The observation changes only the means of weights on shared features.
+    # The seeded draw prefers the second candidate regardless of that offset.
+    for score in (0.0, 1e20):
+        searcher = BanditSearcher()
+        searcher.observe(observed, score)
+        proposal = searcher.propose([worse, better], rng=np.random.default_rng(seed))
+        assert proposal == better
+
+
+def test_bandit_keeps_first_candidate_when_all_features_match():
+    candidates = [StrategySpec(seed_transpiler=seed) for seed in (7, 3)]
+    searcher = BanditSearcher()
+    assert searcher.propose(candidates, rng=np.random.default_rng(0)) == candidates[0]
+
+
 @pytest.mark.parametrize("underflow", ["raise", "warn"])
 def test_bandit_proposes_with_strict_numpy_underflow_settings(underflow):
     candidates = [StrategySpec(optimization_level=level) for level in (0, 3)]

@@ -557,12 +557,55 @@ def test_high_degree_zne_overhead_matches_interpolation_weights():
     }
 
 
+def test_zne_overhead_counts_unfolded_run_even_when_it_is_outside_fit(monkeypatch):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(1, 1)
+    circuit.h(0)
+    circuit.measure(0, 0)
+    backend = aer.AerSimulator()
+    backend_run = backend.run
+    shot_budgets = []
+
+    def record_run(run_input, **options):
+        shot_budgets.append(options["shots"])
+        return backend_run(run_input, **options)
+
+    monkeypatch.setattr(backend, "run", record_run)
+    factors = (3, 5)
+    result = run_ensemble(backend, [circuit], {}, shots=64, seed=0, zne_factors=factors)
+    assert result.zne_error is None
+    assert result.zne_realized_factors == [3.0, 5.0]
+    assert shot_budgets == [64, 64, 64]
+    # Interpolation at zero gives weights 5/2 and -3/2 for scales 3 and 5.
+    assert zne_sampling_overhead(factors) == pytest.approx(
+        len(shot_budgets) * ((5 / 2) ** 2 + (-3 / 2) ** 2)
+    )
+
+
 def test_zne_clips_intercept_with_finite_weights_whose_sum_overflows():
     factors = 1 + 2 * np.spacing(1.0) * np.arange(22)
     # Interpolation weights at zero alternate sign for increasing positive
     # factors. Matching them with +/-1 parities gives a huge intercept.
     counts = [{str(index % 2): 1} for index in range(len(factors))]
     assert zne_extrapolate_counts(factors, counts, degree=21) == {"0": 1.0}
+
+
+@pytest.mark.parametrize("with_missing_class", [False, True])
+def test_zne_pools_same_scale_shots_for_distribution_shape(with_missing_class):
+    if with_missing_class:
+        factors = [1, 3, 3, 5]
+        counts = [{"00": 10}, {"01": 7}, {"10": 3}, {"00": 10}]
+        expected = {"00": 0.5, "01": 0.35, "10": 0.15}
+    else:
+        factors = [3, 1, 1, 5]
+        counts = [{"00": 10}, {"00": 9}, {"11": 3}, {"11": 10}]
+        expected = {"00": 0.75, "11": 0.25}
+
+    assert zne_extrapolate_counts(factors, counts) == pytest.approx(expected)
+    counts[1], counts[2] = counts[2], counts[1]
+    assert zne_extrapolate_counts(factors, counts) == pytest.approx(expected)
 
 
 def test_zne_fits_only_selected_classical_outputs():
@@ -628,16 +671,48 @@ def test_zne_keeps_leading_native_initialization_outside_the_fold():
     assert result.zne_probs == {"01": 1.0}
 
 
-@pytest.mark.parametrize("earlier_activity", ["gate", "delay"])
-def test_zne_refuses_initialization_that_resets_an_already_used_wire(earlier_activity):
+@pytest.mark.parametrize("preparation", ["reset", "initialize"])
+def test_zne_preserves_noisy_delays_before_leading_preparation(preparation):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit_aer.noise import NoiseModel, pauli_error
+
+    from qbalance.execution import run_counts
+    from qbalance.mitigation.zne import fold_global_for_backend
+
+    circuit = QuantumCircuit(2, 1)
+    circuit.delay(7, 1)
+    circuit.delay(10, 0)
+    if preparation == "reset":
+        circuit.reset(0)
+    else:
+        circuit.initialize("0", [0])
+    circuit.x(0)
+    circuit.measure(0, 0)
+
+    folded = fold_global(circuit, 3)
+    assert [entry.operation.name for entry in folded.data[:2]] == ["delay", preparation]
+    delay_wires = [
+        folded.find_bit(entry.qubits[0]).index
+        for entry in folded.data
+        if entry.operation.name == "delay"
+    ]
+    assert delay_wires == [0, 1, 1, 1]
+
+    noise = NoiseModel()
+    noise.add_quantum_error(pauli_error([("X", 1.0)]), "delay", [0])
+    backend = aer.AerSimulator(noise_model=noise)
+    folded = fold_global_for_backend(circuit, backend, 3)
+    assert run_counts(backend, circuit, shots=8, seed_simulator=0) == {"1": 8}
+    assert run_counts(backend, folded, shots=8, seed_simulator=0) == {"1": 8}
+
+
+def test_zne_refuses_initialization_that_resets_an_already_used_wire():
     from qiskit import QuantumCircuit
     from qiskit.circuit.exceptions import CircuitError
 
     circuit = QuantumCircuit(2, 2)
-    if earlier_activity == "gate":
-        circuit.h(0)
-    else:
-        circuit.delay(10, 0)
+    circuit.h(0)
     circuit.initialize("10", [0, 1])
     circuit.measure([0, 1], [0, 1])
 

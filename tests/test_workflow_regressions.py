@@ -209,6 +209,38 @@ def test_matrix_reports_comparable_measured_parity_for_every_path(tmp_path):
     assert cut["cut_parity_expval"] == 1.0
 
 
+def test_matrix_splits_a_measurement_only_circuit_that_exceeds_device_width(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    # Use a noiseless backend restricted to two qubits for deterministic parity.
+    backend = BasicSimulator(
+        target=Target.from_configuration(["measure"], num_qubits=2)
+    )
+    monkeypatch.setattr(matrix, "resolve_backend", lambda spec: backend)
+    circuit = QuantumCircuit(5, 4, name="readout")
+    circuit.measure([0, 2, 4], [3, 0, 2])
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+
+    path = matrix.run_matrix(
+        dataset.root,
+        ["basic"],
+        [StrategySpec(cutting=True, max_subcircuit_qubits=2)],
+        tmp_path / "matrix.json",
+        execute=True,
+        shots=8,
+    )
+
+    metrics = json.loads(path.read_bytes())["results"][0]["metrics"]
+    assert metrics["cut_count"] == 0
+    assert metrics["subcircuit_widths"] == [2, 1]
+    assert metrics["sampling_overhead"] == 1.0
+    assert metrics["cut_shots_total"] == 16
+    assert metrics["cut_parity_expval"] == 1.0
+
+
 @pytest.mark.parametrize(
     "counts, error_key", [({}, "exec_error"), ({"1": 4}, "mthree_error")]
 )

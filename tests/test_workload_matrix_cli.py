@@ -3742,7 +3742,7 @@ def test_cutting_respects_the_width_limit_with_idle_or_separate_qubits(case):
     assert value == pytest.approx(exact, abs=0.03)
 
 
-def test_cutting_leaves_narrow_or_gateless_circuits_uncut():
+def test_cutting_leaves_narrow_and_unmeasured_empty_circuits_uncut():
     pytest.importorskip("qiskit_addon_cutting")
     from qiskit import QuantumCircuit
 
@@ -3752,11 +3752,8 @@ def test_cutting_leaves_narrow_or_gateless_circuits_uncut():
     narrow.h(0)
     narrow.cx(0, 1)
     narrow.measure([0, 1], [0, 1])
-    gateless = QuantumCircuit(4, 4)
-    gateless.measure(range(4), range(4))
-
     assert prepare_cutting_experiment(narrow, 2) is None
-    assert prepare_cutting_experiment(gateless, 2) is None
+    assert prepare_cutting_experiment(QuantumCircuit(4, 4), 2) is None
 
 
 def test_matrix_rejects_a_directory_as_output_before_running(tmp_path, monkeypatch):

@@ -85,6 +85,26 @@ def _clear_schedule(circuit: Any) -> None:
         circuit._duration = None
 
 
+def _gate_supported(
+    operation: Any,
+    qubits: tuple[int, ...],
+    target: Any,
+    aliases: Mapping[str, list[str]],
+) -> bool:
+    # Older Qiskit versions can check parameter values without respecting
+    # qargs, so confirm that the registration supports the qubit separately.
+    return any(
+        target.instruction_supported(operation_name=name, qargs=qubits)
+        and (
+            not operation.params
+            or target.instruction_supported(
+                operation_name=name, qargs=qubits, parameters=operation.params
+            )
+        )
+        for name in aliases.get(operation.name, [operation.name])
+    )
+
+
 def _first_unsupported_gate(
     circuit: Any, target: Any, aliases: Mapping[str, list[str]]
 ) -> tuple[str, tuple[int, ...]] | None:
@@ -100,12 +120,7 @@ def _first_unsupported_gate(
             if (
                 qubits
                 and isinstance(operation, Gate)
-                and not any(
-                    target.instruction_supported(
-                        operation_name=name, qargs=qubits, parameters=operation.params
-                    )
-                    for name in aliases.get(operation.name, [operation.name])
-                )
+                and not _gate_supported(operation, qubits, target, aliases)
             ):
                 return operation.name, qubits
             for child in getattr(operation, "blocks", None) or ():
@@ -115,6 +130,60 @@ def _first_unsupported_gate(
         return None
 
     return find(circuit, tuple(range(circuit.num_qubits)))
+
+
+def _realize_fixed_x(
+    circuit: Any, target: Any, aliases: Mapping[str, list[str]]
+) -> Any:
+    """Realize off-target X gates on qubits with native half-angle RX."""
+    if "rx" not in aliases:
+        return circuit
+
+    from qiskit.circuit.library import RXGate, XGate
+
+    half = RXGate(pi / 2)
+    full = RXGate(pi)
+
+    def rewrite(block: Any, physical: tuple[int, ...]) -> Any:
+        instructions: list[Any] = []
+        phase = 0.0
+        changed = False
+        for entry in block.data:
+            operation, qargs, _ = instruction_parts(entry)
+            qubits = tuple(physical[bit_index(block, bit)] for bit in qargs)
+            if (
+                isinstance(operation, XGate)
+                and not _gate_supported(operation, qubits, target, aliases)
+                and not _gate_supported(full, qubits, target, aliases)
+                and _gate_supported(half, qubits, target, aliases)
+            ):
+                # RX(π/2) squared is -iX, so keep the corresponding phase.
+                rotation = entry.replace(operation=half)
+                instructions.extend((rotation, rotation))
+                phase += pi / 2
+                changed = True
+                continue
+            blocks = getattr(operation, "blocks", None)
+            if blocks:
+                children = [rewrite(child, qubits) for child in blocks]
+                if any(
+                    new is not old for new, old in zip(children, blocks, strict=True)
+                ):
+                    entry = entry.replace(operation=operation.replace_blocks(children))
+                    changed = True
+            instructions.append(entry)
+        if not changed:
+            return block
+        rewritten = block.copy_empty_like()
+        rewritten.global_phase += phase
+        for entry in instructions:
+            rewritten.append(entry)
+        if getattr(rewritten, "_layout", None) is None:
+            rewritten._layout = getattr(block, "_layout", None)
+        _clear_schedule(rewritten)
+        return rewritten
+
+    return rewrite(circuit, tuple(range(circuit.num_qubits)))
 
 
 def build_twirl_translator(basis: list[str], target: Any = None) -> Any:
@@ -139,6 +208,10 @@ def build_twirl_translator(basis: list[str], target: Any = None) -> Any:
     x.z(0)
     x.h(0)
     library.add_equivalence(XGate(), x)
+    x_from_sx = QuantumCircuit(1)
+    x_from_sx.sx(0)
+    x_from_sx.sx(0)
+    library.add_equivalence(XGate(), x_from_sx)
     z = QuantumCircuit(1)
     z.h(0)
     z.x(0)
@@ -165,6 +238,12 @@ def translate_twirled_instances(
     for index, instance in enumerate(instances):
         if _first_unsupported_gate(instance, target, aliases) is None:
             continue
+        rewritten = _realize_fixed_x(instance, target, aliases)
+        if rewritten is not instance:
+            instance = rewritten
+            if _first_unsupported_gate(instance, target, aliases) is None:
+                instances[index] = instance
+                continue
         if translator is None:
             translator = build_twirl_translator(sorted(target.operation_names), target)
         try:
@@ -439,26 +518,31 @@ def _append_timing_alignment(pass_manager: Any, target: Any) -> None:
     from qiskit.passmanager import ConditionalController
     from qiskit.transpiler.passes import ConstrainedReschedule
 
-    pass_manager.append(ConstrainedReschedule(target=target))
-    if pulse_alignment == acquire_alignment:
-        return
+    from qbalance.transpile._dd_padding import RepairScheduledOverlaps
 
-    def misaligned_acquisition(properties: Any) -> bool:
-        return any(
-            node.name in {"measure", "reset"} and start % acquire_alignment
-            for node, start in properties["node_start_time"].items()
+    pass_manager.append(ConstrainedReschedule(target=target))
+    if pulse_alignment != acquire_alignment:
+
+        def misaligned_acquisition(properties: Any) -> bool:
+            return any(
+                node.name in {"measure", "reset"} and start % acquire_alignment
+                for node, start in properties["node_start_time"].items()
+            )
+
+        # Some Qiskit versions use pulse alignment for acquisition operations.
+        # Use a grid satisfying both constraints only when acquisition stays off-grid.
+        common_alignment = lcm(pulse_alignment, acquire_alignment)
+        strict = ConstrainedReschedule(
+            acquire_alignment=common_alignment,
+            pulse_alignment=common_alignment,
+            target=target,
+        )
+        strict.acquire_align = strict.pulse_align = common_alignment
+        pass_manager.append(
+            ConditionalController(strict, condition=misaligned_acquisition)
         )
 
-    # Some Qiskit versions use pulse alignment for acquisition operations.
-    # Use a grid satisfying both constraints only when acquisition stays off-grid.
-    common_alignment = lcm(pulse_alignment, acquire_alignment)
-    strict = ConstrainedReschedule(
-        acquire_alignment=common_alignment,
-        pulse_alignment=common_alignment,
-        target=target,
-    )
-    strict.acquire_align = strict.pulse_align = common_alignment
-    pass_manager.append(ConditionalController(strict, condition=misaligned_acquisition))
+    pass_manager.append(RepairScheduledOverlaps(target))
 
 
 def build_timing_pass_manager(target: Any) -> Any:
@@ -535,8 +619,13 @@ def build_dd_pass_manager(backend: Any, sequence: str = "XY4") -> Any:
         if qubits == []:
             raise QBalanceError("No target qubit can schedule the DD sequence")
         padding_options = {} if qubits is None else {"qubits": qubits}
+        pad = PadDynamicalDecoupling
+        if getattr(target, "pulse_alignment", 1) > 1:
+            from qbalance.transpile._dd_padding import PadAlignedDynamicalDecoupling
+
+            pad = PadAlignedDynamicalDecoupling
         dd_pass = _make_pass(
-            PadDynamicalDecoupling,
+            pad,
             target,
             dd_seq,
             target=target,
@@ -566,7 +655,11 @@ def run_dd_pass_manager(
     def observe_padding(**kwargs: Any) -> None:
         nonlocal before, applied
         pass_name = type(kwargs.get("pass_")).__name__
-        if pass_name not in {"ALAPScheduleAnalysis", "PadDynamicalDecoupling"}:
+        if pass_name not in {
+            "ALAPScheduleAnalysis",
+            "PadDynamicalDecoupling",
+            "PadAlignedDynamicalDecoupling",
+        }:
             return
 
         # Compare around the padding pass, after any basis translation that
