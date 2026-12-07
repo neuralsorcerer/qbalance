@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from io import BufferedRandom, BytesIO
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, cast
 
@@ -17,15 +19,20 @@ import numpy as np
 from qbalance.errors import OptionalDependencyError
 from qbalance.logging import get_logger
 from qbalance.utils import (
+    _circuit_schedule,
     dump_json,
     linked_path_targets,
     load_json,
     replacing_directory,
+    restore_circuit_schedule,
+    stable_hash_bytes,
     stable_hash_str,
     validate_flag,
 )
 
 log = get_logger(__name__)
+
+_SCHEDULED_INDEX_VERSION = 2
 
 
 @dataclass
@@ -37,6 +44,7 @@ class CircuitRecord:
         artifact: Relative artifact filename under the dataset root.
         format: Serialization format, currently ``"qpy"`` or ``"qasm"``.
         metadata: Free-form JSON-serializable metadata for this record.
+        schedule: Optional timing information recorded separately from QPY.
 
     Returns:
         A populated dataclass instance.
@@ -54,6 +62,21 @@ class CircuitRecord:
     artifact: str
     format: str  # "qpy" | "qasm"
     metadata: Dict[str, Any] = field(default_factory=dict)
+    schedule: dict[str, Any] | None = field(default=None, repr=False)
+
+
+def _index_payload(records: Iterable[CircuitRecord]) -> dict[str, Any]:
+    """Build the index for the supplied records, including saved schedules."""
+    entries = []
+    version = 1
+    for record in records:
+        entry = asdict(record)
+        if record.schedule is None:
+            entry.pop("schedule")
+        else:
+            version = _SCHEDULED_INDEX_VERSION
+        entries.append(entry)
+    return {"version": version, "records": entries}
 
 
 @dataclass
@@ -95,6 +118,7 @@ class CircuitDataset:
         """Deserialize every record's circuit, in dataset order.
 
         A QPY artifact holding several circuits contributes its first one.
+        Timing information in the index is restored after deserialization.
 
         Returns:
             One circuit per record.
@@ -124,10 +148,21 @@ class CircuitDataset:
             # loader can hit names the offending record.
             try:
                 if rec.format == "qpy":
-                    with path.open("rb") as f:
-                        loaded = qpy.load(f)
+                    expected_digest = (rec.schedule or {}).get("qpy_sha256")
+                    if expected_digest is None:
+                        with path.open("rb") as f:
+                            loaded = qpy.load(f)
+                    else:
+                        # Check and load one snapshot. An in-place rewrite can
+                        # change an open file between hashing and decoding.
+                        payload = path.read_bytes()
+                        if stable_hash_bytes(payload) != expected_digest:
+                            raise ValueError("QPY file does not match its schedule")
+                        loaded = qpy.load(BytesIO(payload))
                 else:
                     loaded = [QuantumCircuit.from_qasm_file(str(path))]
+                if loaded and rec.schedule is not None:
+                    restore_circuit_schedule(loaded[0], rec.schedule)
             except Exception as e:
                 raise ValueError(
                     f"Record at index {index} ({rec.name!r}) has an unreadable "
@@ -380,6 +415,17 @@ def save_dataset(
         TypeError: If an entry in ``circuits`` is not a single circuit.
         OptionalDependencyError: If qiskit is not installed.
     """
+    return _save_dataset(dataset_dir, circuits, metadata, overwrite=overwrite)
+
+
+def _save_dataset(
+    dataset_dir: Path,
+    circuits: Sequence[Any],
+    metadata: Optional[Sequence[Dict[str, Any]]] = None,
+    *,
+    overwrite: bool,
+    require_directory: bool = False,
+) -> CircuitDataset:
     overwrite = validate_flag("overwrite", overwrite)
     dataset_dir = Path(dataset_dir)
     # is_symlink() catches a dangling link, which exists() reports as absent.
@@ -397,7 +443,9 @@ def save_dataset(
 
     # Assembled beside dataset_dir and swapped in at the end, so a failure
     # leaves no partial dataset and keeps an existing one intact.
-    with replacing_directory(dataset_dir, overwrite=overwrite) as tmp_dir:
+    with replacing_directory(
+        dataset_dir, overwrite=overwrite, require_directory=require_directory
+    ) as tmp_dir:
         records: List[CircuitRecord] = []
         used_names: set[str] = set()
         used_artifacts: set[str] = set()
@@ -416,23 +464,27 @@ def save_dataset(
             artifact = _build_unique_artifact(safe_stem, used_artifacts)
             used_artifacts.add(artifact.casefold())
             out = tmp_dir / artifact
-            with out.open("wb") as f:
+            schedule = _circuit_schedule(qc)
+            with out.open("w+b" if schedule is not None else "wb") as f:
                 # A record represents exactly one circuit. Let QPY reject an
                 # accidental nested collection instead of writing an ensemble.
                 qpy.dump([qc], f)
+                if schedule is not None:
+                    f.seek(0)
+                    schedule["qpy_sha256"] = hashlib.file_digest(
+                        cast(BufferedRandom, f), "sha256"
+                    ).hexdigest()
             records.append(
                 CircuitRecord(
                     name=name,
                     artifact=artifact,
                     format="qpy",
                     metadata=record_metadata,
+                    schedule=schedule,
                 )
             )
 
-        dump_json(
-            tmp_dir / DATASET_INDEX,
-            {"version": 1, "records": [r.__dict__ for r in records]},
-        )
+        dump_json(tmp_dir / DATASET_INDEX, _index_payload(records))
 
     return CircuitDataset(dataset_dir, records)
 
@@ -443,7 +495,8 @@ def load_dataset(dataset_dir: Path) -> CircuitDataset:
     The index is validated in full before anything is deserialized: every
     record needs a unique non-empty ``name``, a unique ``artifact`` that is
     a plain file name present in the directory, a ``format`` of ``"qpy"``
-    or ``"qasm"``, and ``metadata`` that is an object or ``null``.
+    or ``"qasm"``, and ``metadata`` and ``schedule`` that are objects or
+    ``null`` if supplied.
 
     Args:
         dataset_dir: Directory holding ``qbalance_dataset.json``.
@@ -513,6 +566,14 @@ def load_dataset(dataset_dir: Path) -> CircuitDataset:
         if not isinstance(metadata, dict):
             raise ValueError(f"Record at index {i} has non-object metadata.")
 
+        schedule = (
+            raw_record.get("schedule")
+            if idx.get("version") == _SCHEDULED_INDEX_VERSION
+            else None
+        )
+        if schedule is not None and not isinstance(schedule, dict):
+            raise ValueError(f"Record at index {i} has non-object schedule.")
+
         artifact_path = dataset_dir / artifact
         if not artifact_path.exists():
             raise ValueError(
@@ -529,6 +590,7 @@ def load_dataset(dataset_dir: Path) -> CircuitDataset:
                 artifact=artifact,
                 format=fmt,
                 metadata=metadata,
+                schedule=schedule,
             )
         )
 

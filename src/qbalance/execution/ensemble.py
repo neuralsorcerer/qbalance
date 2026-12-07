@@ -141,7 +141,8 @@ def run_ensemble(
     ``j``-th folded sample (starting at 1) runs instance ``i`` with seed
     ``seed + j * len(instances) + i``. Simulator seeds wrap modulo ``2**63``.
     A factor that realizes 1 reuses the unfolded runs. The fit uses the
-    realized factors.
+    realized factors. The factors and degree are checked before any folded
+    circuit runs, so an invalid ZNE configuration keeps the raw counts.
 
     Args:
         backend: Backend to run on.
@@ -205,12 +206,18 @@ def run_ensemble(
             )
         except Exception as e:
             result.mthree_error = error_message(e)
-    if zne_factors:
+    if len(zne_factors):
         try:
+            degree = validate_integral("degree", zne_degree, non_negative=True)
+            requested = tuple(zne_factors)
+            realized = [float(realized_fold_factor(factor)) for factor in requested]
+            if len(realized) <= degree:
+                raise ValueError("not enough points for requested polynomial degree")
+            if len(set(realized)) <= degree:
+                raise ValueError("not enough distinct realized factors for the degree")
             counts_per_factor = []
             seed_offset = 0
-            for factor in zne_factors:
-                realized_factor = realized_fold_factor(factor)
+            for factor, realized_factor in zip(requested, realized):
                 if realized_factor == 1:
                     # Unfolded: the very runs (circuits, shares and seeds)
                     # already made above.
@@ -234,9 +241,8 @@ def run_ensemble(
                         apply_measurement_untwirl_counts(folded_raw, flip_map)
                     )
                 counts_per_factor.append(merge_counts(folded_counts))
-            realized = [float(realized_fold_factor(f)) for f in zne_factors]
             result.zne_realized_factors = realized
-            fit_kwargs: dict[str, Any] = {"degree": zne_degree}
+            fit_kwargs: dict[str, Any] = {"degree": degree}
             if result.parity_clbits is not None:
                 fit_kwargs["clbits"] = result.parity_clbits
             result.zne_probs = zne_extrapolate_counts(

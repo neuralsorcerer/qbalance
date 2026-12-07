@@ -213,7 +213,7 @@ def test_cutting_and_workload_and_matrix_and_cli(monkeypatch, tmp_path):
             return 1
 
     monkeypatch.setattr(
-        cli, "save_dataset", lambda out, circuits, overwrite=False: Saved(out)
+        cli, "_save_dataset", lambda out, circuits, **kwargs: Saved(out)
     )
     monkeypatch.setattr(cli, "run_matrix", lambda *a, **k: tmp_path / "mx.json")
     monkeypatch.setattr(cli, "list_plugins", lambda: {"g": ["x"]})
@@ -1734,7 +1734,9 @@ def test_adjust_threads_the_backend_spec_into_the_compile_cache_key(
 
     fingerprint = wl._calibration_fingerprint(resolve_backend("fake:generic:5"))
     assert seen
-    assert set(seen) == {f"fake:generic:5|cal={fingerprint}"}
+    assert set(seen) == {
+        f"fake:generic:5|cal={fingerprint}|plugins={wl._transpiler_plugin_fingerprint()}"
+    }
 
 
 def test_a_recalibrated_backend_does_not_reuse_stale_compiles(monkeypatch, tmp_path):

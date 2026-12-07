@@ -188,6 +188,13 @@ def load_strategy_specs(path: Path | str) -> list[StrategySpec]:
 
     Duplicate strategies are removed while preserving first-seen order.
     """
+    return _load_strategy_specs(path, keep_explicit_repeats=False)
+
+
+def _load_strategy_specs(
+    path: Path | str, *, keep_explicit_repeats: bool
+) -> list[StrategySpec]:
+    """Allow a benchmark list to request the same strategy more than once."""
     import json
 
     source = Path(path)
@@ -198,7 +205,13 @@ def load_strategy_specs(path: Path | str) -> list[StrategySpec]:
     except OSError as exc:
         raise ValueError(f"Could not read strategy JSON from {source}: {exc}") from exc
 
-    return coerce_strategy_specs(_strategy_items_from_payload(payload))
+    explicit_list = isinstance(payload, list) or (
+        isinstance(payload, Mapping) and "strategies" in payload
+    )
+    return coerce_strategy_specs(
+        _strategy_items_from_payload(payload),
+        deduplicate=not (keep_explicit_repeats and explicit_list),
+    )
 
 
 def _strategy_items_from_payload(payload: Any) -> Iterable[Any]:

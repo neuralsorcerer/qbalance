@@ -82,7 +82,7 @@ Options:
 
 - `--backend, -b TEXT`: repeatable backend spec.
 - `--out, -o PATH`: output matrix JSON path. The command can replace an existing output file after all trials finish. It rejects paths belonging to the source dataset index or circuit artifacts.
-- `--strategies PATH`: strategy JSON file. If omitted, the matrix runs five built-in strategies: optimization level 1 with SABRE routing, and at optimization level 2 with SABRE routing the noise-aware layout, Pauli twirling (8 instances), dynamical decoupling (`XY4`), and measurement twirling (8 instances).
+- `--strategies PATH`: strategy JSON file. Repeated entries in an explicit strategy list get separate trials in order. When reusing a saved result file, each distinct strategy gets one trial per circuit and backend. If omitted, the matrix runs five built-in strategies: optimization level 1 with SABRE routing, and at optimization level 2 with SABRE routing the noise-aware layout, Pauli twirling (8 instances), dynamical decoupling (`XY4`), and measurement twirling (8 instances).
 - `--execute`: execute compiled circuits and include counts/shot data.
 - `--shots INTEGER`: execution shots; must be a positive integer.
 - `--seed INTEGER`: non-negative simulator seed; twirl instance `i` runs with `seed + i`.

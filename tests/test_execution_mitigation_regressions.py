@@ -171,6 +171,66 @@ def test_static_indexed_store_overwrites_only_the_addressed_measurement():
         fold_global(circuit, 3)
 
 
+@pytest.mark.parametrize(
+    "expression, expected", [("literal", "111"), ("nested", "011")]
+)
+def test_static_indexed_store_reads_only_the_addressed_bit(expression, expected):
+    pytest.importorskip("mthree")
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr, types
+
+    circuit = QuantumCircuit(1, 3)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    circuit.store(circuit.clbits[1], True)
+    value = expr.index(circuit.cregs[0], 1)
+    if expression == "nested":
+        value = expr.equal(expr.cast(expr.logic_not(value), types.Uint(2)), 1)
+    circuit.store(circuit.clbits[2], value)
+
+    result = run_ensemble(
+        aer.AerSimulator(),
+        [circuit],
+        {},
+        shots=8,
+        seed=0,
+        mthree=True,
+        zne_factors=(1, 3),
+    )
+    assert result.counts == {expected: 8}
+    assert result.parity_clbits == (0,)
+    assert result.mthree_error is None
+    assert result.mthree_probs == {expected: 1.0}
+    assert result.zne_error is None
+    assert result.zne_probs == {expected: 1.0}
+
+
+def test_static_indexed_readout_feedforward_is_still_detected():
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    circuit = QuantumCircuit(1, 2)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    circuit.store(circuit.clbits[1], expr.index(circuit.cregs[0], 0))
+    result = run_ensemble(
+        aer.AerSimulator(),
+        [circuit],
+        {},
+        shots=8,
+        seed=0,
+        mthree=True,
+        zne_factors=(1, 3),
+    )
+    assert result.counts == {"11": 8}
+    assert result.mthree_probs is None
+    assert "measurement feedback" in result.mthree_error
+    assert result.zne_probs is None
+    assert "all measurements are terminal" in result.zne_error
+
+
 def test_mthree_calibrates_the_active_generic_simulator_readout_model():
     pytest.importorskip("mthree")
     pytest.importorskip("qiskit_aer")
@@ -260,6 +320,7 @@ def test_workload_parity_ignores_stored_nonmeasurement_bits(tmp_path):
     stored = ClassicalRegister(1, "s")
     circuit = QuantumCircuit(qubits, measured, stored, name="stored_output")
     circuit.store(stored[0], True)
+    circuit.x(0)
     circuit.measure(0, measured[0])
     dataset = save_dataset(tmp_path / "dataset", [circuit])
 
@@ -275,7 +336,7 @@ def test_workload_parity_ignores_stored_nonmeasurement_bits(tmp_path):
     )
     metrics = result.evaluation_history["stored_output"][0].metrics
     for key in ("raw_parity_expval", "mitigated_parity_expval", "zne_parity_expval"):
-        assert metrics[key] == 1.0
+        assert metrics[key] == -1.0
 
 
 def test_measured_output_slots_follow_control_flow_bit_mapping():
@@ -343,6 +404,39 @@ def test_zero_trip_loop_cannot_measure_or_overwrite_readout_slots():
         unmeasured.measure(0, 0)
     with pytest.raises(ValueError, match="has no measurements"):
         run_counts(object(), unmeasured, shots=4)
+
+
+@pytest.mark.parametrize("iterations", [0, 1])
+def test_loop_after_measurement_only_blocks_mitigation_if_reachable(iterations):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    from qbalance.transpile.suppression import apply_measurement_twirling
+
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    with circuit.for_loop(range(iterations)):
+        circuit.x(0)
+    twirled, flips = apply_measurement_twirling(circuit, seed=0)
+
+    result = run_ensemble(
+        aer.AerSimulator(),
+        [twirled],
+        {"measurement_flip_map": flips},
+        shots=8,
+        seed=0,
+        zne_factors=(1, 3),
+    )
+    assert result.counts == {"1": 8}
+    if iterations == 0:
+        assert flips == {0: 1}
+        assert result.zne_error is None
+        assert result.zne_probs == {"1": 1.0}
+    else:
+        assert flips == {}
+        assert result.zne_probs is None
+        assert "all measurements are terminal" in result.zne_error
 
 
 def test_optional_control_flow_store_preserves_possible_readout():
@@ -504,6 +598,55 @@ def test_zne_fold_reuses_the_same_classical_variable_declaration():
     ]
 
 
+def test_zne_keeps_leading_native_initialization_outside_the_fold():
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    from qbalance import StrategySpec
+    from qbalance.transpile.pipeline import compile_ensemble
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.initialize("1", [1])
+    circuit.x(1)
+    circuit.measure([0, 1], [0, 1])
+    backend = aer.AerSimulator()
+    instances, metrics = compile_ensemble(
+        circuit, backend, StrategySpec(optimization_level=0, zne=True)
+    )
+    assert instances[0].count_ops()["initialize"] == 1
+
+    folded = fold_global(instances[0], 3)
+    assert folded.data[0].operation.name == "initialize"
+    assert folded.count_ops() == {"initialize": 1, "x": 6, "measure": 2}
+
+    result = run_ensemble(
+        backend, instances, metrics, shots=8, seed=0, zne_factors=(1, 3)
+    )
+    assert result.counts == {"01": 8}
+    assert result.zne_error is None
+    assert result.zne_probs == {"01": 1.0}
+
+
+@pytest.mark.parametrize("earlier_activity", ["gate", "delay"])
+def test_zne_refuses_initialization_that_resets_an_already_used_wire(earlier_activity):
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.exceptions import CircuitError
+
+    circuit = QuantumCircuit(2, 2)
+    if earlier_activity == "gate":
+        circuit.h(0)
+    else:
+        circuit.delay(10, 0)
+    circuit.initialize("10", [0, 1])
+    circuit.measure([0, 1], [0, 1])
+
+    with pytest.raises(
+        CircuitError, match="Global folding cannot invert an Initialize"
+    ):
+        fold_global(circuit, 3)
+
+
 def test_zne_reverses_parameterized_static_loop_iterations():
     aer = pytest.importorskip("qiskit_aer")
     from qiskit import QuantumCircuit
@@ -590,6 +733,90 @@ def test_zne_rejects_an_unrepresentable_overhead_without_a_warning(count):
     factors = [10**12 + 2 * i + 1 for i in range(count)]
     with pytest.raises(ValueError, match="numerical range"):
         zne_sampling_overhead(factors, degree=count - 1)
+
+
+@pytest.mark.parametrize(
+    "factors, degree, reason",
+    [
+        ((1.0, 3.0, float("nan")), 1, "scale must be"),
+        ((1.0, 2.0, 3.0), 2, "distinct"),
+        ((1.0, 3.0, 5.0), True, "degree must be"),
+    ],
+    ids=["invalid-late-factor", "duplicate-realized-scales", "invalid-degree"],
+)
+def test_invalid_zne_plan_runs_only_the_unfolded_circuit(
+    monkeypatch, factors, degree, reason
+):
+    from qiskit import QuantumCircuit
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    simulator = BasicSimulator()
+    original_run = simulator.run
+    submissions = []
+
+    def track_run(circuit, **kwargs):
+        submissions.append(circuit.count_ops()["x"])
+        return original_run(circuit, **kwargs)
+
+    monkeypatch.setattr(simulator, "run", track_run)
+    outcome = run_ensemble(
+        simulator,
+        [circuit],
+        {},
+        shots=8,
+        seed=1,
+        zne_factors=factors,
+        zne_degree=degree,
+    )
+
+    assert submissions == [1]
+    assert outcome.counts == {"1": 8}
+    assert outcome.zne_realized_factors is None
+    assert outcome.zne_probs is None
+    assert reason in outcome.zne_error
+
+
+def test_zne_accepts_a_numpy_sequence_of_factors():
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    outcome = run_ensemble(
+        aer.AerSimulator(),
+        [circuit],
+        {},
+        shots=8,
+        seed=1,
+        zne_factors=np.array([1.0, 3.0]),
+    )
+
+    assert outcome.zne_realized_factors == [1.0, 3.0]
+    assert outcome.zne_probs == {"1": 1.0}
+    assert outcome.zne_error is None
+
+
+def test_zne_rebases_inverse_gates_on_basic_simulator(caplog):
+    from qiskit import QuantumCircuit
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.csx(0, 1)
+    circuit.csx(0, 1)
+    circuit.measure(range(2), range(2))
+    outcome = run_ensemble(
+        BasicSimulator(), [circuit], {}, shots=8, seed=1, zne_factors=(1.0, 3.0)
+    )
+
+    assert outcome.counts == {"11": 8}
+    assert outcome.zne_error is None
+    assert outcome.zne_probs == {"11": 1.0}
+    assert "Could not rebase" not in caplog.text
 
 
 @pytest.mark.parametrize("invalid", [True, 1.5])

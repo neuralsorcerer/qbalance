@@ -200,6 +200,37 @@ def test_unrepresentable_distribution_areas_do_not_prevent_workload_save(
     assert workload.load_balanced_workload(output).summary() == result.summary()
 
 
+@pytest.mark.parametrize(
+    ("selected_parities", "expected"),
+    [([-1], "mean=n/a improved=1/1"), ([-1, 1], "mean=0 improved=1/2")],
+)
+def test_summary_counts_comparable_out_of_range_deltas(
+    tmp_path, selected_parities, expected
+):
+    names = [f"trial{index}" for index in range(len(selected_parities))]
+    dataset = save_dataset(
+        tmp_path / "dataset", [QuantumCircuit(1, name=name) for name in names]
+    )
+    result = workload.BalancedWorkload(
+        dataset,
+        "fake:generic:2",
+        {
+            name: Strategy(StrategySpec(), {"raw_parity_expval": selected})
+            for name, selected in zip(names, selected_parities)
+        },
+        baseline_metrics={
+            name: {"raw_parity_expval": -selected}
+            for name, selected in zip(names, selected_parities)
+        },
+        objective=Objective({"raw_parity_expval": 1e308}),
+    )
+    assert all(
+        item["objective_delta"] is None
+        for item in result.selection_diagnostics().values()
+    )
+    assert f"objective deltas: {expected} unchanged=0/{len(names)}" in result.summary()
+
+
 def test_workload_reports_keep_distinct_large_integer_metrics(measured_workload):
     base = 2**53
     result = workload.BalancedWorkload(
@@ -218,6 +249,38 @@ def test_workload_reports_keep_distinct_large_integer_metrics(measured_workload)
         "delta": -1.0,
         "relative_delta": -1 / (base + 1),
     }
+
+
+def test_workload_reports_treat_masked_scalar_metrics_as_missing(
+    measured_workload, tmp_path
+):
+    result = workload.BalancedWorkload(
+        measured_workload.dataset,
+        "fake:generic:2",
+        {
+            "trial": Strategy(
+                StrategySpec(),
+                {"depth": np.ma.array(7, mask=True), "generic_scalar": np.array(2)},
+            )
+        },
+        baseline_metrics={"trial": {"depth": 10}},
+    )
+
+    report = result.selection_diagnostics()["trial"]
+    assert report["selected_objective_score"] is None
+    assert report["metric_deltas"]["depth"] == {
+        "baseline": 10.0,
+        "selected": None,
+        "delta": None,
+        "relative_delta": None,
+    }
+    assert "dist[depth]: n/a (no comparable samples)" in result.summary()
+    output = tmp_path / "results"
+    result.save(output)
+    reloaded = workload.load_balanced_workload(output)
+    metrics = reloaded.selections["trial"].metrics
+    assert metrics == {"depth": None, "generic_scalar": 2}
+    assert reloaded.selection_diagnostics()["trial"] == report
 
 
 def test_adjust_warns_for_terms_unused_by_feasible_candidates(

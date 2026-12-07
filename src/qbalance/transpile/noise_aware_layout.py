@@ -8,8 +8,20 @@ from __future__ import annotations
 
 from collections import Counter
 from functools import lru_cache
+from itertools import combinations
 from math import expm1, log1p
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 import numpy as np
 
@@ -470,6 +482,55 @@ def _usable_adjacency(
     return usable if any(usable) else adjacency
 
 
+def target_without_broken_couplers(backend: Any) -> Any:
+    """Return a compiler-only Target without broken edges when some remain usable."""
+    from qiskit.transpiler import Target
+
+    target = _backend_target(backend)
+    if type(target) is not Target or target.num_qubits is None:
+        return None
+    adjacency = _coupling_adjacency(backend, target.num_qubits)
+    if adjacency is None:
+        return None
+    errors = _edge_errors(backend, adjacency)
+    usable = _usable_adjacency(adjacency, errors)
+    removed = {
+        (a, b)
+        for a, (original, remaining) in enumerate(zip(adjacency, usable, strict=True))
+        for b in original - remaining
+    }
+    if not removed:
+        return None
+
+    filtered = Target(
+        description=target.description,
+        num_qubits=target.num_qubits,
+        dt=target.dt,
+        granularity=target.granularity,
+        min_length=target.min_length,
+        pulse_alignment=target.pulse_alignment,
+        acquire_alignment=target.acquire_alignment,
+        qubit_properties=target.qubit_properties,
+        concurrent_measurements=target.concurrent_measurements,
+    )
+    for name in target.operation_names:
+        operation = target.operation_from_name(name)
+        if isinstance(operation, type):
+            filtered.add_instruction(operation, name=name)
+            continue
+        properties = dict(target[name])
+        if operation.num_qubits == 2:
+            properties = {
+                qubits: data
+                for qubits, data in properties.items()
+                if qubits not in removed
+            }
+            if not properties:
+                continue
+        filtered.add_instruction(operation, properties, name=name)
+    return filtered
+
+
 def _repeated_weights(
     weights: Dict[Tuple[int, int], float], times: int
 ) -> Dict[Tuple[int, int], float]:
@@ -559,13 +620,17 @@ def _logical_interactions(
     return deg, weights
 
 
-def _logical_measurements(circuit: Any, logical: Callable[[Any], int]) -> set[int]:
-    """Find measured logical qubits, mapping child blocks into the parent."""
-    measured: set[int] = set()
+def _local_operations(
+    circuit: Any, logical: Callable[[Any], int], names: dict[str, np.ndarray]
+) -> Iterator[tuple[str, int]]:
+    """Find operations with local support, mapping blocks into the parent."""
+    # Qiskit still translates the body of a static loop that never executes.
     for entry in circuit.data:
         instruction, qargs, _ = instruction_parts(entry)
-        if getattr(instruction, "name", "") == "measure":
-            measured.update(logical(qubit) for qubit in qargs)
+        name = getattr(instruction, "name", "")
+        if name in names:
+            for qubit in qargs:
+                yield name, logical(qubit)
         blocks = getattr(instruction, "blocks", None)
         if blocks:
             outer = tuple(logical(qubit) for qubit in qargs)
@@ -576,27 +641,85 @@ def _logical_measurements(circuit: Any, logical: Callable[[Any], int]) -> set[in
                 ) -> int:
                     return outer[bit_index(block, qubit)]
 
-                measured.update(_logical_measurements(block, block_logical))
-    return measured
+                yield from _local_operations(block, block_logical, names)
 
 
-def _readout_eligibility(
+def _qubit_eligibility(
     target: Any, circuit: Any, num_physical: int
 ) -> dict[int, np.ndarray]:
-    """Restrict measured qubits when only part of a target supports readout."""
+    """Restrict measurements and native resets to suitable physical qubits."""
     supports = getattr(target, "instruction_supported", None)
     if not callable(supports):
         return {}
-    readout = np.asarray(
-        [supports(operation_name="measure", qargs=(q,)) for q in range(num_physical)],
-        dtype=bool,
-    )
-    if readout.all():
+    masks = {}
+    for name in ("measure", "reset"):
+        supported = np.asarray(
+            [supports(operation_name=name, qargs=(q,)) for q in range(num_physical)],
+            dtype=bool,
+        )
+        # A wholly absent reset may be translated by a backend plugin.
+        if not supported.all() and (name == "measure" or supported.any()):
+            masks[name] = supported
+    if not masks:
         return {}
-    return {
-        q: readout
-        for q in _logical_measurements(circuit, lambda bit: bit_index(circuit, bit))
-    }
+
+    eligible: dict[int, np.ndarray] = {}
+    for name, qubit in _local_operations(
+        circuit, lambda bit: bit_index(circuit, bit), masks
+    ):
+        previous = eligible.get(qubit)
+        allowed = masks[name]
+        eligible[qubit] = allowed if previous is None else previous & allowed
+    return eligible
+
+
+def _placement_reservations(
+    order: list[int], eligible: dict[int, np.ndarray]
+) -> list[list[tuple[np.ndarray, int]]]:
+    """Reserve enough distinct physical qubits for subsequent placements."""
+    groups = {q: mask.tobytes() for q, mask in eligible.items()}
+    masks = {groups[q]: mask for q, mask in eligible.items()}
+    pending = Counter(groups.values())
+    reservations: list[list[tuple[np.ndarray, int]]] = []
+    for q in order:
+        group = groups.get(q)
+        if group is None and reservations:
+            reservations.append(reservations[-1])
+            continue
+        if group is not None:
+            pending[group] -= 1
+            if pending[group] == 0:
+                del pending[group]
+
+        # There are at most three restricted groups: readout, reset, or both.
+        # In every combination, the union must fit all of its logical qubits.
+        reservations.append(
+            [
+                (
+                    np.logical_or.reduce([masks[key] for key in chosen]),
+                    sum(pending[key] for key in chosen),
+                )
+                for size in range(1, len(pending) + 1)
+                for chosen in combinations(pending, size)
+            ]
+        )
+    return reservations
+
+
+def _available_placements(
+    available: np.ndarray,
+    allowed: np.ndarray | None,
+    reservations: list[tuple[np.ndarray, int]],
+) -> np.ndarray:
+    """Find eligible choices while preserving later qubits' reservations."""
+    choices = available if allowed is None else available & allowed
+    for reserved, needed in reservations:
+        capacity = np.count_nonzero(available & reserved)
+        if capacity < needed:
+            return np.zeros_like(available)
+        if capacity == needed:
+            choices = choices & ~reserved
+    return choices
 
 
 def _placement_order(
@@ -738,6 +861,7 @@ def _connected_placement(
         partners[a].append((b, weight))
         partners[b].append((a, weight))
     order = _placement_order(n, deg, weights, eligible)
+    reservations = _placement_reservations(order, eligible)
 
     def local_score(p: int) -> float:
         incident = sorted(
@@ -748,36 +872,25 @@ def _connected_placement(
     starts = sorted(range(size), key=lambda p: (local_score(p), p))
     best: Optional[Tuple[float, List[int]]] = None
     reachable_layouts = 0
-    readout_mask = next(iter(eligible.values()), np.zeros(size, dtype=bool))
-    readout_count = int(np.count_nonzero(readout_mask))
-    first_is_measured = order[0] in eligible
+    first_choices = _available_placements(
+        np.ones(size, dtype=bool), eligible.get(order[0]), reservations[0]
+    )
     for start in starts:
-        if first_is_measured and not readout_mask[start]:
-            continue
-        if (
-            not first_is_measured
-            and readout_mask[start]
-            and readout_count == len(eligible)
-        ):
+        if not first_choices[start]:
             continue
         placement = {order[0]: start}
         is_free = np.ones(size, dtype=bool)
         is_free[start] = False
         total = float(node_error[start])
-        remaining_measurements = len(eligible) - first_is_measured
-        for logical in order[1:]:
+        for index, logical in enumerate(order[1:], start=1):
             placed_partners = [
                 (placement[k], w) for k, w in partners[logical] if k in placement
             ]
-            allowed = eligible.get(logical)
-            if (
-                allowed is None
-                and remaining_measurements
-                and np.count_nonzero(is_free & readout_mask) == remaining_measurements
-            ):
-                # Leave enough readout-capable qubits for the remaining measurements.
-                allowed = ~readout_mask
-            free = np.flatnonzero(is_free if allowed is None else is_free & allowed)
+            free = np.flatnonzero(
+                _available_placements(
+                    is_free, eligible.get(logical), reservations[index]
+                )
+            )
             if free.size == 0:
                 break
             # Routing hops decide first, so the error cost -- the expensive
@@ -804,7 +917,6 @@ def _connected_placement(
             placement[logical] = candidate
             is_free[candidate] = False
             total += candidate_cost
-            remaining_measurements -= logical in eligible
         if len(placement) != n:
             continue
         total += direction_penalty(placement)
@@ -824,11 +936,11 @@ def _uncoupled_placement(
         range(len(deg)), key=lambda q: (q not in eligible, -deg[q], q)
     )
     physical_order = np.argsort(-qualities, kind="stable")
+    reservations = _placement_reservations(logical_order, eligible)
     available = np.ones(len(qualities), dtype=bool)
     placement = [0] * len(deg)
-    for logical in logical_order:
-        allowed = eligible.get(logical)
-        mask = available if allowed is None else available & allowed
+    for logical, reserved in zip(logical_order, reservations, strict=True):
+        mask = _available_placements(available, eligible.get(logical), reserved)
         choices = physical_order[mask[physical_order]]
         if not choices.size:
             return None
@@ -854,6 +966,8 @@ def noise_aware_initial_layout(backend: Any, circuit: Any) -> Optional[Any]:
     errors let it land on broken couplers.  Without a coupling map the
     best-scoring qubits are assigned to the busiest logical qubits. A
     measured logical qubit requires a physical qubit that supports readout.
+    When native reset is available on only part of a target, reset operations
+    are placed on that part.
 
     Args:
         backend: Backend (or backend-like handle) providing calibration data.
@@ -905,7 +1019,7 @@ def noise_aware_initial_layout(backend: Any, circuit: Any) -> Optional[Any]:
     # quality higher is better: readout fidelity first, coherence a tie-breaker
     qualities = (1.0 - ro) + _COHERENCE_WEIGHT * (t1 + t2)
 
-    eligible = _readout_eligibility(_backend_target(backend), circuit, phys_n)
+    eligible = _qubit_eligibility(_backend_target(backend), circuit, phys_n)
     adjacency = _coupling_adjacency(backend, phys_n) if weights else None
     if adjacency is not None:
         edge_errors = _edge_errors(backend, adjacency)

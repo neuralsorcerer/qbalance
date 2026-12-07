@@ -117,12 +117,12 @@ def _first_unsupported_gate(
     return find(circuit, tuple(range(circuit.num_qubits)))
 
 
-def _pauli_translator(target: Any) -> Any:
+def build_twirl_translator(basis: list[str], target: Any = None) -> Any:
     """Build a target translator with exact equivalences for sparse Pauli bases."""
     from qiskit import QuantumCircuit
     from qiskit.circuit import EquivalenceLibrary
     from qiskit.circuit.equivalence_library import SessionEquivalenceLibrary
-    from qiskit.circuit.library import IGate, YGate, ZGate
+    from qiskit.circuit.library import IGate, XGate, YGate, ZGate
     from qiskit.transpiler import PassManager
     from qiskit.transpiler.passes import BasisTranslator
 
@@ -134,6 +134,11 @@ def _pauli_translator(target: Any) -> Any:
     identity.x(0)
     identity.x(0)
     library.add_equivalence(IGate(), identity)
+    x = QuantumCircuit(1)
+    x.h(0)
+    x.z(0)
+    x.h(0)
+    library.add_equivalence(XGate(), x)
     z = QuantumCircuit(1)
     z.h(0)
     z.x(0)
@@ -143,9 +148,37 @@ def _pauli_translator(target: Any) -> Any:
     y.z(0)
     y.x(0)
     library.add_equivalence(YGate(), y)
-    return PassManager(
-        BasisTranslator(library, sorted(target.operation_names), target=target)
-    )
+    return PassManager(BasisTranslator(library, basis, target=target))
+
+
+def translate_twirled_instances(
+    instances: list[Any], target: Any, *, transform: str
+) -> list[Any]:
+    """Synthesize and verify off-target gates in the given physical circuits."""
+    if not callable(getattr(target, "instruction_supported", None)):
+        return instances
+
+    from qbalance.transpile.noise_aware_layout import _registered_gate_names
+
+    aliases = _registered_gate_names(target)
+    translator = None
+    for index, instance in enumerate(instances):
+        if _first_unsupported_gate(instance, target, aliases) is None:
+            continue
+        if translator is None:
+            translator = build_twirl_translator(sorted(target.operation_names), target)
+        try:
+            translated = translator.run(instance)
+        except Exception as exc:
+            raise QBalanceError(f"Could not translate {transform}: {exc}") from exc
+        unsupported = _first_unsupported_gate(translated, target, aliases)
+        if unsupported is not None:
+            name, qubits = unsupported
+            raise QBalanceError(f"{transform} uses unsupported {name!r} on {qubits}")
+        if getattr(translated, "_layout", None) is None:
+            translated._layout = getattr(instance, "_layout", None)
+        instances[index] = translated
+    return instances
 
 
 def apply_pauli_twirling(
@@ -185,32 +218,7 @@ def apply_pauli_twirling(
 
     out = pauli_twirl_2q_gates(circuit, seed=seed, num_twirls=num_twirls, target=target)
     instances = out if isinstance(out, list) else [out]
-
-    supports = getattr(target, "instruction_supported", None)
-    if callable(supports):
-        from qbalance.transpile.noise_aware_layout import _registered_gate_names
-
-        aliases = _registered_gate_names(target)
-        translator = None
-        for index, instance in enumerate(instances):
-            if _first_unsupported_gate(instance, target, aliases) is None:
-                continue
-            if translator is None:
-                translator = _pauli_translator(target)
-            try:
-                translated = translator.run(instance)
-            except Exception as exc:
-                raise QBalanceError(f"Could not translate Pauli twirl: {exc}") from exc
-            unsupported = _first_unsupported_gate(translated, target, aliases)
-            if unsupported is not None:
-                name, qubits = unsupported
-                raise QBalanceError(
-                    f"Pauli twirl uses unsupported {name!r} on {qubits}"
-                )
-            if getattr(translated, "_layout", None) is None:
-                translated._layout = getattr(instance, "_layout", None)
-            instances[index] = translated
-
+    instances = translate_twirled_instances(instances, target, transform="Pauli twirl")
     for instance in instances:
         _clear_schedule(instance)
     return instances

@@ -5,8 +5,10 @@
 # LICENSE file in the root directory of this source tree.
 
 import json
+import sys
+from importlib.metadata import entry_points
 from math import pi
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -15,6 +17,11 @@ from qiskit.circuit import Parameter
 from qiskit.circuit.library import RXGate, RZGate, SXGate, UnitaryGate, XGate
 from qiskit.providers.fake_provider import GenericBackendV2
 from qiskit.transpiler import CouplingMap, InstructionDurations, Target
+from qiskit.transpiler.preset_passmanagers.builtin_plugins import (
+    BasisTranslatorPassManager,
+    UnitarySynthesisPassManager,
+)
+from stevedore import ExtensionManager
 
 from qbalance.benchmarking import matrix
 from qbalance.dataset import DATASET_INDEX, CircuitDataset, save_dataset
@@ -95,6 +102,56 @@ def test_matrix_resolves_every_backend_before_starting_trials(tmp_path, monkeypa
 
     assert not trials
     assert not (tmp_path / "matrix.json").exists()
+
+
+@pytest.mark.parametrize(
+    "shape, expected",
+    [
+        ("list", [0, 2, 0]),
+        ("strategies", [0, 2, 0]),
+        ("results", [0, 2]),
+        ("selections", [0, 2]),
+    ],
+)
+def test_matrix_cli_preserves_repeats_only_in_explicit_lists(tmp_path, shape, expected):
+    from typer.testing import CliRunner
+
+    from qbalance.cli import app
+
+    circuit = QuantumCircuit(2, name="q")
+    circuit.h(0)
+    circuit.cx(0, 1)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    specs = [{"optimization_level": level} for level in (0, 2, 0)]
+    payloads = {
+        "list": specs,
+        "strategies": {"strategies": specs},
+        "results": {"results": [{"strategy": spec} for spec in specs]},
+        "selections": {
+            "selections": {f"q{i}": {"spec": spec} for i, spec in enumerate(specs)}
+        },
+    }
+    strategy_path = tmp_path / "strategies.json"
+    strategy_path.write_text(json.dumps(payloads[shape]), encoding="utf-8")
+    out = tmp_path / "matrix.json"
+    result = CliRunner().invoke(
+        app,
+        [
+            "matrix",
+            str(dataset.root),
+            "-b",
+            "fake:generic:2",
+            "--strategies",
+            str(strategy_path),
+            "-o",
+            str(out),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output or str(result.exception)
+    rows = json.loads(out.read_bytes())["results"]
+    assert [row["strategy"]["optimization_level"] for row in rows] == expected
+    assert all("compile_error" not in row["metrics"] for row in rows)
 
 
 def test_matrix_checks_the_output_parent_before_starting_trials(tmp_path, monkeypatch):
@@ -521,6 +578,63 @@ def test_backend_stage_plugin_changes_invalidate_workload_cache(
         p["name"] for p in fresh["passes"]
     ]
     assert adjust("shared") == updated
+
+
+def test_transpiler_plugin_upgrade_invalidates_workload_cache(tmp_path, monkeypatch):
+    group = "qiskit.transpiler.translation"
+    name = "qbalance-audit-translator"
+    module_name = "qbalance_audit_translator"
+    circuit = QuantumCircuit(2, 2, name="q")
+    circuit.h(0)
+    circuit.cx(0, 1)
+    circuit.measure([0, 1], [0, 1])
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    backend = GenericBackendV2(2, seed=0)
+    monkeypatch.setattr(backend, "get_translation_stage_plugin", lambda: name, False)
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    work = workload.Workload.from_dataset(dataset).set_target("backend")
+    spec = StrategySpec(optimization_level=1, routing_method="sabre")
+
+    def install(version):
+        site = tmp_path / version
+        dist_info = site / f"qbalance_audit_translator-{version}.dist-info"
+        dist_info.mkdir(parents=True)
+        (dist_info / "METADATA").write_text(
+            f"Name: {name}\nVersion: {version}\n", encoding="utf-8"
+        )
+        (dist_info / "entry_points.txt").write_text(
+            f"[{group}]\n{name} = {module_name}:Translator\n",
+            encoding="utf-8",
+        )
+        return site
+
+    def adjust(site, translator, root):
+        with monkeypatch.context() as scoped:
+            module = ModuleType(module_name)
+            module.Translator = translator
+            scoped.setitem(sys.modules, module_name, module)
+            scoped.syspath_prepend(str(site))
+            scoped.setitem(
+                ExtensionManager.ENTRY_POINT_CACHE,
+                group,
+                list(entry_points(group=group)),
+            )
+            result = work.adjust(
+                strategies=[spec], cache_root=tmp_path / root, profile=True
+            )
+        return result.selections["q"].metrics["pass_profile"]
+
+    old_plugin = install("1.0"), BasisTranslatorPassManager
+    new_plugin = install("2.0"), UnitarySynthesisPassManager
+    original = adjust(*old_plugin, "shared")
+    assert adjust(*old_plugin, "shared") == original
+    first_upgrade = adjust(*new_plugin, "shared")
+    fresh_upgrade = adjust(*new_plugin, "fresh")
+    original_passes = [p["name"] for p in original["passes"]]
+    upgrade_passes = [p["name"] for p in fresh_upgrade["passes"]]
+    assert upgrade_passes != original_passes
+    assert [p["name"] for p in first_upgrade["passes"]] == upgrade_passes
+    assert adjust(*new_plugin, "shared") == first_upgrade
 
 
 def test_workload_passes_the_same_schedule_to_execution_on_cache_hits(

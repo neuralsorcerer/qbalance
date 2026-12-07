@@ -238,9 +238,11 @@ class BanditSearcher:
             raise ValueError("candidates must contain at least one strategy")
 
         z = rng.standard_normal(self._feature_dim)
-        w = self._draw_weights(z)
-
-        features = np.vstack([_featurize(c) for c in candidates])
-        scores = features @ (w / (float(np.max(np.abs(w))) or 1.0))
+        # Scaling a very small score or precision alongside a much larger one
+        # can round it to zero without invalidating the posterior or its ranks.
+        with np.errstate(under="ignore"):
+            w = self._draw_weights(z)
+            features = np.vstack([_featurize(c) for c in candidates])
+            scores = features @ (w / (float(np.max(np.abs(w))) or 1.0))
         best_idx = int(np.argmin(scores))
         return candidates[best_idx]

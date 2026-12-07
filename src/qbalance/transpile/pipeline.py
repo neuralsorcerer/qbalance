@@ -17,6 +17,7 @@ from qbalance.strategies import StrategySpec
 from qbalance.transpile.noise_aware_layout import (
     estimate_circuit_error,
     noise_aware_initial_layout,
+    target_without_broken_couplers,
 )
 from qbalance.transpile.profiling import ProfileReport, make_callback
 from qbalance.transpile.suppression import (
@@ -24,13 +25,14 @@ from qbalance.transpile.suppression import (
     apply_pauli_twirling,
     build_dd_pass_manager,
     build_timing_pass_manager,
+    build_twirl_translator,
     dd_sequence_label,
     resolve_dd_sequence,
     run_dd_pass_manager,
+    translate_twirled_instances,
 )
 from qbalance.utils import (
     backend_display_name,
-    bit_index,
     operation_depth,
     operation_size,
     two_qubit_operation_count,
@@ -228,6 +230,13 @@ def _generate_pm(
                 "qiskit preset pass managers are required (qiskit>=1.0)"
             ) from e
 
+        if initial_layout is not None and spec.layout_method == NOISE_AWARE_LAYOUT:
+            usable_target = target_without_broken_couplers(backend)
+            if usable_target is not None:
+                # Supplying a coupling map beside the original Target does
+                # not constrain routing, which uses the Target's own edges.
+                preset_target["target"] = usable_target
+
         return generate_preset_pass_manager(
             optimization_level=spec.optimization_level,
             **preset_target,
@@ -245,6 +254,52 @@ def _generate_pm(
         backend_display_name(backend),
     )
     return _generate_stage_pm(backend, spec, initial_layout=initial_layout)
+
+
+def _run_compilation(
+    circuit: Any,
+    backend: Any,
+    spec: StrategySpec,
+    initial_layout: Any,
+    profile_report: ProfileReport,
+    run_options: dict[str, Any],
+) -> Any:
+    """Run the preset, enabling its scheduler if Qiskit requires one."""
+    pm = _generate_pm(backend, spec, initial_layout=initial_layout)
+    try:
+        return pm.run(circuit, **run_options)
+    except Exception as exc:
+        message = str(exc)
+        if "is not scheduled" not in message or "ConstrainedReschedule" not in message:
+            raise
+        from qiskit.transpiler.exceptions import TranspilerError
+
+        if not isinstance(exc, TranspilerError):
+            raise
+        # Qiskit's default scheduling stage can request rescheduling for an
+        # explicit delay even though it never assigned instruction times.
+        pm = _generate_pm(
+            backend, spec, initial_layout=initial_layout, scheduling_method="alap"
+        )
+        profile_report.passes.clear()
+        return pm.run(circuit, **run_options)
+
+
+def _rejected_initial_layout(error: Exception) -> bool:
+    """Identify target translation or routing errors a different layout may avoid."""
+    message = str(error).lower()
+    if not any(
+        fragment in message
+        for fragment in (
+            "unable to translate",
+            "unable to synthesize",
+            "invalid layout",
+        )
+    ):
+        return False
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    return isinstance(error, TranspilerError)
 
 
 def _restore_layout(result: Any, source: Any) -> Any:
@@ -265,24 +320,17 @@ def _restore_layout(result: Any, source: Any) -> Any:
 def _translate_measurement_flips(circuit: Any, backend: Any) -> Any:
     """Synthesize inserted X gates when the physical qubits require another basis."""
     target = getattr(backend, "target", None)
-    supports = getattr(target, "instruction_supported", None)
+    if callable(getattr(target, "instruction_supported", None)):
+        return translate_twirled_instances(
+            [circuit], target, transform="measurement twirl"
+        )[0]
+
     basis = _backend_basis_gates(backend, target)
-    if callable(supports):
-        if all(
-            supports(operation_name="x", qargs=(bit_index(circuit, entry.qubits[0]),))
-            for entry in circuit.data
-            if entry.operation.name == "x"
-        ):
-            return circuit
-    elif not basis or "x" in basis:
+    if not basis or "x" in basis:
         return circuit
 
-    from qiskit.circuit.equivalence_library import SessionEquivalenceLibrary
-    from qiskit.transpiler import PassManager
-    from qiskit.transpiler.passes import BasisTranslator
-
-    translator = BasisTranslator(SessionEquivalenceLibrary, basis, target=target)
-    return _restore_layout(PassManager(translator).run(circuit), circuit)
+    translator = build_twirl_translator(basis, target)
+    return _restore_layout(translator.run(circuit), circuit)
 
 
 def _needs_timing_rebuild(circuit: Any, target: Any) -> bool:
@@ -363,8 +411,9 @@ def compile_ensemble(
         structural metrics and ``estimated_error`` are the maxima over the
         instances, ``measurement_flip_maps`` holds one flip map per instance
         (``measurement_flip_map`` repeats the first), and ``twirl_instances``
-        is the ensemble size. ``dd_applied`` indicates that DD inserted pulses
-        in every instance.
+        is the ensemble size. ``layout_fallback`` records a successful SABRE
+        retry of a rejected noise-aware placement. ``dd_applied`` indicates
+        that DD inserted pulses in every instance.
 
     Raises:
         OptionalDependencyError: If qiskit is unavailable.
@@ -385,27 +434,27 @@ def compile_ensemble(
                 "Noise-aware layout failed (continuing with the default layout): %s",
                 e,
             )
-    pm = _generate_pm(backend, spec, initial_layout=initial_layout)
-
     cb = make_callback(profile_report) if profile else None
     run_options = {} if cb is None else {"callback": cb}
+    layout_fallback = False
     try:
-        compiled = pm.run(circuit, **run_options)
-    except Exception as exc:
-        message = str(exc)
-        if "is not scheduled" not in message or "ConstrainedReschedule" not in message:
-            raise
-        from qiskit.transpiler.exceptions import TranspilerError
-
-        if not isinstance(exc, TranspilerError):
-            raise
-        # Qiskit's default scheduling stage can request rescheduling for an
-        # explicit delay even though it never assigned instruction times.
-        pm = _generate_pm(
-            backend, spec, initial_layout=initial_layout, scheduling_method="alap"
+        compiled = _run_compilation(
+            circuit, backend, spec, initial_layout, profile_report, run_options
         )
+    except Exception as exc:
+        if initial_layout is None or not _rejected_initial_layout(exc):
+            raise
+        # Low-error qubits can lack native gates required by this circuit.
+        # Give Qiskit a chance to choose a different placement itself.
+        fallback_spec = spec.model_copy(update={"layout_method": "sabre"})
         profile_report.passes.clear()
-        compiled = pm.run(circuit, **run_options)
+        try:
+            compiled = _run_compilation(
+                circuit, backend, fallback_spec, None, profile_report, run_options
+            )
+        except Exception:
+            raise exc from None
+        layout_fallback = True
 
     target = getattr(backend, "target", None)
     preserve_schedule = getattr(compiled, "op_start_times", None) is not None
@@ -512,6 +561,8 @@ def compile_ensemble(
     }
     if metrics["dd_applied"]:
         metrics["dd_sequence_applied"] = dd_sequence_label(dd_sequence)
+    if layout_fallback:
+        metrics["layout_fallback"] = "sabre"
     if profile:
         metrics["pass_profile"] = profile_report.to_json()
     return finished, metrics

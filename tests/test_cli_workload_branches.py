@@ -476,6 +476,26 @@ def test_cli_echoes_a_path_containing_brackets_verbatim(tmp_path):
     assert "run[cache]" in " ".join(result.output.split())
 
 
+def test_cli_lists_entry_point_names_verbatim(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    package = tmp_path / "qbalance_plugin_display_test-0.1.dist-info"
+    package.mkdir()
+    (package / "entry_points.txt").write_text(
+        "[qbalance.reports]\n"
+        "vendor[blue] = example_plugin:render\n"
+        "vendor[/red] = example_plugin:render\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    result = CliRunner().invoke(cli.app, ["plugins", "list"], env={"COLUMNS": "180"})
+
+    assert result.exit_code == 0, result.exception
+    assert "vendor[blue]" in result.output
+    assert "vendor[/red]" in result.output
+
+
 def test_compile_overwrite_refuses_to_delete_the_source_dataset(tmp_path):
     """Regression: ``compile DATA --out DATA --overwrite`` deleted the dataset.
 
@@ -827,6 +847,50 @@ def test_a_failed_compile_keeps_the_previous_output(tmp_path, monkeypatch):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["compiled_out", "ds"]
 
 
+@pytest.mark.parametrize("command", ["dataset", "compile", "adjust"])
+@pytest.mark.parametrize("late_file", [False, True])
+def test_cli_directory_publication_preserves_a_late_file(
+    tmp_path, monkeypatch, command, late_file
+):
+    from typer.testing import CliRunner
+
+    from qbalance import utils
+    from qbalance.builtin_data import _make_tiny
+    from qbalance.dataset import save_dataset
+
+    dataset = save_dataset(tmp_path / "dataset", _make_tiny()[:1])
+    out = tmp_path / "output"
+    create_staging = utils._create_temporary_directory
+
+    def create_with_competing_output(parent, **kwargs):
+        staging = create_staging(parent, **kwargs)
+        if late_file and parent == out.parent:
+            assert not out.exists()
+            out.write_bytes(b"competing output")
+        return staging
+
+    monkeypatch.setattr(
+        utils, "_create_temporary_directory", create_with_competing_output
+    )
+    if command == "dataset":
+        args = ["dataset", "examples"]
+    else:
+        args = [command, str(dataset.root), "-b", "fake:generic:5"]
+        if command == "adjust":
+            args.extend(
+                ["--max-candidates", "1", "--cache-root", str(tmp_path / "cache")]
+            )
+    result = CliRunner().invoke(cli.app, [*args, "-o", str(out), "--overwrite"])
+
+    if late_file:
+        assert isinstance(result.exception, NotADirectoryError)
+        assert "not a directory" in str(result.exception)
+        assert out.read_bytes() == b"competing output"
+    else:
+        assert result.exit_code == 0, result.exception
+        assert out.is_dir()
+
+
 def test_compile_checks_the_output_before_loading_the_dataset(tmp_path):
     """--out is validated before any work, like adjust and dataset."""
     from typer.testing import CliRunner
@@ -973,6 +1037,43 @@ def test_cli_reports_user_errors_without_a_traceback(tmp_path, monkeypatch, caps
     )
     with pytest.raises(KeyError, match="internal bug"):
         cli.main()
+
+
+@pytest.mark.parametrize("command", ["adjust", "compile"])
+def test_cli_overwrite_handles_source_symlink_loop(
+    tmp_path, monkeypatch, capsys, command
+):
+    dataset = tmp_path / "dataset-loop"
+    try:
+        dataset.symlink_to(dataset.name, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not available here")
+    out = tmp_path / "previous-output"
+    out.mkdir()
+    (out / "preserved").touch()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "qbalance",
+            command,
+            str(dataset),
+            "-b",
+            "fake:generic:5",
+            "-o",
+            str(out),
+            "--overwrite",
+        ],
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+
+    assert exc_info.value.code == 1
+    error = capsys.readouterr().err
+    assert len(error.splitlines()) == 1
+    assert "Error:" in error and "dataset-loop" in error
+    assert (out / "preserved").is_file()
 
 
 def _plain(output: str) -> str:

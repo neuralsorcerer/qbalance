@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import doctest
 import re
+import runpy
+import sys
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,26 @@ import pytest
 from qbalance import StrategySpec
 from qbalance.backends import resolve_backend
 from qbalance.transpile.pipeline import compile_ensemble
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected"),
+    [
+        (None, "https://neuralsorcerer.github.io/qbalance/"),
+        ("https://docs.example.org/project", "https://docs.example.org/project"),
+        ("", ""),
+    ],
+)
+def test_documentation_base_url(monkeypatch, base_url, expected):
+    if base_url is None:
+        monkeypatch.delenv("SPHINX_HTML_BASEURL", raising=False)
+    else:
+        monkeypatch.setenv("SPHINX_HTML_BASEURL", base_url)
+    # The configuration prepends src to sys.path when Sphinx reads it.
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    config = Path(__file__).resolve().parents[1] / "docs" / "conf.py"
+
+    assert runpy.run_path(str(config))["html_baseurl"] == expected
 
 
 def test_documented_ensemble_example():

@@ -15,6 +15,9 @@ import numpy as np
 from qbalance.logging import get_logger
 from qbalance.utils import (
     SCHEDULING_DIRECTIVES,
+    _is_operation,
+    _is_zero_trip_loop,
+    executed_operation_count,
     instruction_parts,
     is_terminal_measurement,
     shares_bit,
@@ -40,7 +43,7 @@ _InstructionParts = tuple[Any, tuple[Any, ...], tuple[Any, ...]]
 def _split_terminal_suffix(
     circuit: Any,
 ) -> tuple[list[_InstructionParts], Any, list[_InstructionParts]]:
-    """Return ``circuit``'s leading resets, invertible part, and terminal instructions.
+    """Return the leading state preparation, invertible part, and terminal instructions.
 
     Every measurement must be terminal (see
     :func:`~qbalance.utils.is_terminal_measurement`).
@@ -55,18 +58,18 @@ def _split_terminal_suffix(
     qubit's terminal measurement stay behind it as well. Classical stores
     run once alongside the measurements, in their original relative order.
 
-    A reset on a qubit nothing has acted on yet (directives aside) re-prepares
-    the ``|0>`` the qubit starts in, and nothing listed before it shares that
-    qubit, so it moves ahead of the folded unitary and runs once -- the
-    state preparation counterpart of the terminal measurements.  Qiskit keeps
-    such resets at every optimization level, and the common
-    ``reset(range(n))`` preamble would otherwise make every circuit using it
-    unfoldable.  Any other reset stays in the unitary part, which then cannot
-    be inverted.
+    Leading resets and native ``Initialize`` instructions prepare a state
+    before any gate touches their qubits. They run once ahead of the folded
+    unitary, preserving their relative order. Initialization cannot move
+    across a real delay on the same wire because that would move idle noise
+    from before to after state preparation.
     """
     copy_empty_like = getattr(circuit, "copy_empty_like", None)
     if not callable(copy_empty_like):
         return [], circuit, []
+
+    from qiskit.circuit.exceptions import CircuitError
+    from qiskit.circuit.library import Initialize
 
     data = [instruction_parts(entry) for entry in list(getattr(circuit, "data", []))]
     unitary = copy_empty_like()
@@ -74,17 +77,30 @@ def _split_terminal_suffix(
     terminal: list[_InstructionParts] = []
     measured_qubits: list[Any] = []
     touched_qubits: list[Any] = []
+    delayed_qubits: list[Any] = []
     for index, (inst, qargs, cargs) in enumerate(data):
         name = getattr(inst, "name", "")
+        if _is_zero_trip_loop(inst):
+            continue
         if name == "store":
             terminal.append((inst, qargs, cargs))
             continue
-        if name == "reset" and not any(
-            shares_bit((qubit,), touched_qubits) for qubit in qargs
-        ):
-            leading.append((inst, qargs, cargs))
-            continue
-        if name not in _SUFFIX_TRANSPARENT_OPS:
+        is_initialize = isinstance(inst, Initialize)
+        if name == "reset" or is_initialize:
+            earlier_activity = (
+                touched_qubits + delayed_qubits if is_initialize else touched_qubits
+            )
+            if not shares_bit(qargs, earlier_activity):
+                leading.append((inst, qargs, cargs))
+                continue
+            if is_initialize:
+                raise CircuitError(
+                    "Global folding cannot invert an Initialize after a gate "
+                    "or delay on any of its qubits."
+                )
+        if name == "delay" and getattr(inst, "duration", None) != 0:
+            delayed_qubits.extend(qargs)
+        elif name not in _SUFFIX_TRANSPARENT_OPS:
             touched_qubits.extend(qargs)
         if name == "measure":
             if not is_terminal_measurement(data, index):
@@ -175,8 +191,9 @@ def zne_sampling_overhead(factors: Sequence[float], degree: int = 1) -> float:
 
     Every folded factor runs on the full shot budget, and the extrapolated
     value is a fixed linear combination ``sum(w_i * y_i)`` of the measured
-    points (the intercept of the least-squares polynomial fit), so its variance
-    is ``sum(w_i**2)`` times that of one point.  Matching the precision of a
+    points (the intercept of the least-squares polynomial fit). For independent
+    points of equal variance, its variance is ``sum(w_i**2)`` times that of one
+    point. Matching the precision of a
     single unmitigated run therefore takes ``n * sum(w_i**2)`` times the shots
     for ``n`` factors: 4.375 for the default linear fit at factors
     ``(1, 3, 5)``, and about 15.7 for a quadratic one.  The fit uses the
@@ -249,23 +266,34 @@ def _inverse_fold_segment(circuit: Any) -> Any:
     return inverse
 
 
+def _is_foldable_instruction(operation: Any, qubits: tuple[Any, ...]) -> bool:
+    """Whether repeating an instruction can scale gate or idle noise."""
+    return bool(qubits) and (
+        _is_operation(operation)
+        or (operation.name == "delay" and operation.duration != 0)
+    )
+
+
 def fold_global(circuit: Any, scale: float) -> Any:
     """Globally fold ``circuit`` to scale its noise by an odd integer factor.
 
     Args:
-        circuit: QuantumCircuit to fold.  Every measurement must be terminal,
-            and every reset must act on a qubit before anything else does.
-            Reversible static loops are inverted without unrolling them.
+        circuit: QuantumCircuit to fold. Every measurement must be terminal.
+            Resets and native initializations must precede other quantum
+            operations on their qubits, and initializations cannot follow
+            a nonzero delay on those wires. Reversible static loops are inverted
+            without unrolling them.
         scale: Requested noise scale factor, ``>= 1.0``; it is rounded up to the
             odd factor reported by :func:`realized_fold_factor`.
 
     Returns:
         ``circuit`` itself when the realized factor is 1, otherwise the folded
-        circuit ``U (U^dagger U)^r`` between the leading resets and the
+        circuit ``U (U^dagger U)^r`` between state preparation and the
         terminal measurements and classical stores.
 
     Raises:
-        ValueError: If ``scale`` is invalid or a measurement is not terminal.
+        ValueError: If ``scale`` is invalid, a measurement is not terminal,
+            or a factor above 1 has no quantum operation or idle time to fold.
         CircuitError: If the part to fold cannot be inverted (a reset after
             other operations on its qubit, say).
     """
@@ -273,15 +301,19 @@ def fold_global(circuit: Any, scale: float) -> Any:
     if k == 1:
         return circuit
 
-    leading_resets, base, terminal_suffix = _split_terminal_suffix(circuit)
-    inv = _inverse_fold_segment(base)
+    leading_preparation, base, terminal_suffix = _split_terminal_suffix(circuit)
     copy_empty_like = getattr(base, "copy_empty_like", None)
+    if callable(copy_empty_like) and not executed_operation_count(
+        base, _is_foldable_instruction
+    ):
+        raise ValueError("Global folding found no foldable quantum operations.")
+    inv = _inverse_fold_segment(base)
     if callable(copy_empty_like):
         # Build on one set of classical declarations. Composing circuit
         # copies would try to declare the same standalone variable again.
         # The copy has U's global phase; each U† U pair adds zero phase.
         out = copy_empty_like()
-        for inst, qargs, cargs in leading_resets:
+        for inst, qargs, cargs in leading_preparation:
             out.append(inst, qargs, cargs)
         for index in range(k):
             segment = inv if index % 2 else base
@@ -344,8 +376,16 @@ def _rebase_to_backend(circuit: Any, backend: Any) -> Any:
                 initial_layout=list(range(num_qubits)),
             )
         else:
-            pass_manager = generate_unroll_3q(target=backend.target)
-            pass_manager += generate_translation_passmanager(target=backend.target)
+            target = backend.target
+            if target is None:
+                return circuit
+            # Targets without a fixed width need an explicit basis for
+            # high-level synthesis, even when they list their native gates.
+            basis = sorted(target.operation_names)
+            pass_manager = generate_unroll_3q(target=target, basis_gates=basis)
+            pass_manager += generate_translation_passmanager(
+                target=target, basis_gates=basis
+            )
         return pass_manager.run(circuit)
     except Exception as e:
         log.warning("Could not rebase folded circuit to the backend basis: %s", e)
@@ -364,7 +404,7 @@ def fold_global_for_backend(circuit: Any, backend: Any, scale: float) -> Any:
         The folded circuit, expressed in the backend's native basis.
 
     Raises:
-        ValueError: If ``scale`` is not a finite real value ``>= 1.0``.
+        ValueError: If ``scale`` is invalid or cannot be realized by folding.
     """
     folded = fold_global(circuit, scale)
     if folded is circuit:

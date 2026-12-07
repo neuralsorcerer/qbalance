@@ -129,6 +129,53 @@ def test_fold_global_rejects_invalid_scale_and_nonterminal_measurement():
         zne.fold_global(measured, 3.0)
 
 
+@pytest.mark.parametrize("preparation", ["none", "reset", "initialize"])
+def test_fold_global_requires_a_noise_scaling_operation(preparation):
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(1)
+    if preparation == "reset":
+        circuit.reset(0)
+    elif preparation == "initialize":
+        circuit.initialize("1", 0)
+    circuit.measure_all()  # Includes a barrier, which adds no physical operation.
+
+    assert zne.fold_global(circuit, 1.0) is circuit
+    with pytest.raises(ValueError, match="no foldable quantum operations"):
+        zne.fold_global(circuit, 3.0)
+
+
+def test_fold_global_can_scale_idle_duration():
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(1, 1)
+    circuit.delay(32, 0, unit="dt")
+    circuit.measure(0, 0)
+
+    folded = zne.fold_global(circuit, 3.0)
+    assert folded.count_ops() == {"delay": 3, "measure": 1}
+
+
+def test_preparation_only_ensemble_preserves_raw_counts_without_zne():
+    pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit_aer import AerSimulator
+
+    from qbalance.execution.ensemble import run_ensemble
+
+    circuit = QuantumCircuit(1)
+    circuit.reset(0)
+    circuit.measure_all()
+    run = run_ensemble(
+        AerSimulator(), [circuit], {}, shots=16, seed=1, zne_factors=(1.0, 3.0, 5.0)
+    )
+
+    assert run.counts == {"0": 16}
+    assert run.zne_probs is None
+    assert run.zne_realized_factors is None
+    assert "no foldable quantum operations" in run.zne_error
+
+
 def test_fold_global_preserves_terminal_barriers_after_measurements():
     from qiskit import QuantumCircuit
 

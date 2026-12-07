@@ -17,6 +17,7 @@ from qbalance.logging import get_logger
 from qbalance.utils import (
     _classical_operands,
     _contains_measurement,
+    _lower_literal_clbit_indices,
     _reachable_measurement_blocks,
     _static_indexed_clbit,
     instruction_parts,
@@ -110,10 +111,7 @@ def _aer_classical_requirements(circuit: Any) -> tuple[bool, bool, bool]:
         rewrite = (
             rewrite
             or _classical_control_needs_anchor(operation, qubits, blocks)
-            or (
-                operation.name == "store"
-                and _static_indexed_clbit(operation.lvalue) is not None
-            )
+            or _lower_aer_classical_indices(operation) is not operation
         )
         for block in blocks:
             block_has_bool, block_reads, block_rewrite = _aer_classical_requirements(
@@ -136,9 +134,35 @@ def _classical_control_needs_anchor(
     )
 
 
+def _lower_aer_classical_indices(operation: Any) -> Any:
+    """Replace literal indices in classical instructions accepted by Qiskit."""
+    from qiskit.circuit import IfElseOp, Store, SwitchCaseOp, WhileLoopOp
+
+    if operation.name == "store":
+        target, value = operation.lvalue, operation.rvalue
+        lowered_target = _lower_literal_clbit_indices(target)
+        lowered_value = _lower_literal_clbit_indices(value)
+        if lowered_target is not target or lowered_value is not value:
+            return Store(lowered_target, lowered_value)
+    elif operation.name in {"if_else", "while_loop"}:
+        condition = operation.condition
+        lowered = _lower_literal_clbit_indices(condition)
+        if lowered is not condition:
+            if operation.name == "if_else":
+                return IfElseOp(lowered, *operation.blocks, label=operation.label)
+            return WhileLoopOp(lowered, operation.blocks[0], label=operation.label)
+    elif operation.name == "switch_case":
+        target = _static_indexed_clbit(operation.target)
+        if target is not None:
+            return SwitchCaseOp(
+                target, operation.cases_specifier(), label=operation.label
+            )
+    return operation
+
+
 def _copy_aer_classical_circuit(circuit: Any, *, drop_vars: bool) -> Any:
     """Copy a circuit with compatible classical storage and branch wiring for Aer."""
-    from qiskit.circuit import Qubit, Store
+    from qiskit.circuit import Qubit
     from qiskit.circuit.classical import expr
 
     # Aer allocates Bool declarations using a type width that Bool lacks.
@@ -146,16 +170,11 @@ def _copy_aer_classical_circuit(circuit: Any, *, drop_vars: bool) -> Any:
     prepared = circuit.copy_empty_like(vars_mode="drop" if drop_vars else "alike")
     for entry in circuit.data:
         operation, qubits, clbits = instruction_parts(entry)
-        if operation.name == "store":
+        if drop_vars and operation.name == "store":
             target = operation.lvalue
             variable = target.target if isinstance(target, expr.Index) else target
-            if drop_vars and isinstance(variable, expr.Var) and variable.standalone:
+            if isinstance(variable, expr.Var) and variable.standalone:
                 continue
-            indexed_bit = _static_indexed_clbit(target)
-            if indexed_bit is not None:
-                # Aer rejects indexed Store targets. A literal register index
-                # selects exactly the same memory slot as a direct bit store.
-                operation = Store(expr.lift(indexed_bit), operation.rvalue)
         blocks = _reachable_measurement_blocks(operation)
         if operation.name == "for_loop" and not blocks:
             # Its body cannot execute. In particular, it may reference an
@@ -179,8 +198,10 @@ def _copy_aer_classical_circuit(circuit: Any, *, drop_vars: bool) -> Any:
                     if not block.qubits:
                         block.add_bits([Qubit()])
                         block.barrier(0)
+            label = operation.label
             operation = operation.replace_blocks(copies)
-        prepared.append(operation, qubits, clbits)
+            operation.label = label
+        prepared.append(_lower_aer_classical_indices(operation), qubits, clbits)
     return prepared
 
 
@@ -343,14 +364,21 @@ def run_counts(
     job = run_callable(executable, **call_kwargs)
     result = job.result()
 
+    from qiskit.result import Result
+
+    # Providers can rename an experiment as they submit it. Since this run
+    # requested one circuit, a sole Qiskit experiment is unambiguous by index.
+    experiment = (
+        0 if isinstance(result, Result) and len(result.results) == 1 else executable
+    )
     get_counts = result.get_counts
     try:
-        counts = get_counts(executable)
+        counts = get_counts(experiment)
     except TypeError:
         # Some backend adapters expose only a no-argument accessor. Preserve
         # real errors from accessors whose signature accepts the circuit.
         try:
-            inspect.signature(get_counts).bind(executable)
+            inspect.signature(get_counts).bind(experiment)
         except (TypeError, ValueError):
             counts = get_counts()
         else:

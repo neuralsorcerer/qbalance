@@ -152,12 +152,19 @@ def backend_display_name(backend: Any) -> str:
     return str(name or backend.__class__.__name__)
 
 
+def _has_numpy_mask(value: object) -> bool:
+    """Check whether a NumPy mask excludes any values."""
+    return isinstance(value, np.ma.MaskedArray) and bool(np.ma.is_masked(value))
+
+
 def finite_float_or_none(value: Any) -> Optional[float]:
     """Convert a real scalar to a finite float, returning None for unusable values."""
     if isinstance(value, np.ndarray):
-        if value.ndim != 0 or value.dtype.kind in "Mm":
+        if value.ndim != 0 or value.dtype.kind in "Mm" or _has_numpy_mask(value):
             return None
         value = value.item()
+        if _has_numpy_mask(value):
+            return None
     if isinstance(value, (complex, np.complexfloating, np.datetime64, np.timedelta64)):
         return None
     try:
@@ -291,7 +298,9 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
 
 
 @contextmanager
-def replacing_directory(target: Path, *, overwrite: bool = True) -> Iterator[Path]:
+def replacing_directory(
+    target: Path, *, overwrite: bool = True, require_directory: bool = False
+) -> Iterator[Path]:
     """Yield an empty staging directory that replaces ``target`` on success.
 
     The staging directory is a sibling of ``target``, so the final rename
@@ -307,6 +316,7 @@ def replacing_directory(target: Path, *, overwrite: bool = True) -> Iterator[Pat
     Args:
         target: Directory to create or replace.
         overwrite: Whether the commit may replace an existing destination.
+        require_directory: Whether an existing destination must be a directory.
 
     Yields:
         The staging directory to write the new contents into.
@@ -331,6 +341,12 @@ def replacing_directory(target: Path, *, overwrite: bool = True) -> Iterator[Pat
                         raise FileExistsError(f"{target} exists (use overwrite=True)")
                     _replace_with_retry(target, backup)
                     backed_up = True
+                    # Check the entry that was moved, since the destination
+                    # can change between an earlier check and the rename.
+                    if require_directory and not backup.is_dir():
+                        raise NotADirectoryError(
+                            f"Cannot overwrite {target}: it exists and is not a directory."
+                        )
                 _replace_with_retry(staging, target)
                 committed = True
             except BaseException as exc:
@@ -375,10 +391,15 @@ def strict_json_value(value: Any) -> Any:
     ``JSON.parse``, most other languages) reject the whole file, and ``jq``
     silently turns ``Infinity`` into ``1.8e308``.  ``null`` is what
     JavaScript's ``JSON.stringify`` writes for them. NumPy numeric and boolean
-    scalars become their native Python equivalents. Dictionaries, lists and
-    tuples are converted recursively (tuples become lists, as in JSON).
-    Dictionary keys are kept.
+    scalars and scalar arrays become their native Python equivalents. Masked
+    scalars become null. Dictionaries, lists and tuples are converted
+    recursively (tuples become lists, as in JSON). Dictionary keys are kept.
     """
+    if isinstance(value, np.ndarray) and value.ndim == 0:
+        if _has_numpy_mask(value):
+            return None
+        if value.dtype.kind not in "Mm":
+            return strict_json_value(value.item())
     if isinstance(value, (float, np.floating)):
         return finite_float_or_none(value)
     if isinstance(value, np.bool_):
@@ -414,6 +435,46 @@ def load_json(path: Path) -> Dict[str, Any]:
     """
     data = json.loads(path.read_bytes())
     return cast(Dict[str, Any], data)
+
+
+def _circuit_schedule(circuit: Any) -> dict[str, Any] | None:
+    """Collect schedule fields omitted from QPY by Qiskit 2."""
+    starts = getattr(circuit, "op_start_times", None)
+    if starts is None:
+        return None
+    return {
+        "start_times": [strict_json_value(start) for start in starts],
+        "duration": strict_json_value(circuit._duration),
+        "unit": circuit._unit,
+    }
+
+
+def _is_schedule_time(value: Any) -> bool:
+    if type(value) not in (int, float):
+        return False
+    return value >= 0 and (isinstance(value, int) or math.isfinite(value))
+
+
+def restore_circuit_schedule(circuit: Any, schedule: Any) -> None:
+    """Restore per-instruction timing stored alongside a QPY artifact."""
+    if schedule is None:
+        return
+    if not isinstance(schedule, dict):
+        raise ValueError("Invalid circuit schedule")
+    starts = schedule.get("start_times")
+    duration = schedule.get("duration")
+    unit = schedule.get("unit")
+    if (
+        not isinstance(starts, list)
+        or len(starts) != len(circuit.data)
+        or not all(_is_schedule_time(start) for start in starts)
+        or (duration is not None and not _is_schedule_time(duration))
+        or not isinstance(unit, str)
+    ):
+        raise ValueError("Invalid circuit schedule")
+    circuit._op_start_times = starts.copy()
+    circuit._duration = duration
+    circuit._unit = unit
 
 
 def instruction_parts(entry: Any) -> tuple[Any, tuple[Any, ...], tuple[Any, ...]]:
@@ -468,23 +529,31 @@ def shares_bit(bits: Any, other: Any) -> bool:
 SCHEDULING_DIRECTIVES = frozenset({"barrier", "delay"})
 
 
+def _is_zero_trip_loop(operation: Any) -> bool:
+    """Whether a static loop has an empty iteration set."""
+    return getattr(operation, "name", "") == "for_loop" and not operation.params[0]
+
+
 def _classical_operands(operation: Any, *, include_write_target: bool) -> Iterator[Any]:
     """Yield classical expressions read by an instruction and optionally written by it."""
     name = getattr(operation, "name", "")
     condition = getattr(operation, "condition", None)
     if condition is not None:
-        yield condition[0] if isinstance(condition, tuple) else condition
+        yield (
+            condition[0]
+            if isinstance(condition, tuple)
+            else _lower_literal_clbit_indices(condition)
+        )
     elif name == "switch_case":
-        yield operation.target
+        yield _lower_literal_clbit_indices(operation.target)
     elif name == "store":
         from qiskit.circuit.classical import expr
 
         if include_write_target:
-            indexed_bit = _static_indexed_clbit(operation.lvalue)
-            yield operation.lvalue if indexed_bit is None else indexed_bit
+            yield _lower_literal_clbit_indices(operation.lvalue)
         elif isinstance(operation.lvalue, expr.Index):
-            yield operation.lvalue.index
-        yield operation.rvalue
+            yield _lower_literal_clbit_indices(operation.lvalue.index)
+        yield _lower_literal_clbit_indices(operation.rvalue)
 
 
 def _classical_resources(operation: Any) -> tuple[list[Any], list[Any]]:
@@ -514,8 +583,8 @@ def is_terminal_measurement(
     """Return True when nothing after ``data[index]`` can observe that measurement.
 
     A measurement is terminal only if no later instruction acts on the measured
-    qubit or touches the classical bit it wrote; scheduling directives are
-    transparent.
+    qubit or touches the classical bit it wrote. Scheduling directives and
+    zero-trip loops cannot observe it.
 
     Args:
         data: Instruction parts ``(operation, qubits, clbits)`` in circuit order.
@@ -529,7 +598,8 @@ def is_terminal_measurement(
     """
     _, qargs, cargs = data[index]
     for later_inst, later_qargs, later_cargs in data[index + 1 :]:
-        if getattr(later_inst, "name", "") in SCHEDULING_DIRECTIVES:
+        later_name = getattr(later_inst, "name", "")
+        if later_name in SCHEDULING_DIRECTIVES or _is_zero_trip_loop(later_inst):
             continue
         if shares_bit(qargs, later_qargs) or shares_bit(cargs, later_cargs):
             return False
@@ -565,7 +635,7 @@ def executable_instruction_parts(
         name = getattr(operation, "name", "")
         if name in _LOOP_JUMPS:
             break
-        if name == "for_loop" and not operation.params[0]:
+        if _is_zero_trip_loop(operation):
             continue
         yield parts
 
@@ -870,9 +940,39 @@ def _static_indexed_clbit(target: Any) -> Any | None:
     return None
 
 
+def _lower_literal_clbit_indices(expression: Any) -> Any:
+    """Replace each fixed register index with an equivalent direct bit reference."""
+    from qiskit.circuit.classical import expr
+
+    if isinstance(expression, expr.Index):
+        bit = _static_indexed_clbit(expression)
+        if bit is not None:
+            return expr.lift(bit)
+        index = expression.index
+        lowered = _lower_literal_clbit_indices(index)
+        if lowered is not index:
+            return expr.Index(expression.target, lowered, expression.type)
+    elif isinstance(expression, (expr.Cast, expr.Unary)):
+        operand = expression.operand
+        lowered = _lower_literal_clbit_indices(operand)
+        if lowered is not operand:
+            if isinstance(expression, expr.Cast):
+                return expr.Cast(lowered, expression.type, implicit=expression.implicit)
+            return expr.Unary(expression.op, lowered, expression.type)
+    elif isinstance(expression, expr.Binary):
+        left, right = expression.left, expression.right
+        left_lowered = _lower_literal_clbit_indices(left)
+        right_lowered = _lower_literal_clbit_indices(right)
+        if left_lowered is not left or right_lowered is not right:
+            return expr.Binary(
+                expression.op, left_lowered, right_lowered, expression.type
+            )
+    return expression
+
+
 def _reachable_measurement_blocks(operation: Any) -> tuple[Any, ...]:
     """Return blocks that may execute, excluding zero-trip static loops."""
-    if getattr(operation, "name", "") == "for_loop" and not operation.params[0]:
+    if _is_zero_trip_loop(operation):
         return ()
     return tuple(getattr(operation, "blocks", None) or ())
 
@@ -1071,16 +1171,11 @@ def _measurement_map(circuit: Any, *, reject_feedback: bool = False) -> Dict[int
 
 def _read_clbits(operation: Any, cargs: tuple[Any, ...]) -> Iterator[Any]:
     """Classical reads from a condition or store, including reads in blocks."""
-    if getattr(operation, "name", "") == "store":
-        from qiskit.circuit.classical import expr
-        from qiskit.circuit.controlflow import node_resources
+    from qiskit.circuit.classical import expr
+    from qiskit.circuit.controlflow import node_resources
 
-        yield from node_resources(operation.rvalue).clbits
-        if isinstance(operation.lvalue, expr.Index):
-            yield from node_resources(operation.lvalue.index).clbits
-    else:
-        clbits, _ = _classical_resources(operation)
-        yield from clbits
+    for operand in _classical_operands(operation, include_write_target=False):
+        yield from node_resources(expr.lift(operand)).clbits
     for block in _reachable_measurement_blocks(operation):
         for entry in block.data:
             nested, _, nested_cargs = instruction_parts(entry)

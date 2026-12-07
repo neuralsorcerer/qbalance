@@ -18,6 +18,8 @@ Each index record contains:
 - `format`: `"qpy"` (what `save_dataset` writes) or `"qasm"`,
 - `metadata`: optional JSON metadata.
 
+When a QPY circuit is scheduled, its version 2 index record stores `schedule` with the instruction start times, circuit duration, time unit, and a digest of the QPY bytes. `CircuitDataset.load_circuits()` checks the digest when present before restoring timing. Workload saves retain this information and verify copied QPY files against their saved digests before publication.
+
 Create datasets programmatically with `qbalance.save_dataset(...)` and load them with `qbalance.load_dataset(...)` or `qbalance.load_data("tiny")`.
 
 ## Balanced workload output

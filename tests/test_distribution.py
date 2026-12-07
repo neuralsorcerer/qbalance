@@ -4,6 +4,8 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
+from fractions import Fraction
+
 import numpy as np
 import pytest
 
@@ -32,6 +34,28 @@ def test_temporal_samples_and_weights_require_explicit_numeric_conversion(tempor
         distribution.weighted_cdf(temporal)
     with pytest.raises(ValueError, match="Weights"):
         distribution.weighted_cdf([0], temporal)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        np.ma.array([0, 100], mask=[False, True]),
+        [0, np.ma.masked],
+        np.array([0, np.ma.masked], dtype=object),
+    ],
+)
+def test_distribution_rejects_masked_samples_and_weights(data):
+    with pytest.raises(ValueError, match="Input samples"):
+        distribution.weighted_cdf(data)
+    with pytest.raises(ValueError, match="Weights"):
+        distribution.weighted_cdf([0, 100], data)
+
+
+def test_masked_iterable_is_rejected_and_unmasked_array_is_usable():
+    with pytest.raises(ValueError, match="Input samples"):
+        emd_1d(iter([0, np.ma.masked]), [0])
+    unmasked = np.ma.array([0, 100], mask=[False, False])
+    assert emd_1d(unmasked, [0]) == 50.0
 
 
 @pytest.mark.parametrize("dtype", [np.longdouble, object])
@@ -72,6 +96,37 @@ def test_large_integer_weights_are_normalized_before_rounding():
     weights = np.array([base - 5, base + 3], dtype=np.uint64)
     _, cdf = distribution.weighted_cdf([0, 1], weights)
     assert cdf.tolist() == [(base - 5) / (2 * base - 2), 1.0]
+
+
+def test_extended_numpy_coordinates_remain_distinct_after_validation():
+    if np.finfo(np.longdouble).nmant == np.finfo(float).nmant:
+        pytest.skip("longdouble has the same precision as float")
+    lower = np.longdouble("0.5")
+    upper = np.nextafter(lower, np.longdouble("1"))
+    width = float(upper - lower)
+    support, cdf = distribution.weighted_cdf(np.array([lower, upper]))
+    assert support[0] == lower and support[1] == upper
+    assert cdf.tolist() == [0.5, 1.0]
+    assert emd_1d([lower], [upper]) == width
+    assert cvm_1d([lower], [upper]) == width
+    assert ks_1d([lower], [upper]) == 1.0
+
+
+@pytest.mark.parametrize("dtype", [np.longdouble, object])
+def test_distances_keep_differences_from_extended_numpy_weights(dtype):
+    if np.finfo(np.longdouble).nmant == np.finfo(float).nmant:
+        pytest.skip("longdouble has the same precision as float")
+    lower = np.longdouble("0.5")
+    upper = np.nextafter(lower, np.longdouble("1"))
+    exact_lower = Fraction(*lower.as_integer_ratio())
+    exact_upper = Fraction(*upper.as_integer_ratio())
+    difference = Fraction(1, 2) - exact_lower / (exact_lower + exact_upper)
+    baseline = [lower, lower]
+    weighted = np.array([lower, upper], dtype=dtype)
+    sample = [0, 1]
+    assert emd_1d(sample, sample, baseline, weighted) == float(difference)
+    assert cvm_1d(sample, sample, baseline, weighted) == float(difference**2)
+    assert ks_1d(sample, sample, baseline, weighted) == float(difference)
 
 
 def test_distances_keep_differences_from_large_adjacent_integer_weights():

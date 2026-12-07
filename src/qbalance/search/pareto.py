@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from decimal import Decimal
+from fractions import Fraction
 from numbers import Integral
 from typing import List, Tuple
 
@@ -14,8 +16,10 @@ import numpy as np
 
 from qbalance.utils import finite_float_or_none
 
+_MetricValue = int | float | Fraction
 
-def _metric_value(metrics: Mapping[str, object] | None, key: str) -> int | float:
+
+def _metric_value(metrics: Mapping[str, object] | None, key: str) -> _MetricValue:
     """Return a comparable metric value, or ``inf`` when it is unusable.
 
     A missing, non-numeric or non-finite value, and a ``None`` mapping,
@@ -24,14 +28,20 @@ def _metric_value(metrics: Mapping[str, object] | None, key: str) -> int | float
     if not isinstance(metrics, Mapping):
         return float("inf")
     raw = metrics.get(key)
-    if isinstance(raw, np.ndarray) and raw.ndim == 0 and raw.dtype.kind in "iuO":
-        raw = raw.item()
     value = finite_float_or_none(raw)
     if value is None:
         return float("inf")
-    # Adjacent integer counts can round to the same float. Compare them as
-    # integers while retaining the usual finite range for usable metrics.
-    return int(raw) if isinstance(raw, Integral) else value
+    if isinstance(raw, np.ndarray) and raw.ndim == 0 and raw.dtype.kind in "fiuO":
+        raw = raw.item()
+    if isinstance(raw, Integral):
+        return int(raw)
+    if isinstance(raw, Fraction):
+        return raw
+    if isinstance(raw, Decimal) and value and raw != value:
+        return Fraction(raw)
+    if isinstance(raw, np.floating) and raw != value:
+        return Fraction(*raw.as_integer_ratio())
+    return value
 
 
 def pareto_front(
@@ -83,10 +93,10 @@ def pareto_front(
 
     # Maintain an incremental front over unique vectors.
     # This avoids comparing every pair when the nondominated set is small.
-    nondominated_vectors: list[tuple[int | float, ...]] = []
+    nondominated_vectors: list[tuple[_MetricValue, ...]] = []
     for candidate in unique_vectors:
         dominated = False
-        survivors: list[tuple[int | float, ...]] = []
+        survivors: list[tuple[_MetricValue, ...]] = []
         for incumbent in nondominated_vectors:
             # incumbent dominates candidate if incumbent <= candidate on all
             # keys and < on at least one.

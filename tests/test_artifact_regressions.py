@@ -206,6 +206,192 @@ def test_compiled_cache_rejects_schedule_for_a_different_instruction_count(tmp_p
         load_compiled(entry)
 
 
+def _scheduled_bell():
+    circuit = QuantumCircuit(2, 2, name="bell")
+    circuit.h(0)
+    circuit.cx(0, 1)
+    circuit.measure([0, 1], [0, 1])
+    return transpile(circuit, GenericBackendV2(2, seed=0), scheduling_method="alap")
+
+
+@pytest.mark.parametrize("saved_workload", [False, True])
+def test_saved_dataset_preserves_circuit_schedule(tmp_path, saved_workload):
+    from qbalance.dataset import DATASET_INDEX
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow.workload import BalancedWorkload, load_balanced_workload
+
+    scheduled = _scheduled_bell()
+    unscheduled = QuantumCircuit(1, name="plain")
+    source = save_dataset(tmp_path / "dataset", [scheduled, unscheduled])
+    assert source.load_circuits()[0].op_start_times == scheduled.op_start_times
+    dataset = load_dataset(source.root)
+    if saved_workload:
+        bell_split = next(
+            view for view in dataset.split(frac_train=0.5) if "bell" in view.names()
+        )
+        strategy = Strategy(StrategySpec(), {"depth": 1})
+        workload = BalancedWorkload(bell_split, "fake:generic:2", {"bell": strategy})
+        output = tmp_path / "workload"
+        workload.save(output)
+        dataset = load_balanced_workload(output).dataset
+    else:
+        index = json.loads((source.root / DATASET_INDEX).read_bytes())
+        assert index["version"] == 2
+        assert "schedule" not in index["records"][1]
+        assert getattr(dataset.load_circuits()[1], "op_start_times", None) is None
+
+    restored = dataset.load_circuits()[0]
+    assert restored.data == scheduled.data
+    assert restored.op_start_times == scheduled.op_start_times
+    assert restored._duration == scheduled._duration
+    assert restored._unit == scheduled._unit
+
+
+def test_saved_dataset_rejects_a_schedule_with_the_wrong_instruction_count(tmp_path):
+    from qbalance.dataset import DATASET_INDEX
+
+    circuit = _scheduled_bell()
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    path = dataset.root / DATASET_INDEX
+    index = json.loads(path.read_bytes())
+    index["records"][0]["schedule"] = {
+        "start_times": circuit.op_start_times[:-1],
+        "duration": circuit._duration,
+        "unit": circuit._unit,
+    }
+    path.write_text(json.dumps(index), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="bell.*Invalid circuit schedule"):
+        load_dataset(dataset.root).load_circuits()
+
+
+def _different_scheduled_circuits():
+    from qiskit.circuit import Delay, Parameter
+    from qiskit.circuit.library import SXGate, XGate
+    from qiskit.transpiler import InstructionProperties, Target
+
+    target = Target(num_qubits=1, dt=1e-9)
+    target.add_instruction(XGate(), {(0,): InstructionProperties(duration=16e-9)})
+    target.add_instruction(SXGate(), {(0,): InstructionProperties(duration=48e-9)})
+    target.add_instruction(Delay(Parameter("delay")), {(0,): None})
+
+    def schedule(gate):
+        circuit = QuantumCircuit(1, name="example")
+        circuit.append(gate, [0])
+        return transpile(
+            circuit, target=target, scheduling_method="alap", optimization_level=0
+        )
+
+    return schedule(XGate()), schedule(SXGate())
+
+
+def test_saved_dataset_rejects_a_schedule_for_replaced_qpy(tmp_path):
+    original, replacement = _different_scheduled_circuits()
+    assert len(original.data) == len(replacement.data)
+    assert original._duration != replacement._duration
+    dataset = save_dataset(tmp_path / "dataset", [original])
+    with (dataset.root / dataset.records[0].artifact).open("wb") as stream:
+        qpy.dump(replacement, stream)
+
+    with pytest.raises(
+        ValueError, match="example.*QPY file does not match its schedule"
+    ):
+        load_dataset(dataset.root).load_circuits()
+
+
+def test_scheduled_dataset_deserializes_the_same_qpy_bytes_it_checks(
+    tmp_path, monkeypatch
+):
+    original, replacement = _different_scheduled_circuits()
+    dataset = save_dataset(tmp_path / "dataset", [original])
+    artifact = dataset.root / dataset.records[0].artifact
+    load_qpy = qpy.load
+
+    def replace_before_deserializing(stream):
+        with artifact.open("wb") as output:
+            qpy.dump(replacement, output)
+        return load_qpy(stream)
+
+    monkeypatch.setattr(qpy, "load", replace_before_deserializing)
+    restored = load_dataset(dataset.root).load_circuits()[0]
+
+    assert restored.data == original.data
+    assert restored._duration == original._duration
+    with pytest.raises(ValueError, match="QPY file does not match its schedule"):
+        load_dataset(dataset.root).load_circuits()
+
+
+@pytest.mark.parametrize("archive", [False, True], ids=["directory", "zip"])
+def test_workload_overwrite_preserves_output_when_copied_schedule_no_longer_matches(
+    tmp_path, monkeypatch, archive
+):
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow import workload
+
+    original, replacement = _different_scheduled_circuits()
+    dataset = save_dataset(tmp_path / "dataset", [original])
+    balanced = workload.BalancedWorkload(
+        dataset, "fake:generic:2", {"example": Strategy(StrategySpec(), {"depth": 1})}
+    )
+    output = tmp_path / ("output.zip" if archive else "output")
+    publish = balanced.to_download if archive else balanced.save
+    publish(output)
+    old_zip = output.read_bytes() if archive else None
+
+    source = dataset.root / dataset.records[0].artifact
+    copy2 = workload.shutil.copy2
+
+    def rewrite_before_copy(src, dst):
+        if src == source:
+            with source.open("wb") as stream:
+                qpy.dump(replacement, stream)
+        return copy2(src, dst)
+
+    monkeypatch.setattr(workload.shutil, "copy2", rewrite_before_copy)
+    with pytest.raises(
+        ValueError, match="example.*QPY file does not match its schedule"
+    ):
+        publish(output, overwrite=True)
+
+    if archive:
+        assert output.read_bytes() == old_zip
+    else:
+        saved = workload.load_balanced_workload(output).dataset.load_circuits()[0]
+        assert saved.data == original.data
+        assert saved._duration == original._duration
+    assert set(tmp_path.iterdir()) == {dataset.root, output}
+
+
+def test_saved_dataset_loads_a_schedule_without_a_qpy_digest(tmp_path):
+    from qbalance.dataset import DATASET_INDEX
+
+    circuit = _scheduled_bell()
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    path = dataset.root / DATASET_INDEX
+    index = json.loads(path.read_bytes())
+    index["records"][0]["schedule"].pop("qpy_sha256")
+    path.write_text(json.dumps(index), encoding="utf-8")
+
+    restored = load_dataset(dataset.root).load_circuits()[0]
+    assert restored.op_start_times == circuit.op_start_times
+    assert restored._duration == circuit._duration
+
+
+def test_legacy_dataset_still_ignores_unknown_record_fields(tmp_path):
+    from qbalance.dataset import DATASET_INDEX
+
+    dataset = save_dataset(tmp_path / "dataset", [QuantumCircuit(1, name="plain")])
+    path = dataset.root / DATASET_INDEX
+    index = json.loads(path.read_bytes())
+    assert index["version"] == 1
+    index["records"][0]["schedule"] = "unrelated field in a legacy index"
+    path.write_text(json.dumps(index), encoding="utf-8")
+
+    restored = load_dataset(dataset.root)
+    assert restored.names() == ["plain"]
+    assert getattr(restored.load_circuits()[0], "op_start_times", None) is None
+
+
 @pytest.mark.parametrize("invalid_field", ["circuits", "metadata"])
 def test_invalid_cache_update_keeps_previous_entry(tmp_path, invalid_field):
     entry = get_entry("b" * 64, tmp_path)

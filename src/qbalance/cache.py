@@ -10,15 +10,16 @@ import io
 import json
 import threading
 from dataclasses import dataclass
-from math import isfinite
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from qbalance.errors import OptionalDependencyError
 from qbalance.transpile.suppression import restore_measurement_flip_maps
 from qbalance.utils import (
+    _circuit_schedule,
     atomic_write_bytes,
     default_cache_dir,
+    restore_circuit_schedule,
     stable_hash_bytes,
     strict_json_value,
 )
@@ -87,47 +88,15 @@ def get_entry(key: str, root: Optional[Path] = None) -> CacheEntry:
     return CacheEntry(key=key, dir=d)
 
 
-def _circuit_schedule(circuit: Any) -> dict[str, Any] | None:
-    """Collect schedule fields omitted from QPY by Qiskit 2."""
-    starts = getattr(circuit, "op_start_times", None)
-    if starts is None:
-        return None
-    return {
-        "start_times": list(starts),
-        "duration": circuit._duration,
-        "unit": circuit._unit,
-    }
-
-
-def _is_schedule_time(value: Any) -> bool:
-    if type(value) not in (int, float):
-        return False
-    return value >= 0 and (isinstance(value, int) or isfinite(value))
-
-
 def _restore_schedules(circuits: list[Any], schedules: Any) -> None:
     """Restore per-instruction timing from the compile-cache metadata."""
     if not isinstance(schedules, list) or len(schedules) != len(circuits):
         raise ValueError("Invalid cache schedules: circuit count mismatch")
     for circuit, schedule in zip(circuits, schedules):
-        if schedule is None:
-            continue
-        if not isinstance(schedule, dict):
-            raise ValueError("Invalid cache schedule")
-        starts = schedule.get("start_times")
-        duration = schedule.get("duration")
-        unit = schedule.get("unit")
-        if (
-            not isinstance(starts, list)
-            or len(starts) != len(circuit.data)
-            or not all(_is_schedule_time(start) for start in starts)
-            or (duration is not None and not _is_schedule_time(duration))
-            or not isinstance(unit, str)
-        ):
-            raise ValueError("Invalid cache schedule")
-        circuit._op_start_times = starts
-        circuit._duration = duration
-        circuit._unit = unit
+        try:
+            restore_circuit_schedule(circuit, schedule)
+        except ValueError as exc:
+            raise ValueError("Invalid cache schedule") from exc
 
 
 def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]]:
@@ -236,7 +205,7 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
     stored = [stable_hash_bytes(payload), strict_json_value(meta)]
     schedules = [_circuit_schedule(instance) for instance in circuits]
     if any(schedule is not None for schedule in schedules):
-        stored.append(strict_json_value(schedules))
+        stored.append(schedules)
     metadata = json.dumps(stored, indent=2, sort_keys=True, allow_nan=False)
 
     with _CACHE_WRITE_LOCK:

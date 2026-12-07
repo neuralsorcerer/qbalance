@@ -5,8 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 from qiskit import QuantumCircuit
-from qiskit.circuit import Delay, Instruction, Measure, Parameter
-from qiskit.circuit.library import CCXGate, CXGate, HGate, RXGate, XGate, YGate
+from qiskit.circuit import Delay, Instruction, Measure, Parameter, Reset
+from qiskit.circuit.library import CCXGate, CXGate, HGate, RXGate, XGate, YGate, ZGate
+from qiskit.providers.basic_provider import BasicSimulator
 from qiskit.providers.fake_provider import GenericBackendV2
 from qiskit.quantum_info import Operator, Statevector
 from qiskit.transpiler import CouplingMap, InstructionProperties, Target
@@ -24,6 +25,7 @@ from qbalance.transpile.noise_aware_layout import (
 )
 from qbalance.transpile.suppression import (
     apply_measurement_twirling,
+    apply_measurement_untwirl_counts,
     apply_pauli_twirling,
     build_dd_pass_manager,
     build_timing_pass_manager,
@@ -53,6 +55,58 @@ def test_measurement_flip_compiles_in_physical_basis(target_only):
         compiled.remove_final_measurements(inplace=False)
     )
     assert state.probabilities([physical])[1] == pytest.approx(1.0)
+
+
+def _measurement_target_without_native_x(z_qubit):
+    target = Target(num_qubits=2)
+    calibrated = InstructionProperties(error=0.01)
+    target.add_instruction(HGate(), {(q,): calibrated for q in range(2)})
+    target.add_instruction(ZGate(), {(z_qubit,): calibrated})
+    target.add_instruction(CXGate(), {(0, 1): calibrated, (1, 0): calibrated})
+    target.add_instruction(Measure(), {(q,): calibrated for q in range(2)})
+    return target
+
+
+def test_measurement_twirl_synthesizes_x_from_a_sparse_native_basis():
+    target = _measurement_target_without_native_x(z_qubit=0)
+    circuit = QuantumCircuit(1, 1)
+    circuit.measure(0, 0)
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(optimization_level=0, measurement_twirling=True),
+    )
+
+    assert metrics["measurement_flip_map"] == {0: 1}
+    assert compiled.layout is not None
+    assert [entry.operation.name for entry in compiled.data] == [
+        "h",
+        "z",
+        "h",
+        "measure",
+    ]
+    for entry in compiled.data:
+        qubits = tuple(compiled.find_bit(bit).index for bit in entry.qubits)
+        assert target.instruction_supported(
+            operation_name=entry.operation.name, qargs=qubits
+        )
+    observed = BasicSimulator().run(compiled, shots=8).result().get_counts()
+    assert observed == {"1": 8}
+    assert apply_measurement_untwirl_counts(
+        observed, metrics["measurement_flip_map"]
+    ) == {"0": 8}
+
+
+def test_measurement_twirl_rejects_a_basis_unavailable_at_the_selected_qubit():
+    target = _measurement_target_without_native_x(z_qubit=1)
+    circuit = QuantumCircuit(1, 1)
+    circuit.measure(0, 0)
+    with pytest.raises(QBalanceError, match="Could not translate measurement twirl"):
+        pipeline.compile_one(
+            circuit,
+            SimpleNamespace(target=target),
+            StrategySpec(optimization_level=0, measurement_twirling=True),
+        )
 
 
 @pytest.mark.parametrize("consumer", ["if", "switch", "store_read", "store_write"])
@@ -345,16 +399,70 @@ def test_noise_aware_layout_places_measurements_on_readout_capable_qubits(intera
     assert compiled.find_bit(measured.qubits[0]).index == 1
 
 
-def test_noise_aware_layout_resolves_readout_requirements_inside_blocks():
+@pytest.mark.parametrize("instruction", ["measure", "reset"])
+def test_noise_aware_layout_resolves_native_requirements_inside_blocks(instruction):
     target = Target(num_qubits=2)
-    target.add_instruction(Measure(), {(0,): InstructionProperties(error=0.05)})
+    operation = Measure() if instruction == "measure" else Reset()
+    target.add_instruction(operation, {(0,): InstructionProperties(error=0.05)})
     circuit = QuantumCircuit(2, 1)
     with circuit.for_loop(range(1)):
-        circuit.measure(1, 0)
+        if instruction == "measure":
+            circuit.measure(1, 0)
+        else:
+            circuit.reset(1)
 
     layout = noise_aware_initial_layout(SimpleNamespace(target=target), circuit)
     assert layout[circuit.qubits[1]] == 0
     assert layout[circuit.qubits[0]] == 1
+
+
+@pytest.mark.parametrize("interaction", [False, True])
+def test_noise_aware_layout_selects_a_physical_qubit_with_native_reset(interaction):
+    target = Target(num_qubits=2)
+    calibrated = InstructionProperties(error=0.01)
+    target.add_instruction(XGate(), {(q,): calibrated for q in range(2)})
+    target.add_instruction(
+        Measure(), {(0,): calibrated, (1,): InstructionProperties(error=0.2)}
+    )
+    target.add_instruction(Reset(), {(1,): calibrated})
+    if interaction:
+        target.add_instruction(CXGate(), {(0, 1): calibrated, (1, 0): calibrated})
+    circuit = QuantumCircuit(2 if interaction else 1, 1)
+    circuit.x(0)
+    circuit.reset(0)
+    if interaction:
+        circuit.cx(0, 1)
+    circuit.measure(0, 0)
+
+    compiled, _ = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(optimization_level=0, layout_method=pipeline.NOISE_AWARE_LAYOUT),
+    )
+
+    reset = next(entry for entry in compiled.data if entry.operation.name == "reset")
+    assert compiled.find_bit(reset.qubits[0]).index == 1
+    assert BasicSimulator().run(compiled, shots=8).result().get_counts() == {"0": 8}
+
+
+def test_noise_aware_layout_reserves_a_reset_qubit_while_placing_readout():
+    target = Target(num_qubits=3)
+    calibrated = InstructionProperties(error=0.01)
+    target.add_instruction(XGate(), {(q,): calibrated for q in range(3)})
+    target.add_instruction(CXGate(), {(0, 1): calibrated, (1, 0): calibrated})
+    target.add_instruction(
+        Measure(), {(0,): calibrated, (1,): InstructionProperties(error=0.2)}
+    )
+    target.add_instruction(Reset(), {(0,): calibrated})
+    circuit = QuantumCircuit(2, 1)
+    circuit.x(1)
+    circuit.reset(1)
+    circuit.cx(0, 1)
+    circuit.measure(0, 0)
+
+    layout = noise_aware_initial_layout(SimpleNamespace(target=target), circuit)
+
+    assert [layout[qubit] for qubit in circuit.qubits] == [1, 0]
 
 
 def test_noise_aware_layout_reserves_the_remaining_readout_qubits():
@@ -378,6 +486,25 @@ def test_noise_aware_layout_reserves_the_remaining_readout_qubits():
     physical = [layout[qubit] for qubit in circuit.qubits]
     assert set(physical[:2]) == {2, 3}
     assert set(physical[2:]) == {0, 1}
+
+
+def test_noise_aware_layout_reserves_overlapping_native_support():
+    target = Target(num_qubits=4)
+    calibrated = InstructionProperties(error=0.01)
+    couplers = CouplingMap.from_full(4).get_edges()
+    target.add_instruction(CXGate(), {pair: calibrated for pair in couplers})
+    target.add_instruction(Measure(), {(q,): calibrated for q in (0, 1)})
+    target.add_instruction(Reset(), {(q,): calibrated for q in (1, 2)})
+    circuit = QuantumCircuit(4, 1)
+    circuit.cx(0, [1, 2, 3])
+    circuit.measure(1, 0)
+    circuit.reset([2, 3])
+
+    layout = noise_aware_initial_layout(SimpleNamespace(target=target), circuit)
+
+    assert layout[circuit.qubits[0]] == 3
+    assert layout[circuit.qubits[1]] == 0
+    assert {layout[qubit] for qubit in circuit.qubits[2:]} == {1, 2}
 
 
 def test_control_flow_depth_tracks_measurements_through_standalone_variables():
@@ -472,6 +599,87 @@ def test_noise_aware_layout_defers_when_no_connected_calibrated_placement_fits()
     )
     assert metrics["two_qubit_ops"] == 3
     assert metrics["estimated_error"] == 1.0
+
+
+def test_noise_aware_compile_retries_a_target_rejected_placement():
+    target = Target(num_qubits=3)
+    low_error = InstructionProperties(error=0.01)
+    high_error = InstructionProperties(error=0.3)
+    target.add_instruction(HGate(), {(2,): low_error})
+    target.add_instruction(
+        CXGate(),
+        {(0, 1): low_error, (1, 0): low_error, (1, 2): high_error, (2, 1): high_error},
+    )
+    target.add_instruction(
+        Measure(), {(0,): low_error, (1,): low_error, (2,): high_error}
+    )
+    circuit = QuantumCircuit(2, 2)
+    circuit.h(0)
+    circuit.cx(0, 1)
+    circuit.measure([0, 1], [0, 1])
+    backend = SimpleNamespace(target=target)
+    initial = noise_aware_initial_layout(backend, circuit)
+    assert initial[circuit.qubits[0]] != 2
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        backend,
+        StrategySpec(optimization_level=0, layout_method=pipeline.NOISE_AWARE_LAYOUT),
+        profile=True,
+    )
+
+    assert metrics["layout_fallback"] == "sabre"
+    assert metrics["pass_profile"]["passes"]
+    for entry in compiled.data:
+        assert target.instruction_supported(
+            operation_name=entry.operation.name,
+            qargs=tuple(compiled.find_bit(qubit).index for qubit in entry.qubits),
+        )
+    state = Statevector.from_instruction(
+        compiled.remove_final_measurements(inplace=False)
+    )
+    assert state.probabilities(compiled.layout.final_index_layout()) == pytest.approx(
+        [0.5, 0.0, 0.0, 0.5]
+    )
+
+
+@pytest.mark.parametrize("target_only", [False, True])
+def test_noise_aware_routing_avoids_a_broken_shortcut(target_only):
+    device = GenericBackendV2(
+        3, basis_gates=["x", "cx"], coupling_map=CouplingMap.from_full(3), seed=0
+    )
+    target = device.target
+    broken = {(0, 2), (2, 0)}
+    for pair in broken:
+        target.update_instruction_properties(
+            "cx", pair, InstructionProperties(error=1.0)
+        )
+    circuit = QuantumCircuit(3)
+    circuit.cx(0, 1)
+    circuit.cx(1, 2)
+    circuit.cx(2, 0)
+
+    backend = SimpleNamespace(target=target) if target_only else device
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        backend,
+        StrategySpec(
+            optimization_level=0,
+            layout_method=pipeline.NOISE_AWARE_LAYOUT,
+            routing_method="sabre",
+        ),
+    )
+
+    used = {
+        tuple(compiled.find_bit(qubit).index for qubit in entry.qubits)
+        for entry in compiled.data
+        if entry.operation.name == "cx"
+    }
+    assert used
+    assert not used.intersection(broken)
+    assert metrics["estimated_error"] < 1.0
+    assert Operator.from_circuit(compiled).equiv(Operator(circuit))
+    assert all(target["cx"][pair].error == 1.0 for pair in broken)
 
 
 def test_simulator_directives_do_not_add_error_or_layout_interactions():

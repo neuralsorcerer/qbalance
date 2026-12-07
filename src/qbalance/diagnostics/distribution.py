@@ -15,6 +15,10 @@ from typing import Tuple
 
 import numpy as np
 
+from qbalance.utils import _has_numpy_mask
+
+_FLOAT_DTYPE = np.dtype(float)
+
 
 def _normalized_cumsum(weights: np.ndarray) -> np.ndarray:
     """Return the cumulative sum of normalized weights, ending at exactly 1.
@@ -42,15 +46,23 @@ def _is_nonzero_number(value: object) -> bool:
     return isinstance(value, Number) and value != 0
 
 
+def _array_without_masks(x: Iterable[float]) -> np.ndarray:
+    if _has_numpy_mask(x) or (
+        isinstance(x, (list, tuple)) and any(map(_has_numpy_mask, x))
+    ):
+        raise ValueError("masked values must be removed before computing distances")
+    return np.asarray(x)
+
+
 def _as_1d_float_array(
-    x: Iterable[float], *, name: str, preserve_integers: bool = False
+    x: Iterable[float], *, name: str, preserve_precision: bool = False
 ) -> np.ndarray:
     """Return ``x`` as a one-dimensional numeric array.
 
     Args:
         x: Numeric samples: an array-like or any iterable, generators included.
         name: What ``x`` is, for the error messages.
-        preserve_integers: Keep integer values when narrowing would change them.
+        preserve_precision: Keep exact binary values when narrowing would change them.
 
     Returns:
         A 1-D float array, or exact samples when requested and required.
@@ -59,10 +71,10 @@ def _as_1d_float_array(
         ValueError: If a value is not a real number or ``x`` is not 1-D.
     """
     try:
-        raw = np.asarray(x)
+        raw = _array_without_masks(x)
         if raw.ndim == 0 and raw.dtype == object and isinstance(x, Iterable):
             x = list(x)
-            raw = np.asarray(x)
+            raw = _array_without_masks(x)
         if (
             raw.dtype.kind in "Mm"
             or np.iscomplexobj(raw)
@@ -71,11 +83,12 @@ def _as_1d_float_array(
                 and any(
                     np.iscomplexobj(value)
                     or isinstance(value, (np.datetime64, np.timedelta64))
+                    or _has_numpy_mask(value)
                     for value in raw.flat
                 )
             )
         ):
-            raise ValueError("complex and temporal values are not real numbers")
+            raise ValueError("expected real numeric values without masks")
         with np.errstate(over="raise", under="ignore"):
             values = np.asarray(raw, dtype=float)
         # Finite, nonzero values from a wider numeric type can become zero
@@ -105,32 +118,46 @@ def _as_1d_float_array(
 
     if values.ndim != 1:
         raise ValueError(f"{name} must be a one-dimensional iterable of real numbers.")
-    if (
-        preserve_integers
-        and (raw.dtype.kind in "iuO" or not isinstance(x, np.ndarray))
+    if not preserve_precision:
+        return values
+    check_original = raw.dtype.kind == "O" or (
+        (raw.dtype.kind in "iu" or not isinstance(x, np.ndarray))
         and np.any(np.abs(values) >= 2**53)
-        and np.all(np.isfinite(values))
-    ):
-        # A mixed input may already have been coerced to float by np.asarray,
-        # so consult the original values before declaring the support exact.
+    )
+    wider = raw.dtype.kind == "f" and raw.dtype.itemsize > _FLOAT_DTYPE.itemsize
+    if not (check_original or wider) or not np.all(np.isfinite(values)):
+        return values
+    if check_original:
+        # NumPy's common dtype can already have rounded part of a mixed
+        # input. Preserve comparable exact values from the original sequence.
         original = np.asarray(x, dtype=object)
-        if any(
-            isinstance(value, Integral) and int(value) != float(narrowed)
+        exact = [
+            _exact_binary_value(value, float(narrowed))
             for value, narrowed in zip(original, values)
-        ):
+        ]
+        if any(value != float(narrowed) for value, narrowed in zip(exact, values)):
             if raw.dtype.kind in "iu":
                 return raw
-            exact = [
-                int(value) if isinstance(value, Integral) else float(narrowed)
-                for value, narrowed in zip(original, values)
-            ]
             return np.asarray(exact, dtype=object)
+    if wider and np.any(raw != values):
+        return raw
     return values
+
+
+def _exact_binary_value(value: object, narrowed: float) -> int | float | Fraction:
+    """Preserve values with a power-of-two denominator for exact comparison."""
+    if isinstance(value, Integral):
+        return int(value)
+    if isinstance(value, np.floating):
+        return Fraction(*value.as_integer_ratio())
+    if isinstance(value, Fraction) and value.denominator.bit_count() == 1:
+        return value
+    return narrowed
 
 
 def _sample_array(x: Iterable[float]) -> np.ndarray:
     """Validate a nonempty array of finite samples."""
-    values = _as_1d_float_array(x, name="Input samples", preserve_integers=True)
+    values = _as_1d_float_array(x, name="Input samples", preserve_precision=True)
     if values.size == 0:
         raise ValueError("Input samples must be non-empty.")
     if values.dtype.kind != "O" and not np.all(np.isfinite(values)):
@@ -142,7 +169,7 @@ def _to_np(
     x: Iterable[float],
     w: Iterable[float] | None = None,
     *,
-    preserve_integer_weights: bool = False,
+    preserve_weight_precision: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Return validated samples and their weights, usually normalized.
 
@@ -152,7 +179,7 @@ def _to_np(
     Args:
         x: Samples.
         w (default: None): One weight per sample.
-        preserve_integer_weights: Keep integral weights that need exact
+        preserve_weight_precision: Keep binary weights that need exact
             normalization before they can be rounded to floats.
 
     Returns:
@@ -169,11 +196,11 @@ def _to_np(
         return values, weights
 
     weights = _as_1d_float_array(
-        w, name="Weights", preserve_integers=preserve_integer_weights
+        w, name="Weights", preserve_precision=preserve_weight_precision
     )
     if weights.shape != values.shape:
         raise ValueError("Weights must have the same length as samples.")
-    if weights.dtype.kind != "f":
+    if weights.dtype != _FLOAT_DTYPE:
         return values, weights
     if not np.all(np.isfinite(weights)):
         raise ValueError("Weights must be finite real numbers.")
@@ -217,7 +244,7 @@ def weighted_cdf(
     Raises:
         ValueError: If the samples or weights are invalid.
     """
-    xs, weights = _weighted_support(x, w, preserve_integer_weights=True)
+    xs, weights = _weighted_support(x, w, preserve_weight_precision=True)
     return xs, _normalized_cumsum(weights)
 
 
@@ -225,7 +252,7 @@ def _weighted_support(
     x: Iterable[float],
     w: Iterable[float] | None,
     *,
-    preserve_integer_weights: bool = False,
+    preserve_weight_precision: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Return the ordered distinct sample values and the mass at each one."""
     if w is None:
@@ -234,13 +261,9 @@ def _weighted_support(
         values, counts = np.unique(_sample_array(x), return_counts=True)
         return values, counts
 
-    values, weights = _to_np(x, w, preserve_integer_weights=preserve_integer_weights)
-    if weights.dtype.kind != "f":
-        masses = _integer_masses(values, weights)
-        support = sorted(masses)
-        return np.asarray(support, dtype=values.dtype), np.asarray(
-            [masses[point] for point in support], dtype=object
-        )
+    values, weights = _to_np(x, w, preserve_weight_precision=preserve_weight_precision)
+    if weights.dtype != _FLOAT_DTYPE:
+        weights = np.asarray(_integer_weights(len(values), weights), dtype=object)
     if np.all(weights == weights[0]):
         # Explicit uniform weights and the all-nonpositive fallback define
         # the same empirical CDF as an unweighted sample.
@@ -335,34 +358,38 @@ def _aligned_cdfs(
     return grid, cdf1, cdf2
 
 
-def _integer_scale(values: np.ndarray) -> tuple[list[int], int]:
+def _integer_scale(values: Iterable[int | float | Fraction]) -> tuple[list[int], int]:
     """Express numbers as integers with a common power-of-two denominator."""
     ratios = [
-        (
-            (int(value), 1)
-            if isinstance(value, Integral)
-            else float(value).as_integer_ratio()
-        )
+        (int(value), 1) if isinstance(value, Integral) else value.as_integer_ratio()
         for value in values
     ]
     scale = max(denominator for _, denominator in ratios)
     return [numerator * (scale // divisor) for numerator, divisor in ratios], scale
 
 
-def _integer_masses(x: np.ndarray, w: np.ndarray | None) -> dict[int | float, int]:
-    """Sum the sample weights per coordinate with a common integer scale."""
-    if w is None or np.max(w) <= 0.0:
-        weights = [1] * len(x)
-    else:
-        weights, _ = _integer_scale(np.maximum(w, 0))
-    result: dict[int | float, int] = {}
+def _integer_weights(size: int, weights: np.ndarray | None) -> list[int]:
+    """Return nonnegative weights with a common integer scale."""
+    if weights is None or np.max(weights) <= 0.0:
+        return [1] * size
+    exact, _ = _integer_scale(np.maximum(weights, 0))
+    return exact
+
+
+def _integer_masses(
+    x: np.ndarray, w: np.ndarray | None
+) -> dict[int | float | Fraction, int]:
+    """Sum the sample weights at each exact coordinate."""
+    weights = _integer_weights(len(x), w)
+    result: dict[int | float | Fraction, int] = {}
     for point, weight in zip(x.tolist(), weights):
+        if isinstance(point, np.floating):
+            point = Fraction(*point.as_integer_ratio())
         result[point] = result.get(point, 0) + weight
     return result
 
 
 def _exact_distance(
-    grid: np.ndarray,
     x1: np.ndarray,
     x2: np.ndarray,
     w1: np.ndarray | None,
@@ -374,6 +401,7 @@ def _exact_distance(
     a, b = _integer_masses(x1, w1), _integer_masses(x2, w2)
     total_a, total_b = sum(a.values()), sum(b.values())
     denominator = total_a * total_b
+    grid = sorted(a.keys() | b.keys())
     coords, coord_scale = _integer_scale(grid)
     cumulative = 0
     result = 0
@@ -404,23 +432,24 @@ def _distance(
 ) -> float:
     # Keep the original weights for cases where the two CDFs nearly cancel,
     # including generator inputs that cannot be iterated a second time.
-    a = _as_1d_float_array(x1, name="Input samples", preserve_integers=True)
-    b = _as_1d_float_array(x2, name="Input samples", preserve_integers=True)
+    a = _as_1d_float_array(x1, name="Input samples", preserve_precision=True)
+    b = _as_1d_float_array(x2, name="Input samples", preserve_precision=True)
     wa = (
         None
         if w1 is None
-        else _as_1d_float_array(w1, name="Weights", preserve_integers=True)
+        else _as_1d_float_array(w1, name="Weights", preserve_precision=True)
     )
     wb = (
         None
         if w2 is None
-        else _as_1d_float_array(w2, name="Weights", preserve_integers=True)
+        else _as_1d_float_array(w2, name="Weights", preserve_precision=True)
     )
-    if any(array is not None and array.dtype.kind != "f" for array in (a, b, wa, wb)):
+    if any(
+        array is not None and array.dtype != _FLOAT_DTYPE for array in (a, b, wa, wb)
+    ):
         _to_np(a, wa)
         _to_np(b, wb)
-        grid = np.asarray(sorted(set(a.tolist()) | set(b.tolist())), dtype=object)
-        return _exact_distance(grid, a, b, wa, wb, metric)
+        return _exact_distance(a, b, wa, wb, metric)
 
     grid, c1, c2 = _aligned_cdfs(a, b, wa, wb, center_upper_tail=True)
     delta = np.abs(c1 - c2)
@@ -437,14 +466,14 @@ def _distance(
         for w in (wa, wb)
         if w is not None and np.any(w > 0)
     ):
-        return _exact_distance(grid, a, b, wa, wb, metric)
+        return _exact_distance(a, b, wa, wb, metric)
 
     try:
         result = measure(delta)
     except ValueError:
         # A rounded CDF can push an area just beyond float range even when
         # the exact statistic fits. Validation already ran on these inputs.
-        return _exact_distance(grid, a, b, wa, wb, metric)
+        return _exact_distance(a, b, wa, wb, metric)
     if wa is None and wb is None:
         return result
     # An interval whose difference is smaller than sqrt(eps) times the
@@ -455,7 +484,7 @@ def _distance(
         bound = np.maximum(np.abs(c1), np.abs(c2)) * np.sqrt(np.finfo(float).eps)
     uncertain = (bound > 0.0) & (delta <= bound)
     if np.any(uncertain) and measure(np.where(uncertain, bound, 0.0)) >= result:
-        return _exact_distance(grid, a, b, wa, wb, metric)
+        return _exact_distance(a, b, wa, wb, metric)
     return result
 
 

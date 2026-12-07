@@ -201,6 +201,26 @@ def test_run_counts_recovers_loose_classical_slots():
     assert sum(counts.values()) == 50
 
 
+@pytest.mark.parametrize("batch_auxiliary_experiment", [False, True])
+def test_run_counts_selects_the_submitted_qiskit_experiment(batch_auxiliary_experiment):
+    from qiskit import QuantumCircuit
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    class ProviderBackend(BasicSimulator):
+        def run(self, run_input, **options):
+            if batch_auxiliary_experiment:
+                auxiliary = QuantumCircuit(1, 1, name="provider_auxiliary")
+                auxiliary.measure(0, 0)
+                return super().run([auxiliary, run_input], **options)
+            return super().run(run_input.copy(name="provider_submission"), **options)
+
+    circuit = QuantumCircuit(1, 1, name="user_circuit")
+    circuit.x(0)
+    circuit.measure(0, 0)
+
+    assert runner.run_counts(ProviderBackend(), circuit, shots=5) == {"1": 5}
+
+
 def test_run_counts_formats_hardware_outcomes_and_unwraps_one_experiment():
     from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
 
@@ -379,6 +399,37 @@ def test_aer_preserves_classical_only_switch_and_while(control, expected):
         with circuit.while_loop((circuit.clbits[1], 1)):
             circuit.store(circuit.clbits[0], True)
             circuit.store(circuit.clbits[1], False)
+    original = circuit.copy()
+
+    assert runner.run_counts(aer.AerSimulator(), circuit, shots=4) == {expected: 4}
+    assert circuit == original
+
+
+@pytest.mark.parametrize(
+    "control, expected", [("if", "11"), ("while", "01"), ("switch", "11")]
+)
+def test_aer_executes_literal_register_bit_conditions(control, expected):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    circuit = QuantumCircuit(1, 2)
+    circuit.store(circuit.clbits[1], True)
+    test_bit = expr.index(circuit.cregs[0], 1)
+    if control == "if":
+        with circuit.if_test(test_bit):
+            circuit.x(0)
+    elif control == "while":
+        with circuit.while_loop(test_bit):
+            circuit.x(0)
+            circuit.store(circuit.clbits[1], False)
+    else:
+        with circuit.switch(test_bit) as case:
+            with case(1):
+                circuit.x(0)
+            with case(0):
+                circuit.reset(0)
+    circuit.measure(0, 0)
     original = circuit.copy()
 
     assert runner.run_counts(aer.AerSimulator(), circuit, shots=4) == {expected: 4}

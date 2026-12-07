@@ -7,14 +7,16 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import os
 import shutil
 import tempfile
 import zipfile
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from fractions import Fraction
+from importlib.metadata import Distribution, entry_points
 from numbers import Integral
 from pathlib import Path
 from statistics import mean
@@ -40,6 +42,7 @@ from qbalance.dataset import (
 )
 from qbalance.dataset import CircuitRecord as DatasetCircuitRecord
 from qbalance.dataset import (
+    _index_payload,
     check_dataset_output_directory,
     check_dataset_output_file,
     load_dataset,
@@ -160,26 +163,39 @@ class BalancedWorkload:
             )
 
         diagnostics = self.selection_diagnostics()
-        objective_deltas = [
-            float(item["objective_delta"])
-            for item in diagnostics.values()
-            if _is_finite_number(item.get("objective_delta"))
-        ]
         comparable = [
-            float(item["objective_delta"])
+            item
             for item in diagnostics.values()
-            if item.get("objective_improved") is not None
-            and _is_finite_number(item.get("objective_delta"))
+            if item["objective_improved"] is not None
         ]
-        # objective_improved means "no worse" (ties included, as for the
-        # regression guard); the headline separates real gains from ties, or
-        # a run that kept every baseline would read as improving every circuit.
-        improved = sum(1 for delta in comparable if delta < 0.0)
-        unchanged = sum(1 for delta in comparable if delta == 0.0)
-        if objective_deltas:
+        if comparable:
+            deltas = [item["objective_delta"] for item in comparable]
+            if None in deltas:
+                # Some individual changes can exceed the float range while
+                # their mean fits. Accumulate their signed terms exactly.
+                total = sum(
+                    (
+                        Fraction(item["objective_terms"]["selected"][key])
+                        - Fraction(item["objective_terms"]["baseline"][key])
+                        for item in comparable
+                        for key in item["comparable_objective_terms"]
+                    ),
+                    Fraction(),
+                )
+                average = finite_float_or_none(total / len(comparable))
+            else:
+                average = mean(deltas)
+            mean_text = f"{average:.4g}" if average is not None else "n/a"
+            # A comparable null delta is an out-of-range change with a known
+            # direction. Keep it in the counts alongside ordinary deltas.
+            improved = sum(
+                item["objective_improved"] is True and item["objective_delta"] != 0.0
+                for item in comparable
+            )
+            unchanged = sum(delta == 0.0 for delta in deltas)
             lines.append(
                 "  objective deltas: "
-                f"mean={mean(objective_deltas):.4g} "
+                f"mean={mean_text} "
                 f"improved={improved}/{len(comparable)} "
                 f"unchanged={unchanged}/{len(comparable)}"
             )
@@ -376,7 +392,8 @@ class BalancedWorkload:
             FileExistsError: If ``out_dir`` exists and ``overwrite`` is false.
             NotADirectoryError: If ``out_dir`` exists but is not a directory.
             ValueError: If ``overwrite`` is not a boolean or overwriting would
-                delete this workload's own dataset.
+                delete this workload's own dataset. Also raised when a copied
+                QPY artifact does not match its schedule.
         """
         overwrite = validate_flag("overwrite", overwrite)
         out_dir = Path(out_dir)
@@ -394,7 +411,9 @@ class BalancedWorkload:
 
         # Written beside out_dir and swapped in at the end, so a save that
         # fails midway leaves an existing one intact rather than deleted.
-        with replacing_directory(out_dir, overwrite=overwrite) as staging:
+        with replacing_directory(
+            out_dir, overwrite=overwrite, require_directory=True
+        ) as staging:
             self._write_to(staging)
 
     def _write_to(self, out_dir: Path) -> None:
@@ -402,16 +421,25 @@ class BalancedWorkload:
         # Copy this workload's artifacts, plus selection metadata
         (out_dir / "dataset").mkdir(parents=True, exist_ok=True)
         for rec in self.dataset.records:
-            shutil.copy2(
-                self.dataset.root / rec.artifact, out_dir / "dataset" / rec.artifact
-            )
+            destination = out_dir / "dataset" / rec.artifact
+            shutil.copy2(self.dataset.root / rec.artifact, destination)
+            expected_digest = (rec.schedule or {}).get("qpy_sha256")
+            if expected_digest is not None:
+                # Verify the actual copy in case the source changed after the
+                # index was loaded or while the artifact was being copied.
+                with destination.open("rb") as handle:
+                    digest = hashlib.file_digest(handle, "sha256").hexdigest()
+                if digest != expected_digest:
+                    raise ValueError(
+                        f"Record {rec.name!r}: QPY file does not match its schedule"
+                    )
         # Write an index for exactly these records.  Copying the source index
         # instead breaks every workload built on a split(): that index still
         # lists the other half's records, whose artifacts are not copied, so
         # load_balanced_workload rejects its own output.
         dump_json(
             out_dir / "dataset" / DATASET_INDEX,
-            {"version": 1, "records": [asdict(rec) for rec in self.dataset.records]},
+            _index_payload(self.dataset.records),
         )
 
         # Save results
@@ -849,10 +877,11 @@ class Workload:
         # Calibrations change under an unchanged name and spec (daily, on
         # hardware), and layouts and error estimates derive from them.
         calibration = _calibration_fingerprint(backend)
+        plugins = _transpiler_plugin_fingerprint()
         backend_key = (
             None
-            if calibration == "unknown"
-            else f"{self.backend_spec}|cal={calibration}"
+            if calibration == "unknown" or plugins is None
+            else f"{self.backend_spec}|cal={calibration}|plugins={plugins}"
         )
         rng = np.random.default_rng(seed)
         cache_root = Path(cache_root) if cache_root is not None else None
@@ -1380,17 +1409,14 @@ def _strategy_failure_reason(
     return None
 
 
-def _is_finite_number(value: Any) -> bool:
-    """Return True when *value* can be safely used as a finite float."""
-    return finite_float_or_none(value) is not None
-
-
 def _finite_report_value(value: Any) -> int | float | None:
     """Keep integer metrics exact while enforcing the existing finite range."""
+    converted = finite_float_or_none(value)
+    if converted is None:
+        return None
     if isinstance(value, np.ndarray) and value.ndim == 0 and value.dtype.kind in "iuO":
         value = value.item()
-    converted = finite_float_or_none(value)
-    if converted is not None and isinstance(value, Integral):
+    if isinstance(value, Integral):
         integer = int(value)
         if integer != converted:
             return integer
@@ -1496,6 +1522,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
     assert isinstance(metrics, Mapping)
 
     stored = metrics.get("objective_score")
+    score = finite_float_or_none(stored)
     if (
         isinstance(stored, np.ndarray)
         and stored.ndim == 0
@@ -1504,9 +1531,8 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
         stored = stored.item()
     # A legacy boolean is not a recorded score. Fall back to the weighted
     # metrics instead of letting false rank as zero.
-    score = (
-        None if isinstance(stored, (bool, np.bool_)) else finite_float_or_none(stored)
-    )
+    if isinstance(stored, (bool, np.bool_)):
+        score = None
     derived = _derived_objective_score(metrics, objective)
     if score is not None:
         return float("inf") if math.isinf(derived) else score
@@ -1520,7 +1546,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 # Bump whenever compile_ensemble's output for unchanged inputs changes, so
 # entries written by the previous pipeline are no longer served.
-_COMPILE_CACHE_VERSION = 17
+_COMPILE_CACHE_VERSION = 21
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:
@@ -1674,6 +1700,33 @@ def _calibration_fingerprint(backend: Any) -> str:
     return stable_hash_str(repr(items)) if items else "none"
 
 
+def _transpiler_plugin_fingerprint() -> str | None:
+    """Identify the installed Qiskit compiler plugins and their versions."""
+    plugins: list[tuple[str, str, str, str, str]] = []
+    providers: dict[Distribution, tuple[str, str]] = {}
+    try:
+        for entry in entry_points():
+            if not entry.group.startswith("qiskit.transpiler.") and entry.group not in (
+                "qiskit.synthesis",
+                "qiskit.unitary_synthesis",
+            ):
+                continue
+            dist = entry.dist
+            if dist is None:
+                return None
+            if dist not in providers:
+                fields = dist.metadata
+                name, version = fields.get("Name"), fields.get("Version")
+                if not name or not version:
+                    return None
+                providers[dist] = (name, version)
+            plugins.append((entry.group, entry.name, entry.value, *providers[dist]))
+    except (OSError, TypeError, ValueError):
+        return None
+    # Keep discovery order for plugins registered under the same name.
+    return stable_hash_str(repr(sorted(plugins, key=lambda plugin: plugin[:2])))
+
+
 def _qiskit_version() -> str:
     """Return the installed qiskit version, or ``"unknown"`` when unavailable."""
     try:
@@ -1707,8 +1760,9 @@ def _compile_cached(
         profile: Whether pass-level transpiler profiling is enabled.
         cache_root: Compile-cache directory; the platform cache when ``None``.
         backend_key (default: ""): Backend spec string that resolved to
-            ``backend`` (``adjust`` appends its calibration fingerprint).
-            Pass ``None`` to bypass the cache when calibration lookup failed.
+            ``backend`` (``adjust`` appends calibration and compiler plugin
+            fingerprints). Pass ``None`` to bypass the cache when these
+            inputs cannot be fingerprinted.
             Backend display names are not unique -- every
             ``fake:generic:N:SEED`` shares one name while carrying different
             calibration data, and a device keeps its name across

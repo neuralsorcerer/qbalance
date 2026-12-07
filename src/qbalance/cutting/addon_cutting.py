@@ -32,6 +32,7 @@ from qbalance.logging import get_logger
 from qbalance.utils import (
     SCHEDULING_DIRECTIVES,
     _contains_measurement,
+    _is_zero_trip_loop,
     bit_index,
     instruction_parts,
     is_terminal_measurement,
@@ -39,6 +40,39 @@ from qbalance.utils import (
 )
 
 log = get_logger(__name__)
+
+
+def _with_cuttable_gate_matrices(circuit: Any) -> Any:
+    """Supply matrices for defined two-qubit gates the finder cannot read."""
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Gate
+    from qiskit.circuit.exceptions import CircuitError
+    from qiskit.circuit.library import UnitaryGate
+    from qiskit.quantum_info import Operator
+
+    if not isinstance(circuit, QuantumCircuit):
+        return circuit
+    normalized = circuit
+    for index, entry in enumerate(circuit.data):
+        gate = entry.operation
+        if (
+            not isinstance(gate, Gate)
+            or gate.num_qubits != 2
+            or gate.is_parameterized()
+        ):
+            continue
+        try:
+            gate.to_matrix()
+        except CircuitError:
+            if gate.definition is None:
+                continue
+            # Qiskit can construct this matrix from the gate definition, but
+            # the cut finder only calls the gate's own to_matrix method.
+            matrix = UnitaryGate(Operator(gate).data, label=gate.label or gate.name)
+            if normalized is circuit:
+                normalized = circuit.copy()
+            normalized.data[index] = entry.replace(operation=matrix)
+    return normalized
 
 
 def find_cuts_best_effort(
@@ -49,8 +83,9 @@ def find_cuts_best_effort(
 ) -> Tuple[Any, Dict[str, Any]]:
     """Find gate and wire cuts that fit ``circuit`` into narrower subcircuits.
 
-    This is ``qiskit_addon_cutting.find_cuts`` with the given optimization
-    parameters and subcircuit width.
+    This runs ``qiskit_addon_cutting.find_cuts`` with the given optimization
+    parameters and subcircuit width. Defined, bound two-qubit gates can
+    supply a matrix through their Qiskit definitions.
 
     Args:
         circuit: Circuit to cut; it must carry no classical bits.
@@ -108,7 +143,9 @@ def find_cuts_best_effort(
         constraints = DeviceConstraints(max_subcircuit_width=subcircuit_qubits)
 
     cut_circuit, meta = find_cuts(
-        circuit, optimization=optimization, constraints=constraints
+        _with_cuttable_gate_matrices(circuit),
+        optimization=optimization,
+        constraints=constraints,
     )
     return cut_circuit, dict(meta)
 
@@ -162,8 +199,8 @@ def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
 
     qiskit-addon-cutting rejects circuits with classical bits and gates on
     more than two qubits, so measurements are split off (they define the
-    observable instead). Scheduling directives and independent classical
-    stores are dropped, and wider gates are unrolled.
+    observable instead). Scheduling directives, zero-trip loops and independent
+    classical stores are dropped, and wider gates are unrolled.
     """
     from qiskit import QuantumCircuit
     from qiskit.transpiler import PassManager
@@ -183,7 +220,7 @@ def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
                 raise ValueError("Circuit cutting supports only terminal measurements.")
             measured.append(bit_index(circuit, qargs[0]))
             continue
-        if name in SCHEDULING_DIRECTIVES or name == "store":
+        if name in SCHEDULING_DIRECTIVES or name == "store" or _is_zero_trip_loop(inst):
             continue
         if _uses_classical_data(inst, cargs):
             raise ValueError(
@@ -348,6 +385,7 @@ def prepare_cutting_experiment(
 
     try:
         import qiskit_addon_cutting as addon
+        from qiskit.converters import circuit_to_dag
         from qiskit.quantum_info import PauliList
     except Exception as e:
         raise OptionalDependencyError(
@@ -360,9 +398,13 @@ def prepare_cutting_experiment(
         # Every qubit stays in |0>: there is nothing to cut, and the parity of
         # the measured qubits is exactly +1 whichever way it runs.
         return None
-    cut_circuit, meta = find_cuts_best_effort(
-        compact, width_limit, max_backjumps=max_backjumps, max_gamma=max_gamma
-    )
+    components = circuit_to_dag(compact).separable_circuits(remove_idle_qubits=True)
+    if any(component.num_qubits() > width_limit for component in components):
+        cut_circuit, meta = find_cuts_best_effort(
+            compact, width_limit, max_backjumps=max_backjumps, max_gamma=max_gamma
+        )
+    else:
+        cut_circuit, meta = compact, {}
     cuts = [tuple(cut) for cut in meta.get("cuts", [])]
 
     width = compact.num_qubits

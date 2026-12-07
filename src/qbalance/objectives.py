@@ -16,7 +16,7 @@ from typing import Any, Collection, Iterator, Mapping, Tuple
 
 import numpy as np
 
-from qbalance.utils import finite_float_or_none
+from qbalance.utils import _has_numpy_mask, finite_float_or_none
 
 
 def _sum_finite_terms(terms: Collection[float]) -> float:
@@ -51,11 +51,18 @@ class Objective:
         copied_weights = dict(self.weights)
         valid_weights: list[tuple[str, float]] = []
         for key, weight in copied_weights.items():
-            if isinstance(weight, np.ndarray) and weight.ndim == 0:
+            if (
+                isinstance(weight, np.ndarray)
+                and weight.ndim == 0
+                and not _has_numpy_mask(weight)
+            ):
                 # Scalar arrays can be mutated even when the outer mapping
                 # is frozen. Keep temporal scalars invalid as numeric weights.
                 weight = weight[()] if weight.dtype.kind in "Mm" else weight.item()
                 copied_weights[key] = weight
+            if _has_numpy_mask(weight):
+                copied_weights[key] = math.nan
+                continue
             weight_f = finite_float_or_none(weight)
             if weight_f is None:
                 continue
@@ -105,7 +112,8 @@ def load_objective(path: Path | str) -> Objective:
     ``"weights"`` mapping, or a saved-results-style object containing an
     ``"objective"`` mapping.  The loader is intentionally stricter than
     :class:`Objective`: every loaded metric name must be a non-empty string and
-    every loaded weight must be numeric, finite, and not a boolean.
+    occur only once, and every loaded weight must be numeric, finite, and not
+    a boolean.
 
     Args:
         path: JSON file containing objective weights.
@@ -120,11 +128,24 @@ def load_objective(path: Path | str) -> Objective:
     import json
 
     source = Path(path)
+    duplicates: list[tuple[dict[str, Any], str]] = []
+
+    def read_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        mapping = dict(pairs)
+        if len(mapping) != len(pairs):
+            seen: set[str] = set()
+            for key, _ in pairs:
+                if key in seen:
+                    duplicates.append((mapping, key))
+                seen.add(key)
+        return mapping
+
     try:
         payload = json.loads(
             source.read_bytes(),
             parse_float=Decimal,
             parse_constant=lambda constant: _raise_invalid_json_constant(constant),
+            object_pairs_hook=read_object,
         )
     except (json.JSONDecodeError, UnicodeDecodeError, InvalidOperation) as exc:
         raise ValueError(f"Invalid objective JSON in {source}: {exc}") from exc
@@ -132,6 +153,11 @@ def load_objective(path: Path | str) -> Objective:
         raise ValueError(f"Could not read objective JSON from {source}: {exc}") from exc
 
     weights = _objective_weights_from_payload(payload)
+    for mapping, name in duplicates:
+        if mapping is weights or (
+            mapping is payload and name in ("weights", "objective")
+        ):
+            raise ValueError(f"Duplicate objective JSON field {name!r} in {source}")
     return Objective(_normalize_objective_weights(weights))
 
 

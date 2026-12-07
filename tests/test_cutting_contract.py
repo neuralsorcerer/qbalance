@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from dataclasses import replace
-from math import pi
+from math import pi, sqrt
 from types import SimpleNamespace
 
 import pytest
@@ -208,6 +208,59 @@ def test_cutting_rejects_an_oversized_partition(monkeypatch):
         prepare_cutting_experiment(circuit, 2)
 
 
+def test_fitting_components_preserve_defined_state_preparation():
+    pytest.importorskip("qiskit_addon_cutting")
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import transpile
+
+    circuit = QuantumCircuit(4, 3)
+    amplitude = 1 / sqrt(2)
+    circuit.initialize([amplitude, 0, 0, 0, 0, 0, 0, amplitude], [0, 1, 2])
+    circuit.x(3)
+    circuit.measure([0, 1, 3], [0, 1, 2])
+
+    experiment = prepare_cutting_experiment(circuit, 3)
+
+    assert experiment.metadata["cut_count"] == 0
+    assert experiment.metadata["subcircuit_widths"] == [3, 1]
+    backend = aer.AerSimulator()
+    compiled = {
+        label: transpile(subexperiments, backend, optimization_level=0)
+        for label, subexperiments in experiment.subexperiments.items()
+    }
+    assert run_cutting_experiment(
+        experiment, compiled, backend, shots=32, seed=3
+    ) == pytest.approx(-1.0)
+
+
+def test_cutting_uses_defined_two_qubit_gate_without_matrix_method():
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit import transpile
+
+    definition = QuantumCircuit(2)
+    definition.cx(0, 1)
+    gate = definition.to_gate(label="defined_cx")
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.append(gate, [0, 1])
+    circuit.x(1)
+    circuit.measure([0, 1], [0, 1])
+
+    experiment = prepare_cutting_experiment(circuit, 1)
+
+    assert experiment.metadata["cut_types"] == ["Gate Cut"]
+    assert experiment.metadata["subcircuit_widths"] == [1, 1]
+    assert circuit.data[1].operation == gate
+    backend = BasicSimulator()
+    compiled = {
+        label: transpile(subexperiments, backend, optimization_level=0)
+        for label, subexperiments in experiment.subexperiments.items()
+    }
+    assert run_cutting_experiment(
+        experiment, compiled, backend, shots=4096, seed=4
+    ) == pytest.approx(-1.0, abs=0.15)
+
+
 def test_cut_prunes_zero_weight_maps_before_enumerating():
     pytest.importorskip("qiskit_addon_cutting")
     circuit = QuantumCircuit(2, 2)
@@ -258,6 +311,23 @@ def test_cut_ignores_store_to_an_unmeasured_bit():
     experiment = prepare_cutting_experiment(circuit, 1)
 
     assert experiment.measured_qubits == [0]
+    assert run_cutting_experiment(
+        experiment, experiment.subexperiments, BasicSimulator(), shots=4, seed=5
+    ) == pytest.approx(-1.0)
+
+
+def test_cut_ignores_a_classical_write_in_a_zero_trip_loop():
+    pytest.importorskip("qiskit_addon_cutting")
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.h(1)
+    circuit.h(1)
+    circuit.measure([0, 1], [0, 1])
+    with circuit.for_loop(range(0)):
+        circuit.store(circuit.clbits[0], False)
+
+    experiment = prepare_cutting_experiment(circuit, 1)
+    assert experiment.measured_qubits == [0, 1]
     assert run_cutting_experiment(
         experiment, experiment.subexperiments, BasicSimulator(), shots=4, seed=5
     ) == pytest.approx(-1.0)

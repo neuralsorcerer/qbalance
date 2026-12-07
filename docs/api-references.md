@@ -702,13 +702,16 @@ ValueError: alpha must be a finite positive value
 
 Compiles `circuit` once with Qiskit's preset pass manager, which honors `optimization_level`, `layout_method`, `routing_method`, `translation_method`, and `seed_transpiler` (the noise-aware layout is passed as `initial_layout`), and expands the result into its twirl instances: Pauli twirling of the compiled, target-native circuit into `num_twirls` instances; then, per instance, a fresh measurement-twirl pattern (instance $i$ seeded with `seed_suppression` $+\,i$) and, last, dynamical decoupling, so the padding is scheduled around every inserted gate. Without twirling there is one instance. A backend without a transpiler `Target` falls back to translation-only compilation, which ignores the optimization level, layout, and routing. A noise-aware layout, measurement twirl, or DD pass that fails is logged and skipped (the default layout is used, and `dd_applied` reports whether DD was applied), but a Pauli twirl that cannot be applied raises `QBalanceError`: continuing untwirled would report a twirled strategy that twirled nothing, so `adjust` and `run_matrix` record the strategy as a compile failure instead.
 
+When the noise-aware search finds a usable placement on a standard Qiskit target, routing excludes couplers calibrated at error 1.0. A fallback compilation uses the backend's original target.
+
 The metrics describe the whole ensemble:
 
 - `depth`, `size`, `width`, `two_qubit_ops`, `estimated_error`: the maxima over the instances. `depth` and `size` count operations only (see [utilities](#utilities-qbalanceutils)); `two_qubit_ops` counts instructions on exactly two qubits other than `barrier` and `delay`; `estimated_error` is [`estimate_circuit_error`](#estimate_circuit_error). Each counts what one shot executes: a control-flow instruction contributes what its blocks run, a `for_loop`'s body once per index, the costliest branch of an `if_else` or `switch_case`, and a `while_loop`'s or `box`'s body once (a while loop's iteration count is known only at run time).
 - `compile_time_s` measures elapsed seconds for layout selection, pass manager construction, transpilation, and the requested suppression passes across all instances.
+- `layout_fallback` is `"sabre"` when an incompatible noise-aware placement compiles successfully with a SABRE retry.
 - `twirl_instances`; `measurement_flip_maps`, one classical-bit flip map per instance, and `measurement_flip_map`, the first of them.
 - `dd_applied` (every instance received at least one DD pulse) and, when true, `dd_sequence_applied`.
-- `sampling_overhead`: [`zne_sampling_overhead`](#zne_sampling_overhead) of the strategy's factors and degree for a ZNE strategy, otherwise 1.0.
+- `sampling_overhead` gives [`zne_sampling_overhead`](#zne_sampling_overhead) for the strategy's factors and degree when ZNE is enabled. The compile-time default is 1.0. M3 calibration shots and the additional variance of readout correction are outside this estimate. [Scalable mitigation of measurement errors on quantum computers](https://www.alphaxiv.org/abs/2108.12518)
 - `pass_profile`, with `profile=True` (see [profiling](#profilereport-passprofile-make_callback)).
 
 ```pycon
@@ -792,7 +795,7 @@ over the circuit's operations $i$, with $e_i$ the backend's calibrated error for
 The layout behind `layout_method="qbalance_noise_aware"`.
 
 - Physical qubit $p$ gets the error score $r_p - 10^{-3}\left(T_{1,p}/\tilde T_1 + T_{2,p}/\tilde T_2\right)$: its readout error $r_p$, with coherence relative to the backend medians $\tilde T_1$ and $\tilde T_2$ as a tie-breaker (a missing value counts as the median).
-- When the target reports measurement support, the search reserves physical readout slots for logical qubits measured at any point, including inside control flow.
+- The search reserves physical readout slots for measured logical qubits. On targets with partial native reset support, it also reserves reset-capable qubits for logical qubits that need them. These constraints apply inside control flow too.
 - Two logical qubits interact when a gate acts on both. A gate on three or more qubits makes every pair of its qubits interact. `for_loop` contributes the interactions in its reachable iterations. For an `if_else` or `switch_case`, each pair gets its highest weight across the branches.
 - With a coupling map, the search excludes couplers with calibrated error 1.0. It places the busiest logical qubit first, then the one most connected to those already placed. It prefers free physical qubits with the fewest routing hops to the placed partners, breaking ties by readout and routing error. A directly coupled pair costs its calibrated two-qubit error. When both orientations of a parameter-free gate are calibrated, the final score also accounts for its direction. A pair $h$ hops apart costs one median two-qubit gate error, three more per extra hop, and any readout error added by routing. The search examines starts in rank order and keeps the cheapest of up to 24 reachable placements. Qiskit chooses its default layout when the search finds no reachable placement.
 - Without a coupling map, the best-scoring qubits go to the busiest logical qubits.
@@ -835,7 +838,7 @@ Wraps Qiskit's `pauli_twirl_2q_gates` and returns `num_twirls` circuits. It appl
 
 `qbalance.transpile.suppression.apply_measurement_twirling(circuit, seed=None) -> (circuit, flip_map)`
 
-Flips each terminal measurement at random: with probability 1/2, an `X` is inserted just before it and its classical bit is recorded in the flip map. A measurement is terminal when no later instruction other than `barrier` or `delay` acts on its qubit or classical bit; other measurements are left alone.
+Flips each terminal measurement at random: with probability 1/2, an `X` is inserted just before it and its classical bit is recorded in the flip map. A measurement is terminal when no later executed instruction other than `barrier` or `delay` acts on its qubit or classical bit. A `for` loop with zero iterations has no effect on terminal measurement eligibility.
 
 ```pycon
 >>> from qbalance.transpile.suppression import apply_measurement_twirling
@@ -939,7 +942,7 @@ Structural metrics of any circuit, with the definitions of the compile metrics: 
 
 `qbalance.execution.run_counts(backend, circuit, shots=1024, seed_simulator=None, seed_transpiler=None) -> dict[str, int]`
 
-Runs a compiled circuit and returns its counts. A backend without `run` is wrapped in `AerSimulator.from_backend`. Seeds are passed only to `run` methods that accept them. `shots` must be a positive integer and the seeds integers or `None`. Boolean values are rejected. Circuits need at least one measurement, which can be inside control flow. Numeric outcomes are formatted using the circuit's classical memory width. Count keys are flat if classical registers do not partition the memory slots in order. For Aer through 0.18.4, the runner prepares an execution copy when needed to remove unread standalone `Bool` declarations, convert a store with a literal register index to a direct bit write, or supply a quantum wire for classical-only two-arm `if/else` instructions, multi-case switches, and while loops. Standalone classical-variable reads on those versions raise an error before submission because they can abort the simulator.
+Runs a compiled circuit and returns its counts. A backend without `run` is wrapped in `AerSimulator.from_backend`. Seeds are passed only to `run` methods that accept them. `shots` must be a positive integer and the seeds integers or `None`. Boolean values are rejected. Circuits need at least one measurement, which can be inside control flow. Numeric outcomes are formatted using the circuit's classical memory width. Count keys are flat if classical registers do not partition the memory slots in order. For Aer through 0.18.4, the runner prepares an execution copy when needed to remove unread standalone `Bool` declarations, convert literal classical-register indices to direct bit references in stores and conditions, or supply a quantum wire for classical-only two-arm `if/else` instructions, multi-case switches, and while loops. Standalone classical-variable reads on those versions raise an error before submission because they can abort the simulator.
 
 ```pycon
 >>> from qbalance.execution import run_counts
@@ -972,7 +975,7 @@ Bookkeeping for a twirled ensemble. `split_shots` divides `shots` as evenly as p
 
 `qbalance.execution.ensemble.run_ensemble(backend, instances, metrics, *, shots, seed, mthree=False, zne_factors=(), zne_degree=1) -> EnsembleRun`
 
-Runs a compiled ensemble the way `Workload.adjust` and `run_matrix` do. `split_shots` divides the budget across instances. Instance $i$ runs with simulator seed $\mathrm{seed}+i$, reduced modulo $2^{63}$. Each instance's counts are untwirled with its own flip map before merging. With `mthree=True`, `mitigate_twirled_counts` receives the raw counts and calibration seed. M3 requires a common physical readout map across the sampled instances. It reports an error for measurements inside control flow and for noisy readouts consumed by later classical conditions or stores. For ZNE, every factor that realizes 1 reuses the unfolded counts. Each other factor runs a folded ensemble with the same shot shares and its own seed range, even when two requested factors realize the same fold. The $j$-th folded ensemble, starting at 1, runs instance $i$ with seed $\mathrm{seed} + j \cdot n + i$ modulo $2^{63}$ for $n$ instances. `zne_extrapolate_counts` fits the realized factors over the classical slots that hold measurement results when the circuit exposes them. An error in the unmitigated runs is raised. Mitigation failures are recorded with the unmitigated counts.
+Runs a compiled ensemble the way `Workload.adjust` and `run_matrix` do. `split_shots` divides the budget across instances. Instance $i$ runs with simulator seed $\mathrm{seed}+i$, reduced modulo $2^{63}$. Each instance's counts are untwirled with its own flip map before merging. With `mthree=True`, `mitigate_twirled_counts` receives the raw counts and calibration seed. M3 requires a common physical readout map across the sampled instances. It reports an error for measurements inside control flow and for noisy readouts consumed by later classical conditions or stores. ZNE validates the factors and the requested polynomial degree before any folded run. Every factor that realizes 1 reuses the unfolded counts. Each other factor runs a folded ensemble with the same shot shares and its own seed range, even when two requested factors realize the same fold. The $j$-th folded ensemble, starting at 1, runs instance $i$ with seed $\mathrm{seed} + j \cdot n + i$ modulo $2^{63}$ for $n$ instances. `zne_extrapolate_counts` fits the realized factors over the classical slots that hold measurement results when the circuit exposes them. An error in the unmitigated runs is raised. Mitigation failures are recorded with the unmitigated counts.
 
 `EnsembleRun` holds `counts` (merged, untwirled). It also holds `mthree_probs` or `mthree_error`, and `zne_probs` or `zne_error`, each `None` when not requested. `zne_realized_factors` is recorded once every folded run has succeeded.
 
@@ -1077,13 +1080,13 @@ ValueError: not enough distinct realized factors for the degree
 
 `qbalance.mitigation.fold_global(circuit, scale) -> QuantumCircuit`
 
-Global unitary folding. With $U$ the circuit without its terminal measurements and $k$ the [realized factor](#realized_fold_factor), it builds
+Global unitary folding. With $U$ the circuit between state preparation and terminal measurement and $k$ the [realized factor](#realized_fold_factor), it builds
 
 $$
 U \left(U^\dagger U\right)^{(k-1)/2}
 $$
 
-and re-appends the terminal measurements and independent classical stores in their original relative order. It returns `circuit` itself when $k = 1$. The split is made per qubit, so gates listed after another qubit's measurement are folded too. Every measurement must be terminal (nothing later touches its qubit or classical bit), or `ValueError` is raised. A reset that acts on its qubit before anything else does only re-prepares $|0\rangle$, so it runs once, ahead of the folded unitary (Qiskit keeps a `reset(range(n))` preamble at every optimization level); any other reset is part of the unitary and cannot be inverted, so folding raises `CircuitError`. Folding reverses the iteration order and inverts the body of reversible static `for` loops. Adjoint gates such as `sxdg` may lie outside a backend's basis. Use `fold_global_for_backend` to fold compiled circuits.
+and re-appends the terminal measurements and independent classical stores in their original relative order. It returns `circuit` itself when $k = 1$. The split is made per qubit, so gates listed after another qubit's measurement are folded too. Every measurement must be terminal, or folding raises `ValueError`. A leading `reset` or native `Initialize` runs once before the fold. Preparation on a qubit already used by the circuit can raise `CircuitError` because it cannot be inverted. Folding reverses the iteration order and inverts the body of reversible static `for` loops. A factor above 1 requires a foldable quantum operation or a positive delay. The fold leaves state preparation and readout noise unscaled. Adjoint gates such as `sxdg` may lie outside a backend's basis. Use `fold_global_for_backend` to fold compiled circuits. [Digital Zero Noise Extrapolation](https://www.alphaxiv.org/abs/2005.10921)
 
 ```pycon
 >>> from qbalance.mitigation import fold_global
@@ -1408,7 +1411,7 @@ Matrix: `tiny_matrix.json`
 
 ## Compile cache (`qbalance.cache`)
 
-`Workload.adjust` caches compiled ensembles on disk. The cache key includes the cache format and Qiskit versions, backend spec and name, routing and calibration data, target instruction signatures and timing constraints, backend-selected translation and scheduling plugins, legacy basis gates and instruction durations, the circuit's QPY fingerprint, the strategy JSON, and the profile flag. The workflow compiles directly for angle-bounded targets, unset seeds for compilation or enabled twirling, and failures to identify the inputs or locate the cache. It recompiles unreadable entries and logs a failed cache write while keeping the compiled result.
+`Workload.adjust` caches compiled ensembles on disk. The cache key includes the cache format and Qiskit versions, installed transpiler and synthesis plugin registrations and versions, backend spec and name, routing and calibration data, target instruction signatures and timing constraints, backend-selected translation and scheduling plugins, legacy basis gates and instruction durations, the circuit's QPY fingerprint, the strategy JSON, and the profile flag. The workflow compiles directly for angle-bounded targets, unset seeds for compilation or enabled twirling, and failures to identify the inputs or locate the cache. It recompiles unreadable entries and logs a failed cache write while keeping the compiled result.
 
 - `CacheEntry(key, dir)`: where one entry lives.
 - `cache_dir(root=None) -> Path`: `<root>/cache`, with `root` defaulting to the platform cache directory (`qbalance.utils.default_cache_dir()`).

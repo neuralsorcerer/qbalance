@@ -5,6 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 
 import pickle
+from decimal import Decimal
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -109,6 +111,26 @@ def test_pareto_distinguishes_adjacent_large_integer_metrics(keys):
     assert pareto_front(items, keys) == [3, 4]
 
 
+@pytest.mark.parametrize(
+    "metric", [Decimal("0.5000000000000000001"), Fraction(1, 2) + Fraction(1, 2**60)]
+)
+def test_pareto_distinguishes_precise_rational_metrics(metric):
+    items = [("higher", {"error": metric}), ("lower", {"error": 0.5})]
+    assert pareto_front(items, ["error"]) == [1]
+
+
+def test_pareto_distinguishes_extended_numpy_float_metrics():
+    if np.finfo(np.longdouble).nmant == np.finfo(float).nmant:
+        pytest.skip("longdouble has the same precision as float")
+    greater = np.nextafter(np.longdouble("0.5"), np.longdouble("1"))
+    items = [
+        ("higher", {"error": greater, "depth": 1}),
+        ("array", {"error": np.array(greater), "depth": 1}),
+        ("lower", {"error": 0.5, "depth": 1}),
+    ]
+    assert pareto_front(items, ["error", "depth"]) == [2]
+
+
 def test_every_valid_strategy_has_serializable_fold_factors():
     with pytest.raises(ValueError, match="finite"):
         StrategySpec(zne=False, zne_factors=(float("nan"),))
@@ -168,6 +190,19 @@ def test_temporal_scalars_cannot_be_used_as_real_objective_metrics(temporal):
     assert Objective({"depth": 1.0}).score({"depth": temporal}) == 0.0
     assert Objective({"depth": temporal}).score({"depth": 2}) == 0.0
     assert pareto_front([(0, {"depth": temporal}), (1, {"depth": 3})], ["depth"]) == [1]
+
+
+def test_masked_scalar_cannot_be_used_as_measured_objective_data():
+    masked = np.ma.array(7, mask=True)
+    objective = Objective({"depth": masked})
+
+    assert Objective({"depth": 1}).score({"depth": masked}) == 0.0
+    assert pareto_front([(0, {"depth": masked}), (1, {"depth": 10})], ["depth"]) == [1]
+
+    masked.mask = False
+    assert objective.score({"depth": 2}) == 0.0
+    restored = pickle.loads(pickle.dumps(objective))
+    assert restored.score({"depth": 2}) == 0.0
 
 
 @pytest.mark.parametrize(

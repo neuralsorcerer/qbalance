@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from datetime import datetime, timezone
@@ -77,7 +78,9 @@ html_theme_options = {
     "source_branch": "main",
     "source_directory": "docs/",
 }
-html_baseurl = "https://neuralsorcerer.github.io/qbalance/"
+html_baseurl = os.environ.get(
+    "SPHINX_HTML_BASEURL", "https://neuralsorcerer.github.io/qbalance/"
+)
 html_copy_source = False
 html_show_sourcelink = True
 html_show_sphinx = False

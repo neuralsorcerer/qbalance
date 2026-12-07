@@ -17,6 +17,7 @@ import typer
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
+from rich.text import Text
 
 from qbalance.benchmarking.matrix import run_matrix
 from qbalance.builtin_data import _make_tiny
@@ -25,9 +26,9 @@ from qbalance.dataset import (
     CircuitDataset,
     _build_unique_artifact,
     _sanitize_artifact_stem,
+    _save_dataset,
     check_dataset_output_directory,
     load_dataset,
-    save_dataset,
 )
 from qbalance.errors import QBalanceError
 from qbalance.objectives import load_objective
@@ -40,7 +41,7 @@ from qbalance.reports.common import (
 )
 from qbalance.reports.html import _render_html_content
 from qbalance.reports.markdown import _render_markdown_content, render_markdown
-from qbalance.strategies import StrategySpec, load_strategy_specs
+from qbalance.strategies import StrategySpec, _load_strategy_specs, load_strategy_specs
 from qbalance.utils import linked_path_targets, replacing_directory, strict_json_value
 from qbalance.workflow.workload import Workload
 
@@ -94,8 +95,10 @@ def _check_output_dir(
     if not out.is_dir():
         raise typer.BadParameter(f"{out} exists and is not a directory")
     if source is not None:
-        source_root = Path(source).resolve()
-        out_resolved = out.resolve()
+        # Let the dataset loader report unusable input paths. Path.resolve()
+        # raises RuntimeError for a symlink loop on Python 3.12.
+        source_root = Path(realpath(source))
+        out_resolved = Path(realpath(out))
         if source_root == out_resolved or out_resolved in source_root.parents:
             raise typer.BadParameter(
                 f"{out} contains the source dataset; choose a different --out"
@@ -205,7 +208,7 @@ def dataset_cmd(
         raise typer.BadParameter("Only 'examples' is supported right now")
     _check_output_dir(out, overwrite)
     circuits = _make_tiny()
-    ds = save_dataset(out, circuits, overwrite=overwrite)
+    ds = _save_dataset(out, circuits, overwrite=overwrite, require_directory=True)
     console.print(
         f"[green]Wrote dataset[/green] {escape(str(ds.root))} "
         f"with {len(ds)} circuits"
@@ -374,7 +377,7 @@ def matrix_cmd(
     """
     strategy_path = _path_option_or_none(strategies_json)
     strategies = (
-        load_strategy_specs(strategy_path)
+        _load_strategy_specs(strategy_path, keep_explicit_repeats=True)
         if strategy_path
         else [
             StrategySpec(optimization_level=1, routing_method="sabre"),
@@ -459,8 +462,8 @@ def plugins_cmd(
     table = Table(title="qbalance plugins")
     table.add_column("Group")
     table.add_column("Entries")
-    for g, entries in plugins.items():
-        table.add_row(g, ", ".join(entries) if entries else "-")
+    for group, entries in plugins.items():
+        table.add_row(group, Text(", ".join(entries) if entries else "-"))
     console.print(table)
 
 
@@ -540,7 +543,9 @@ def compile_cmd(
     used_outputs: set[str] = set()
     # Written beside --out and swapped in at the end, so a circuit that fails
     # to compile leaves a previous output intact rather than deleted.
-    with replacing_directory(out, overwrite=overwrite) as staging:
+    with replacing_directory(
+        out, overwrite=overwrite, require_directory=True
+    ) as staging:
         compiled_dir = staging / "compiled"
         compiled_dir.mkdir()
         for qc, rec in zip(circuits, ds.records):

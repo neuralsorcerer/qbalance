@@ -100,6 +100,32 @@ def test_load_direct_objective_with_metric_names_also_used_by_wrappers(tmp_path)
     assert objective.score({"weights": 4, "objective": 2, "depth": 1}) == 18.0
 
 
+@pytest.mark.parametrize(
+    ("payload", "duplicate"),
+    [
+        ('{"depth": 1, "depth": -1}', "depth"),
+        ('{"weights": {"depth": 1, "depth": -1}}', "depth"),
+        ('{"objective": {"depth": 1}, "objective": {"depth": -1}}', "objective"),
+    ],
+)
+def test_load_objective_rejects_duplicate_weight_fields(tmp_path, payload, duplicate):
+    path = tmp_path / "objective.json"
+    path.write_text(payload, encoding="utf-8")
+    with pytest.raises(
+        ValueError, match=f"Duplicate objective JSON field '{duplicate}'"
+    ):
+        load_objective(path)
+
+
+def test_load_saved_objective_ignores_unrelated_metadata(tmp_path):
+    path = tmp_path / "results.json"
+    path.write_text(
+        '{"objective": {"depth": 1}, "metadata": {"label": "one", "label": "two"}}',
+        encoding="utf-8",
+    )
+    assert load_objective(path).weights == {"depth": 1.0}
+
+
 def test_load_objective_rejects_malformed_files(tmp_path):
 
     cases = {
@@ -604,6 +630,20 @@ def test_bandit_proposal_is_deterministic_for_a_given_seed():
         return searcher.propose(specs, rng=np.random.default_rng(7))
 
     assert run() == run()
+
+
+@pytest.mark.parametrize("underflow", ["raise", "warn"])
+def test_bandit_proposes_with_strict_numpy_underflow_settings(underflow):
+    candidates = [StrategySpec(optimization_level=level) for level in (0, 3)]
+    searcher = BanditSearcher(sigma2=None)
+    searcher.observe(candidates[0], 1e308)
+    searcher.observe(candidates[1], 1e-120)
+
+    with np.errstate(under="ignore"):
+        expected = searcher.propose(candidates, rng=np.random.default_rng(0))
+    with np.errstate(under=underflow):
+        assert searcher.propose(candidates, rng=np.random.default_rng(0)) == expected
+        assert np.geterr()["under"] == underflow
 
 
 @pytest.mark.parametrize("variance", [1e-16, np.finfo(float).smallest_subnormal])
