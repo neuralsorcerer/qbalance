@@ -8,24 +8,24 @@ from __future__ import annotations
 
 import io
 import json
-import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from qbalance.errors import OptionalDependencyError
-from qbalance.transpile.suppression import restore_measurement_flip_maps
+from qbalance.transpile.suppression import (
+    normalize_measurement_flip_map,
+    restore_measurement_flip_maps,
+)
 from qbalance.utils import (
     _circuit_schedule,
+    _directory_write_lock,
     atomic_write_bytes,
     default_cache_dir,
     restore_circuit_schedule,
     stable_hash_bytes,
     strict_json_value,
 )
-
-# Only publication is serialized. Circuit serialization can run concurrently.
-_CACHE_WRITE_LOCK = threading.Lock()
 
 
 @dataclass
@@ -118,8 +118,9 @@ def _validate_flip_map(flip_map: Any, circuit: Any) -> None:
 
 
 def _validate_flip_maps(metrics: dict[str, Any], circuits: Sequence[Any]) -> None:
+    first = metrics.get("measurement_flip_map")
     if "measurement_flip_map" in metrics:
-        _validate_flip_map(metrics["measurement_flip_map"], circuits[0])
+        _validate_flip_map(first, circuits[0])
     if "measurement_flip_maps" in metrics:
         maps = metrics["measurement_flip_maps"]
         if not isinstance(maps, list) or len(maps) != len(circuits):
@@ -128,6 +129,13 @@ def _validate_flip_maps(metrics: dict[str, Any], circuits: Sequence[Any]) -> Non
             )
         for flip_map, circuit in zip(maps, circuits, strict=True):
             _validate_flip_map(flip_map, circuit)
+        if first is not None and normalize_measurement_flip_map(
+            first
+        ) != normalize_measurement_flip_map(maps[0]):
+            raise ValueError(
+                "Invalid cache measurement flip maps: the first map disagrees with "
+                "measurement_flip_map"
+            )
 
 
 def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]]:
@@ -243,6 +251,8 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
         stored.append(schedules)
     metadata = json.dumps(stored, indent=2, sort_keys=True, allow_nan=False)
 
-    with _CACHE_WRITE_LOCK:
+    # Serialize publication only. QPY and metadata encoding can run concurrently.
+    entry.dir.mkdir(parents=True, exist_ok=True)
+    with _directory_write_lock(entry.dir):
         atomic_write_bytes(entry.dir / "meta.json", metadata.encode("utf-8"))
         atomic_write_bytes(entry.dir / "compiled.qpy", payload)

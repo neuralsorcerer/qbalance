@@ -10,12 +10,36 @@ from fractions import Fraction
 
 import numpy as np
 import pytest
+from qiskit import QuantumCircuit
+from qiskit.circuit.classical import expr
 
 from qbalance.diagnostics.distribution import cvm_1d, emd_1d, ks_1d, weighted_cdf
+from qbalance.metrics import extract_circuit_metrics
 from qbalance.objectives import Objective
 from qbalance.search.bandit import BanditSearcher
 from qbalance.search.pareto import pareto_front
 from qbalance.strategies import StrategySpec
+
+
+@pytest.mark.parametrize("operand", ["destination", "source"])
+def test_indexed_classical_stores_only_synchronize_the_bits_they_use(operand):
+    circuit = QuantumCircuit(2, 3)
+    for _ in range(3):
+        circuit.x(0)
+    circuit.measure(0, 0)
+    direct = circuit.copy()
+
+    if operand == "destination":
+        circuit.store(expr.index(circuit.cregs[0], 1), False)
+        direct.store(direct.clbits[1], False)
+    else:
+        circuit.store(circuit.clbits[1], expr.index(circuit.cregs[0], 2))
+        direct.store(direct.clbits[1], direct.clbits[2])
+    circuit.measure(1, 1)
+    direct.measure(1, 1)
+
+    assert extract_circuit_metrics(circuit) == extract_circuit_metrics(direct)
+    assert extract_circuit_metrics(circuit)["depth"] == 4
 
 
 def test_finite_distances_can_span_more_than_float_max():

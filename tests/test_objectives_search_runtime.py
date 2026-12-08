@@ -800,6 +800,16 @@ def test_bandit_noise_variance_can_track_the_observed_scores():
     assert flat._noise_variance() > 0.0
 
 
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_bandit_noise_variance_preserves_nearby_large_scores(sign):
+    searcher = BanditSearcher(sigma2=None)
+    spec = StrategySpec()
+    searcher.observe(spec, sign * (2**53 - 1))
+    searcher.observe(spec, sign * 2**53)
+
+    assert searcher._noise_variance() == pytest.approx(0.5)
+
+
 def test_default_twirl_candidates_average_over_several_instances():
     """A single measurement-twirl instance is one fixed flip pattern.
 

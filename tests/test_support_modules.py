@@ -18,6 +18,7 @@ from qbalance import builtin_data, cache, plugins
 from qbalance import utils as utils_module
 from qbalance.backends import aer, fake
 from qbalance.backends import resolver as backend_resolver
+from qbalance.dataset import DATASET_INDEX
 from qbalance.errors import OptionalDependencyError, QBalanceError
 from qbalance.utils import (
     atomic_write_bytes,
@@ -297,57 +298,40 @@ def test_aer_backend_optional_dependency(monkeypatch):
 
 
 def test_builtin_make_tiny_and_get_dataset_dir(tmp_path, monkeypatch):
-
-    qiskit = types.ModuleType("qiskit")
-
-    class QuantumCircuit:
-        def __init__(self, n, c, name):
-
-            self.n = n
-            self.c = c
-            self.name = name
-            self.ops = []
-
-        def h(self, i):
-
-            self.ops.append(("h", i))
-
-        def cx(self, a, b):
-
-            self.ops.append(("cx", a, b))
-
-        def cp(self, angle, a, b):
-
-            self.ops.append(("cp", float(angle), a, b))
-
-        def measure(self, q, c):
-
-            self.ops.append(("measure", tuple(q), tuple(c)))
-
-    qiskit.QuantumCircuit = QuantumCircuit
-    monkeypatch.setitem(sys.modules, "qiskit", qiskit)
-
-    circuits = builtin_data._make_tiny()
-    assert [c.name for c in circuits] == ["bell", "ghz3", "qft4"]
-
     monkeypatch.setattr(builtin_data, "user_data_dir", lambda app: str(tmp_path))
-    saved = {}
-
-    def fake_save_dataset(root, circuits, overwrite):
-
-        saved["root"] = root
-        saved["count"] = len(circuits)
-        (root / "qbalance_dataset.json").parent.mkdir(parents=True, exist_ok=True)
-        (root / "qbalance_dataset.json").write_text('{"records": []}', encoding="utf-8")
-
-    monkeypatch.setattr(builtin_data, "save_dataset", fake_save_dataset)
     root = builtin_data.get_builtin_dataset_dir("tiny")
     assert root == tmp_path / "datasets" / "tiny"
-    assert saved["count"] == 3
+    circuits = builtin_data.load_dataset(root).load_circuits()
+    assert [circuit.name for circuit in circuits] == ["bell", "ghz3", "qft4"]
+    assert [circuit.num_qubits for circuit in circuits] == [2, 3, 4]
 
+    def fail_to_save(*args, **kwargs):
+        pytest.fail("A healthy built-in dataset should be reused")
+
+    monkeypatch.setattr(builtin_data, "save_dataset", fail_to_save)
     assert builtin_data.get_builtin_dataset_dir("tiny") == root
     with pytest.raises(KeyError):
         builtin_data.get_builtin_dataset_dir("unknown")
+
+
+@pytest.mark.parametrize("damage", ["empty_index", "truncated_qpy"])
+def test_builtin_dataset_repairs_empty_or_unreadable_cache(
+    tmp_path, monkeypatch, damage
+):
+    monkeypatch.setattr(builtin_data, "user_data_dir", lambda _: str(tmp_path))
+    root = builtin_data.get_builtin_dataset_dir("tiny")
+    dataset = builtin_data.load_dataset(root)
+    original_circuits = dataset.load_circuits()
+    if damage == "empty_index":
+        (root / DATASET_INDEX).write_text('{"records": []}', encoding="utf-8")
+    else:
+        artifact = root / dataset.records[0].artifact
+        artifact.write_bytes(artifact.read_bytes()[:8])
+
+    rebuilt = builtin_data.load_dataset(builtin_data.get_builtin_dataset_dir("tiny"))
+
+    assert rebuilt.names() == ["bell", "ghz3", "qft4"]
+    assert rebuilt.load_circuits() == original_circuits
 
 
 def test_main_entrypoint_runs_cli(monkeypatch):

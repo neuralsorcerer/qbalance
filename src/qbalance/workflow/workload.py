@@ -1532,9 +1532,23 @@ def _derived_objective_score(metrics: Mapping[str, Any], objective: Objective) -
     return derived if derived is not None else float("inf")
 
 
+_STAGE_ERROR_METRICS = (
+    "cutting_error",
+    "compile_error",
+    "exec_error",
+    "mthree_error",
+    "zne_error",
+)
+
+
 def _is_infeasible_metrics(metrics: Mapping[str, Any] | None) -> bool:
-    """Return True when metrics explicitly mark a candidate as infeasible."""
-    return not isinstance(metrics, Mapping) or bool(metrics.get("strategy_failed"))
+    """Recognize failed candidates, including results saved before the flag."""
+    if not isinstance(metrics, Mapping):
+        return True
+    if "strategy_failed" in metrics:
+        return bool(metrics["strategy_failed"])
+    # Older results stored str(exc) in stage errors, including empty messages.
+    return any(isinstance(metrics.get(key), str) for key in _STAGE_ERROR_METRICS)
 
 
 def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) -> float:
@@ -1568,7 +1582,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 # Bump whenever compile_ensemble's output for unchanged inputs changes, so
 # entries written by the previous pipeline are no longer served.
-_COMPILE_CACHE_VERSION = 25
+_COMPILE_CACHE_VERSION = 26
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:
@@ -1971,17 +1985,7 @@ def _describe_failures(evals: List[Tuple[StrategySpec, Dict[str, Any]]]) -> str:
         if not reason:
             reason = "no finite objective score"
         detail = next(
-            (
-                str(metrics[key])
-                for key in (
-                    "cutting_error",
-                    "compile_error",
-                    "exec_error",
-                    "mthree_error",
-                    "zne_error",
-                )
-                if metrics.get(key)
-            ),
+            (str(metrics[key]) for key in _STAGE_ERROR_METRICS if metrics.get(key)),
             "",
         )
         reasons.setdefault(str(reason), detail)

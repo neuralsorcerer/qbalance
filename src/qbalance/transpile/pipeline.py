@@ -15,12 +15,15 @@ from qbalance.logging import get_logger
 from qbalance.mitigation.zne import zne_sampling_overhead
 from qbalance.strategies import StrategySpec
 from qbalance.transpile.noise_aware_layout import (
+    _registered_gate_names,
     estimate_circuit_error,
     noise_aware_initial_layout,
     target_without_broken_couplers,
 )
 from qbalance.transpile.profiling import ProfileReport, make_callback
 from qbalance.transpile.suppression import (
+    _first_unsupported_gate,
+    _target_alias_passes,
     apply_measurement_twirling,
     apply_pauli_twirling,
     build_dd_pass_manager,
@@ -237,7 +240,7 @@ def _generate_pm(
                 # not constrain routing, which uses the Target's own edges.
                 preset_target["target"] = usable_target
 
-        return generate_preset_pass_manager(
+        preset = generate_preset_pass_manager(
             optimization_level=spec.optimization_level,
             **preset_target,
             layout_method=_preset_layout_method(spec),
@@ -247,6 +250,19 @@ def _generate_pm(
             seed_transpiler=spec.seed_transpiler,
             initial_layout=initial_layout,
         )
+        target = preset_target.get("target", getattr(backend, "target", None))
+        aliases, restore = _target_alias_passes(target)
+        if aliases:
+            from qiskit.transpiler import PassManager
+
+            before_translation = PassManager(aliases)
+            if preset.pre_translation is not None:
+                before_translation += preset.pre_translation
+            preset.pre_translation = before_translation
+            after_scheduling = preset.post_scheduling or PassManager()
+            after_scheduling.append(restore)
+            preset.post_scheduling = after_scheduling
+        return preset
 
     log.warning(
         "Backend %s exposes no transpiler Target; falling back to translation-only "
@@ -283,6 +299,18 @@ def _run_compilation(
         )
         profile_report.passes.clear()
         compiled = pm.run(circuit, **run_options)
+    target = getattr(backend, "target", None)
+    if callable(getattr(target, "instruction_supported", None)):
+        unsupported = _first_unsupported_gate(
+            compiled, target, _registered_gate_names(target)
+        )
+        if unsupported is not None:
+            from qiskit.transpiler.exceptions import TranspilerError
+
+            name, qubits = unsupported
+            raise TranspilerError(
+                f"Unable to translate the circuit: it uses unsupported {name!r} on {qubits}."
+            )
     properties = getattr(pm, "property_set", None)
     latency = properties.get("clbit_write_latency", 0) if properties is not None else 0
     return compiled, int(latency or 0)

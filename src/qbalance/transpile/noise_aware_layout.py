@@ -175,6 +175,41 @@ def _registered_gate_names(target: Any) -> dict[str, list[str]]:
     }
 
 
+def _gate_registration_supported(
+    target: Any, name: str, instruction: Any, qubits: tuple[int, ...]
+) -> bool:
+    # Some Qiskit versions check parameters separately from physical support.
+    return bool(
+        target.instruction_supported(operation_name=name, qargs=qubits)
+        and (
+            not instruction.params
+            or target.instruction_supported(
+                operation_name=name, qargs=qubits, parameters=instruction.params
+            )
+        )
+    )
+
+
+def _target_gate_alias(
+    target: Any, instruction: Any, qubits: tuple[int, ...], names: list[str]
+) -> str | None:
+    """Find the target name when the gate is only available under an alias."""
+    native = instruction.name
+    if native in names and _gate_registration_supported(
+        target, native, instruction, qubits
+    ):
+        return None
+    return next(
+        (
+            name
+            for name in names
+            if name != native
+            and _gate_registration_supported(target, name, instruction, qubits)
+        ),
+        None,
+    )
+
+
 def _matched_target_gate_error(
     target: Any, instruction: Any, qubits: tuple[int, ...], names: list[str] | None
 ) -> Optional[float]:
@@ -488,6 +523,9 @@ def target_without_broken_couplers(backend: Any) -> Any:
 
     target = _backend_target(backend)
     if type(target) is not Target or target.num_qubits is None:
+        return None
+    # Target exposes bound checks but no public way to read and copy the bounds.
+    if getattr(target, "has_angle_bounds", lambda: False)():
         return None
     adjacency = _coupling_adjacency(backend, target.num_qubits)
     if adjacency is None:

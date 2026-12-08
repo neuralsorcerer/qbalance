@@ -15,12 +15,13 @@ from typing import Any, Dict, Optional
 from qbalance.errors import OptionalDependencyError
 from qbalance.logging import get_logger
 from qbalance.utils import (
+    _LOOP_JUMPS,
     _classical_operands,
     _contains_measurement,
     _lower_literal_clbit_indices,
     _reachable_measurement_blocks,
     _static_indexed_clbit,
-    instruction_parts,
+    executable_instruction_parts,
 )
 
 log = get_logger(__name__)
@@ -99,8 +100,13 @@ def _aer_classical_requirements(circuit: Any) -> tuple[bool, bool, bool]:
         isinstance(var.type, types.Bool) for var in circuit.iter_vars()
     )
     rewrite = False
-    for entry in getattr(circuit, "data", None) or ():
-        operation, qubits, _ = instruction_parts(entry)
+    for operation, qubits, _ in executable_instruction_parts(
+        getattr(circuit, "data", None) or (), include_loop_jump=True
+    ):
+        if operation.name in _LOOP_JUMPS:
+            # Keep the jump and drop any dead instructions that follow it.
+            rewrite = True
+            break
         if has_vars and any(
             variable.standalone
             for operand in _classical_operands(operation, include_write_target=False)
@@ -168,18 +174,15 @@ def _copy_aer_classical_circuit(circuit: Any, *, drop_vars: bool) -> Any:
     # Aer allocates Bool declarations using a type width that Bool lacks.
     # Since no standalone values are read, their writes can also be omitted.
     prepared = circuit.copy_empty_like(vars_mode="drop" if drop_vars else "alike")
-    for entry in circuit.data:
-        operation, qubits, clbits = instruction_parts(entry)
+    for operation, qubits, clbits in executable_instruction_parts(
+        circuit.data, include_loop_jump=True
+    ):
         if drop_vars and operation.name == "store":
             target = operation.lvalue
             variable = target.target if isinstance(target, expr.Index) else target
             if isinstance(variable, expr.Var) and variable.standalone:
                 continue
         blocks = _reachable_measurement_blocks(operation)
-        if operation.name == "for_loop" and not blocks:
-            # Its body cannot execute. In particular, it may reference an
-            # unread declaration that was dropped from the outer copy.
-            continue
         if blocks:
             copies = [
                 _copy_aer_classical_circuit(block, drop_vars=drop_vars)
@@ -208,25 +211,13 @@ def _copy_aer_classical_circuit(circuit: Any, *, drop_vars: bool) -> Any:
 def _prepare_run_kwargs(func: Any, kwargs: Dict[str, Any]) -> Dict[str, Any]:
     """Return the subset of ``kwargs`` that ``func`` accepts.
 
-    For backends taking ``**kwargs`` with an options mapping, a seed must
-    either be an explicit parameter or a supported backend option.
+    For backends taking ``**kwargs`` with an options mapping, seeds and shot
+    memory must be explicit parameters or supported backend options.
     """
     try:
         params = inspect.signature(func).parameters
     except (TypeError, ValueError):
         return dict(kwargs)
-
-    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
-        options = getattr(getattr(func, "__self__", None), "options", None)
-        if not isinstance(options, Mapping):
-            return dict(kwargs)
-        return {
-            k: v
-            for k, v in kwargs.items()
-            if k not in {"seed_simulator", "seed_transpiler"}
-            or k in params
-            or k in options
-        }
 
     allowed = {
         param.name
@@ -234,6 +225,18 @@ def _prepare_run_kwargs(func: Any, kwargs: Dict[str, Any]) -> Dict[str, Any]:
         if param.kind
         in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
     }
+    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        options = getattr(getattr(func, "__self__", None), "options", None)
+        if not isinstance(options, Mapping):
+            return dict(kwargs)
+        return {
+            k: v
+            for k, v in kwargs.items()
+            if k not in {"seed_simulator", "seed_transpiler", "memory"}
+            or k in allowed
+            or k in options
+        }
+
     return {k: v for k, v in kwargs.items() if k in allowed}
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import json
+import multiprocessing
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -346,7 +347,7 @@ def test_compiled_cache_rejects_schedule_for_a_different_instruction_count(tmp_p
 
 
 @pytest.mark.parametrize(
-    "damaged_maps", [[], [None], [{"0": "invalid"}], [{"wrong": 1}], [{"5": 1}]]
+    "damaged_maps", [[], [None], [{}], [{"0": "invalid"}], [{"wrong": 1}], [{"5": 1}]]
 )
 def test_workload_recompiles_when_cached_measurement_flip_maps_are_damaged(
     tmp_path, damaged_maps
@@ -382,17 +383,26 @@ def test_workload_recompiles_when_cached_measurement_flip_maps_are_damaged(
     ]
 
 
-def test_cache_does_not_replace_a_valid_entry_with_damaged_flip_maps(tmp_path):
+@pytest.mark.parametrize(
+    "damaged", [{"measurement_flip_maps": [None]}, {"measurement_flip_maps": [{}]}]
+)
+def test_cache_does_not_replace_a_valid_entry_with_damaged_flip_maps(tmp_path, damaged):
     original = QuantumCircuit(1, 1, name="original")
     original.measure(0, 0)
     entry = get_entry("flip-map", tmp_path)
-    save_compiled(entry, original, {"measurement_flip_maps": [{0: 1}]})
+    # The two fields can use different JSON spellings of the same correction.
+    save_compiled(
+        entry,
+        original,
+        {"measurement_flip_map": {0: 3}, "measurement_flip_maps": [{"0": True}]},
+    )
 
     with pytest.raises(ValueError, match="cache measurement flip map"):
-        save_compiled(entry, original, {"measurement_flip_maps": [None]})
+        save_compiled(entry, original, {"measurement_flip_map": {0: 1}, **damaged})
 
     restored, metrics = load_compiled(entry)
     assert restored == original
+    assert metrics["measurement_flip_map"] == {0: 1}
     assert metrics["measurement_flip_maps"] == [{0: 1}]
 
 
@@ -416,6 +426,40 @@ def _scheduled_bell():
     circuit.cx(0, 1)
     circuit.measure([0, 1], [0, 1])
     return transpile(circuit, GenericBackendV2(2, seed=0), scheduling_method="alap")
+
+
+@pytest.fixture(params=["append", "delete"])
+def edited_scheduled_bell(request):
+    scheduled = _scheduled_bell()
+    edited = scheduled.copy()
+    if request.param == "append":
+        edited.x(0)
+    else:
+        del edited.data[-1]
+    return scheduled, edited
+
+
+def test_saved_dataset_omits_stale_schedule(tmp_path, edited_scheduled_bell):
+    scheduled, edited = edited_scheduled_bell
+    source = save_dataset(tmp_path / "dataset", [scheduled, edited])
+
+    kept, restored = load_dataset(source.root).load_circuits()
+
+    assert kept.op_start_times == scheduled.op_start_times
+    assert restored.data == edited.data
+    assert getattr(restored, "op_start_times", None) is None
+
+
+def test_compiled_cache_omits_stale_schedule(tmp_path, edited_scheduled_bell):
+    scheduled, edited = edited_scheduled_bell
+    entry = get_entry("edited-schedule", tmp_path)
+    save_compiled(entry, [scheduled, edited], {})
+
+    (kept, restored), _ = load_compiled_ensemble(entry)
+
+    assert kept.op_start_times == scheduled.op_start_times
+    assert restored.data == edited.data
+    assert getattr(restored, "op_start_times", None) is None
 
 
 @pytest.mark.parametrize("saved_workload", [False, True])
@@ -741,6 +785,67 @@ def test_cache_read_during_first_update_of_legacy_metadata(tmp_path, monkeypatch
     assert between_writes == [None]
     circuit, metrics = load_compiled(entry)
     assert circuit.name == metrics["source"] == "new"
+
+
+def _save_cache_instance(entry, value, ready, finish):
+    from qbalance import cache
+
+    original_write = cache.atomic_write_bytes
+    original_schedule = cache._circuit_schedule
+
+    def wait_after_metadata(path, payload):
+        original_write(path, payload)
+        if path.name == "meta.json":
+            ready.set()
+            if not finish.wait(timeout=20):
+                raise TimeoutError("test did not release the cache publication")
+
+    def signal_serialization(circuit):
+        schedule = original_schedule(circuit)
+        ready.set()
+        return schedule
+
+    if finish is not None:
+        cache.atomic_write_bytes = wait_after_metadata
+    else:
+        cache._circuit_schedule = signal_serialization
+    cache.save_compiled(entry, QuantumCircuit(1, name=value), {"source": value})
+
+
+def test_concurrent_processes_publish_consistent_cache_entries(tmp_path):
+    entry = get_entry("parallel", tmp_path)
+    context = multiprocessing.get_context("spawn")
+    first_metadata_published = context.Event()
+    second_serialized = context.Event()
+    finish_first = context.Event()
+    first = context.Process(
+        target=_save_cache_instance,
+        args=(entry, "first", first_metadata_published, finish_first),
+    )
+    second = context.Process(
+        target=_save_cache_instance,
+        args=(entry, "second", second_serialized, None),
+    )
+    first.start()
+    try:
+        assert first_metadata_published.wait(timeout=15)
+        second.start()
+        assert second_serialized.wait(timeout=15)
+        second.join(timeout=1)
+        assert second.is_alive(), "the second entry published while the first was open"
+        finish_first.set()
+        for process in (first, second):
+            process.join(timeout=15)
+            assert process.exitcode == 0
+    finally:
+        finish_first.set()
+        for process in (first, second):
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+
+    circuit, metrics = load_compiled(entry)
+    assert circuit.name == metrics["source"] == "second"
 
 
 @pytest.mark.parametrize("name", ["report.md", "report.html"])

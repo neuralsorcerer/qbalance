@@ -12,6 +12,11 @@ from qiskit.transpiler import AnalysisPass
 from qiskit.transpiler.exceptions import TranspilerError
 from qiskit.transpiler.passes import PadDynamicalDecoupling
 
+from qbalance.transpile.noise_aware_layout import (
+    _registered_gate_names,
+    _target_gate_alias,
+)
+
 
 def _alignment(operation: Any, pulse: int, acquisition: int) -> int:
     if isinstance(operation, (Measure, Reset)):
@@ -52,6 +57,7 @@ def schedule_requires_repair(
         return False
 
     durations = target.durations()
+    names = _registered_gate_names(target)
     available: dict[Any, int] = {}
     for entry, start in zip(circuit.data, starts, strict=True):
         if not entry.qubits and not entry.clbits:
@@ -61,9 +67,16 @@ def schedule_requires_repair(
             operation, entry.qubits, entry.clbits, available, clbit_write_latency
         ):
             return True
-        qubits = [circuit.find_bit(bit).index for bit in entry.qubits]
+        qubits = tuple(circuit.find_bit(bit).index for bit in entry.qubits)
+        alias = (
+            _target_gate_alias(target, operation, qubits, names.get(operation.name, []))
+            if isinstance(operation, Gate)
+            else None
+        )
         try:
-            end = start + _duration_in_ticks(operation, qubits, durations)
+            end = start + _duration_in_ticks(
+                alias or operation, list(qubits), durations
+            )
         except TranspilerError:
             # A backend scheduling plugin may know durations absent from its Target.
             continue

@@ -15,6 +15,10 @@ import numpy as np
 
 from qbalance.errors import OptionalDependencyError, QBalanceError
 from qbalance.logging import get_logger
+from qbalance.transpile.noise_aware_layout import (
+    _gate_registration_supported,
+    _registered_gate_names,
+)
 from qbalance.utils import (
     QISKIT_MAX_SEED,
     bit_index,
@@ -91,16 +95,8 @@ def _gate_supported(
     target: Any,
     aliases: Mapping[str, list[str]],
 ) -> bool:
-    # Older Qiskit versions can check parameter values without respecting
-    # qargs, so confirm that the registration supports the qubit separately.
     return any(
-        target.instruction_supported(operation_name=name, qargs=qubits)
-        and (
-            not operation.params
-            or target.instruction_supported(
-                operation_name=name, qargs=qubits, parameters=operation.params
-            )
-        )
+        _gate_registration_supported(target, name, operation, qubits)
         for name in aliases.get(operation.name, [operation.name])
     )
 
@@ -135,7 +131,7 @@ def _first_unsupported_gate(
 def _realize_fixed_x(
     circuit: Any, target: Any, aliases: Mapping[str, list[str]]
 ) -> Any:
-    """Realize off-target X gates on qubits with native half-angle RX."""
+    """Realize off-target X gates with native RX rotations."""
     if "rx" not in aliases:
         return circuit
 
@@ -143,6 +139,8 @@ def _realize_fixed_x(
 
     half = RXGate(pi / 2)
     full = RXGate(pi)
+    # The basis translator already handles full-angle rotations registered as rx.
+    canonical_rx = {"rx": [name for name in aliases["rx"] if name == "rx"]}
 
     def rewrite(block: Any, physical: tuple[int, ...]) -> Any:
         instructions: list[Any] = []
@@ -154,15 +152,21 @@ def _realize_fixed_x(
             if (
                 isinstance(operation, XGate)
                 and not _gate_supported(operation, qubits, target, aliases)
-                and not _gate_supported(full, qubits, target, aliases)
-                and _gate_supported(half, qubits, target, aliases)
+                and not _gate_supported(full, qubits, target, canonical_rx)
             ):
-                # RX(π/2) squared is -iX, so keep the corresponding phase.
-                rotation = entry.replace(operation=half)
-                instructions.extend((rotation, rotation))
-                phase += pi / 2
-                changed = True
-                continue
+                rotations: tuple[Any, ...]
+                if _gate_supported(full, qubits, target, aliases):
+                    rotations = (full,)
+                elif _gate_supported(half, qubits, target, aliases):
+                    rotations = (half, half)
+                else:
+                    rotations = ()
+                if rotations:
+                    # RX(π) and RX(π/2) squared are both -iX.
+                    instructions.extend(entry.replace(operation=rx) for rx in rotations)
+                    phase += pi / 2
+                    changed = True
+                    continue
             blocks = getattr(operation, "blocks", None)
             if blocks:
                 children = [rewrite(child, qubits) for child in blocks]
@@ -184,6 +188,21 @@ def _realize_fixed_x(
         return rewritten
 
     return rewrite(circuit, tuple(range(circuit.num_qubits)))
+
+
+def _target_alias_passes(target: Any) -> tuple[list[Any], list[Any]]:
+    """Let Qiskit's name-based passes see already native, aliased gates."""
+    aliases = {
+        native: names
+        for native, names in _registered_gate_names(target).items()
+        if any(name != native for name in names)
+    }
+    if not aliases:
+        return [], []
+
+    from qbalance.transpile._target_aliases import TargetGateNames
+
+    return [TargetGateNames(target, aliases)], [TargetGateNames()]
 
 
 def build_twirl_translator(basis: list[str], target: Any = None) -> Any:
@@ -221,7 +240,10 @@ def build_twirl_translator(basis: list[str], target: Any = None) -> Any:
     y.z(0)
     y.x(0)
     library.add_equivalence(YGate(), y)
-    return PassManager(BasisTranslator(library, basis, target=target))
+    aliases, restore = _target_alias_passes(target)
+    return PassManager(
+        [*aliases, BasisTranslator(library, basis, target=target), *restore]
+    )
 
 
 def translate_twirled_instances(
@@ -230,8 +252,6 @@ def translate_twirled_instances(
     """Synthesize and verify off-target gates in the given physical circuits."""
     if not callable(getattr(target, "instruction_supported", None)):
         return instances
-
-    from qbalance.transpile.noise_aware_layout import _registered_gate_names
 
     aliases = _registered_gate_names(target)
     translator = None
@@ -550,9 +570,10 @@ def build_timing_pass_manager(target: Any) -> Any:
     from qiskit.transpiler import PassManager
     from qiskit.transpiler.passes import ALAPScheduleAnalysis, PadDelay
 
-    manager = PassManager(ALAPScheduleAnalysis(target=target))
+    aliases, restore = _target_alias_passes(target)
+    manager = PassManager([*aliases, ALAPScheduleAnalysis(target=target)])
     _append_timing_alignment(manager, target)
-    manager.append(PadDelay(target=target))
+    manager.append([PadDelay(target=target), *restore])
     return manager
 
 
@@ -633,7 +654,10 @@ def build_dd_pass_manager(backend: Any, sequence: str = "XY4") -> Any:
             **padding_options,
         )
 
+    aliases, restore = _target_alias_passes(target)
     pm = PassManager()
+    if aliases:
+        pm.append(aliases)
     pm.append(Unroll3qOrMore(target=target, basis_gates=basis or None))
     if basis:
         pm.append(BasisTranslator(SessionEquivalenceLibrary, basis, target=target))
@@ -641,6 +665,8 @@ def build_dd_pass_manager(backend: Any, sequence: str = "XY4") -> Any:
     if target is not None:
         _append_timing_alignment(pm, target)
     pm.append(dd_pass)
+    if restore:
+        pm.append(restore)
     return pm
 
 
@@ -706,42 +732,42 @@ def apply_measurement_twirling(
             "qiskit is required for measurement twirling"
         ) from e
 
-    rng = np.random.default_rng(seed)
     flip_map: Dict[int, int] = {}
+    copy_empty_like = getattr(circuit, "copy_empty_like", None)
+    if not callable(copy_empty_like):
+        # Appending an X after the measurement would not flip the result.
+        return circuit.copy(), flip_map
 
     # Measurement twirling is only semantics-preserving for the terminal
     # measurement block when correction is represented as a final count-key
     # permutation. Mid-circuit measurements may feed classical control flow or
     # define the post-measurement quantum state, so this lightweight transform
     # intentionally leaves them unchanged.
-    copy_empty_like = getattr(circuit, "copy_empty_like", None)
-    if callable(copy_empty_like):
-        qc = copy_empty_like()
-        data = [instruction_parts(entry) for entry in circuit.data]
-        for index, (inst, qargs, cargs) in enumerate(data):
-            should_twirl = (
-                getattr(inst, "name", "") == "measure"
-                and len(qargs) == 1
-                and len(cargs) == 1
-                and is_terminal_measurement(data, index)
-            )
-            if should_twirl:
-                cb = bit_index(circuit, cargs[0])
-                flip = int(rng.integers(0, 2))
-                if flip == 1:
-                    qc.x(qargs[0])
-                    flip_map[cb] = flip_map.get(cb, 0) ^ 1
-            qc.append(inst, qargs, cargs)
-        if flip_map:
-            _clear_schedule(qc)
-        return qc, flip_map
+    rng = np.random.default_rng(seed)
+    data = [instruction_parts(entry) for entry in circuit.data]
+    flipped = set()
+    for index, (inst, qargs, cargs) in enumerate(data):
+        should_twirl = (
+            getattr(inst, "name", "") == "measure"
+            and len(qargs) == 1
+            and len(cargs) == 1
+            and is_terminal_measurement(data, index)
+        )
+        if should_twirl and rng.integers(0, 2) == 1:
+            flip_map[bit_index(circuit, cargs[0])] = 1
+            flipped.add(index)
 
-    # Without copy_empty_like there is no way to place an X *before* a
-    # measurement: ``x()`` appends after it, where it cannot affect the
-    # recorded bit, and recording a flip for it would make untwirling corrupt
-    # every count.  Leave such circuit objects untwirled -- an empty flip map
-    # is the only correction consistent with an unchanged circuit.
-    return circuit.copy(), flip_map
+    if not flipped:
+        # Appending the same instructions to an empty copy clears its duration.
+        return circuit.copy(), flip_map
+
+    qc = copy_empty_like()
+    for index, (inst, qargs, cargs) in enumerate(data):
+        if index in flipped:
+            qc.x(qargs[0])
+        qc.append(inst, qargs, cargs)
+    _clear_schedule(qc)
+    return qc, flip_map
 
 
 def apply_measurement_untwirl_counts(

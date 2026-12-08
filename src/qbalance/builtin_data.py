@@ -16,8 +16,8 @@ from qbalance.logging import get_logger
 
 log = get_logger(__name__)
 
-# Names accepted by get_builtin_dataset_dir; each becomes a path component.
-_BUILTIN_DATASETS = frozenset({"tiny"})
+# Each dataset name becomes a path component. Its circuit names identify a full index.
+_BUILTIN_DATASETS = {"tiny": ("bell", "ghz3", "qft4")}
 
 
 def _make_tiny() -> List[Any]:
@@ -51,10 +51,13 @@ def _make_tiny() -> List[Any]:
     return circuits
 
 
-def _is_materialized(root: Path) -> bool:
-    """Check the saved index and the presence of its referenced circuits."""
+def _is_materialized(root: Path, name: str) -> bool:
+    """Check that the complete built-in dataset can be loaded."""
     try:
-        load_dataset(root)
+        dataset = load_dataset(root)
+        if tuple(dataset.names()) != _BUILTIN_DATASETS[name]:
+            return False
+        dataset.load_circuits()
     except (FileNotFoundError, IsADirectoryError, NotADirectoryError, ValueError):
         return False
     return True
@@ -65,8 +68,8 @@ def get_builtin_dataset_dir(name: str) -> Path:
 
     The dataset lives under the platform's user data directory
     (``platformdirs.user_data_dir("qbalance")/datasets/NAME``) and is
-    reused while its index and referenced files are intact. Incomplete copies
-    are rebuilt.
+    reused while its index is complete and its circuits are readable.
+    Incomplete copies are rebuilt.
 
     Args:
         name: Built-in dataset name; ``"tiny"`` is the only one.
@@ -85,7 +88,7 @@ def get_builtin_dataset_dir(name: str) -> Path:
         raise KeyError(f"Unknown built-in dataset: {name}")
 
     root = Path(user_data_dir("qbalance")) / "datasets" / name
-    if _is_materialized(root):
+    if _is_materialized(root, name):
         return root
 
     circuits = _make_tiny()
@@ -94,6 +97,6 @@ def get_builtin_dataset_dir(name: str) -> Path:
     except FileExistsError:
         # A concurrent first caller may have finished while we built the
         # circuits. Replace only a pre-existing, incomplete dataset.
-        if not _is_materialized(root):
+        if not _is_materialized(root, name):
             save_dataset(root, circuits, overwrite=True)
     return root

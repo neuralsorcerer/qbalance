@@ -406,6 +406,182 @@ def test_zero_trip_loop_cannot_measure_or_overwrite_readout_slots():
         run_counts(object(), unmeasured, shots=4)
 
 
+@pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
+def test_loop_jump_excludes_unreachable_measurement_from_parity_and_m3(jump):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    from qbalance.utils import measurement_mitigation_layout
+
+    circuit = QuantumCircuit(1, 2)
+    circuit.store(circuit.clbits[1], True)
+    with circuit.for_loop(range(2)):
+        getattr(circuit, jump)()
+        circuit.measure(0, 1)
+    circuit.measure(0, 0)
+
+    result = run_ensemble(aer.AerSimulator(), [circuit], {}, shots=8, seed=0)
+
+    assert result.counts == {"10": 8}
+    assert result.parity_clbits == (0,)
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == 1.0
+    assert measurement_mitigation_layout(circuit) == ([0], [0])
+
+
+@pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
+def test_loop_jump_keeps_reachable_measurement_before_an_unreachable_store(jump):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(1, 2)
+    circuit.x(0)
+    with circuit.for_loop(range(2)):
+        circuit.measure(0, 0)
+        getattr(circuit, jump)()
+        circuit.store(circuit.clbits[0], False)
+
+    result = run_ensemble(aer.AerSimulator(), [circuit], {}, shots=8, seed=0)
+
+    assert result.counts == {"01": 8}
+    assert result.parity_clbits == (0,)
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == -1.0
+
+
+@pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
+def test_loop_store_before_jump_removes_an_overwritten_readout(jump):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.measure(0, 0)
+    with circuit.for_loop(range(2)):
+        circuit.barrier(0)
+        circuit.store(circuit.clbits[0], True)
+        getattr(circuit, jump)()
+    circuit.measure(1, 1)
+
+    result = run_ensemble(aer.AerSimulator(), [circuit], {}, shots=8, seed=0)
+
+    assert result.counts == {"01": 8}
+    assert result.parity_clbits == (1,)
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == 1.0
+
+
+@pytest.mark.parametrize("store_before_break", [False, True])
+def test_parity_tracks_the_readout_on_each_loop_exit_path(store_before_break):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(2, 3)
+    overwritten, condition, measured = circuit.clbits
+    circuit.measure(0, overwritten)
+    with circuit.for_loop(range(2)):
+        circuit.barrier(0)
+        with circuit.if_test((condition, 0)):
+            if store_before_break:
+                circuit.store(overwritten, True)
+            circuit.break_loop()
+        circuit.store(overwritten, True)
+    circuit.measure(1, measured)
+
+    result = run_ensemble(aer.AerSimulator(), [circuit], {}, shots=8, seed=0)
+
+    assert result.counts == ({"001": 8} if store_before_break else {"000": 8})
+    assert result.parity_clbits == ((2,) if store_before_break else (0, 2))
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == 1.0
+
+
+def test_exhaustive_loop_jumps_skip_a_measurement_after_the_branches():
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    from qbalance.utils import measurement_mitigation_layout
+
+    circuit = QuantumCircuit(1, 2)
+    circuit.store(circuit.clbits[1], True)
+    with circuit.for_loop(range(2)):
+        with circuit.if_test((circuit.clbits[1], 0)) as otherwise:
+            circuit.break_loop()
+        with otherwise:
+            circuit.continue_loop()
+        circuit.measure(0, 1)
+    circuit.measure(0, 0)
+
+    result = run_ensemble(aer.AerSimulator(), [circuit], {}, shots=8, seed=0)
+
+    assert result.counts == {"10": 8}
+    assert result.parity_clbits == (0,)
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == 1.0
+    assert measurement_mitigation_layout(circuit) == ([0], [0])
+
+
+@pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
+@pytest.mark.parametrize("store", ["feedback", "overwrite"])
+def test_mthree_ignores_unreachable_store_after_loop_jump(jump, store):
+    from qiskit import QuantumCircuit
+
+    from qbalance.utils import measurement_mitigation_layout
+
+    circuit = QuantumCircuit(1, 2)
+    measured, extra = circuit.clbits
+    circuit.measure(0, measured)
+    with circuit.for_loop(range(2)):
+        getattr(circuit, jump)()
+        if store == "feedback":
+            circuit.store(extra, measured)
+        else:
+            circuit.store(measured, False)
+
+    assert measurement_mitigation_layout(circuit) == ([0], [0])
+
+
+@pytest.mark.parametrize("store", ["feedback", "overwrite"])
+def test_mthree_ignores_store_after_exhaustive_loop_jumps(store):
+    from qiskit import QuantumCircuit
+
+    from qbalance.utils import measurement_mitigation_layout
+
+    circuit = QuantumCircuit(1, 3)
+    measured, condition, extra = circuit.clbits
+    circuit.measure(0, measured)
+    with circuit.for_loop(range(2)):
+        with circuit.if_test((condition, 0)) as otherwise:
+            circuit.break_loop()
+        with otherwise:
+            circuit.continue_loop()
+        if store == "feedback":
+            circuit.store(extra, measured)
+        else:
+            circuit.store(measured, False)
+
+    assert measurement_mitigation_layout(circuit) == ([0], [0])
+
+
+def test_mthree_allows_read_after_a_definite_loop_store_and_fresh_measurement():
+    pytest.importorskip("mthree")
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(1, 2)
+    measured, extra = circuit.clbits
+    circuit.x(0)
+    circuit.measure(0, measured)
+    with circuit.for_loop(range(2)):
+        circuit.barrier(0)
+        circuit.store(measured, False)
+        circuit.store(extra, measured)
+        circuit.break_loop()
+    circuit.measure(0, measured)
+
+    result = run_ensemble(
+        aer.AerSimulator(), [circuit], {}, shots=8, seed=0, mthree=True
+    )
+
+    assert result.counts == {"01": 8}
+    assert result.mthree_error is None
+    assert result.mthree_probs == {"01": 1.0}
+
+
 @pytest.mark.parametrize("iterations", [0, 1])
 def test_loop_after_measurement_only_blocks_mitigation_if_reachable(iterations):
     aer = pytest.importorskip("qiskit_aer")

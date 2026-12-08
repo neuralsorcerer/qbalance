@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import multiprocessing
 import re
 import sys
 import types
@@ -445,3 +447,158 @@ def test_markdown_preserves_backslashes_in_strategy_labels(tmp_path):
     )
 
     assert r"`opt1,layout=vendor\\fast\,wide\|v2`" in markdown
+
+
+@pytest.mark.parametrize("previous_markdown", ["absent", "regular", "copy"])
+def test_report_pair_rolls_back_when_html_publication_fails(
+    tmp_path, monkeypatch, previous_markdown
+):
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    markdown = tmp_path / "report.md"
+    html = tmp_path / "report.html"
+    if previous_markdown != "absent":
+        markdown.write_text("old Markdown", encoding="utf-8")
+    html.write_text("old HTML", encoding="utf-8")
+    previous = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    original_replace = report_common._replace_with_retry
+
+    def fail_html_replace(source, destination):
+        if destination == html:
+            raise OSError(errno.EIO, "cannot replace HTML report")
+        if destination == markdown and source.name == markdown.name:
+            if previous_markdown == "absent":
+                assert not markdown.exists()
+            else:
+                assert markdown.read_text(encoding="utf-8") == "old Markdown"
+        original_replace(source, destination)
+
+    monkeypatch.setattr(report_common, "_replace_with_retry", fail_html_replace)
+    if previous_markdown == "copy":
+
+        def reject_hardlink(source, destination):
+            raise OSError(errno.EOPNOTSUPP, "hard links are unavailable")
+
+        monkeypatch.setattr(report_common.os, "link", reject_hardlink)
+
+    with pytest.raises(OSError, match="cannot replace HTML report"):
+        report_common.write_report_pair(matrix, tmp_path, "new Markdown", "new HTML")
+
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == previous
+
+
+def test_report_pair_rollback_restores_symlink(tmp_path, monkeypatch):
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    original = tmp_path / "previous.md"
+    original.write_text("old Markdown", encoding="utf-8")
+    markdown = tmp_path / "report.md"
+    try:
+        markdown.symlink_to(original.name)
+    except OSError:
+        pytest.skip("creating symbolic links is unavailable")
+    html = tmp_path / "report.html"
+    original_replace = report_common._replace_with_retry
+
+    def fail_html_replace(source, destination):
+        if destination == html:
+            raise OSError(errno.EIO, "cannot replace HTML report")
+        original_replace(source, destination)
+
+    monkeypatch.setattr(report_common, "_replace_with_retry", fail_html_replace)
+
+    with pytest.raises(OSError, match="cannot replace HTML report"):
+        report_common.write_report_pair(matrix, tmp_path, "new Markdown", "new HTML")
+
+    assert markdown.readlink().name == original.name
+    assert markdown.read_text(encoding="utf-8") == "old Markdown"
+    assert not html.exists()
+
+
+def test_report_pair_keeps_a_recovery_copy_if_rollback_fails(tmp_path, monkeypatch):
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    markdown = tmp_path / "report.md"
+    markdown.write_text("old Markdown", encoding="utf-8")
+    html = tmp_path / "report.html"
+    original_replace = report_common._replace_with_retry
+
+    def fail_publication_and_rollback(source, destination):
+        if destination == html:
+            raise OSError(errno.EIO, "cannot replace HTML report")
+        if source.suffix == ".backup":
+            raise OSError(errno.EACCES, "cannot restore Markdown report")
+        original_replace(source, destination)
+
+    monkeypatch.setattr(
+        report_common, "_replace_with_retry", fail_publication_and_rollback
+    )
+
+    with pytest.raises(OSError, match="cannot replace HTML report") as error:
+        report_common.write_report_pair(matrix, tmp_path, "new Markdown", "new HTML")
+
+    (backup,) = tmp_path.glob(".qbalance-report-*.backup")
+    assert backup.read_text(encoding="utf-8") == "old Markdown"
+    assert str(backup) in error.value.__notes__[0]
+
+
+def _publish_report_pair(matrix, out_dir, value, staged, finish):
+    original_replace = report_common._replace_with_retry
+    original_write = report_common.write_report
+
+    def wait_before_html(source, destination):
+        if destination == out_dir / "report.html":
+            staged.set()
+            if not finish.wait(timeout=20):
+                raise TimeoutError("test did not release the report publication")
+        original_replace(source, destination)
+
+    def signal_both_staged(source, destination, content):
+        result = original_write(source, destination, content)
+        if destination.name == "report.html":
+            staged.set()
+        return result
+
+    if finish is not None:
+        report_common._replace_with_retry = wait_before_html
+    else:
+        report_common.write_report = signal_both_staged
+    report_common.write_report_pair(matrix, out_dir, value, value)
+
+
+def test_concurrent_processes_publish_consistent_report_pairs(tmp_path):
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    out_dir = tmp_path / "out"
+    context = multiprocessing.get_context("spawn")
+    first_markdown_published = context.Event()
+    second_pair_staged = context.Event()
+    finish_first = context.Event()
+    first = context.Process(
+        target=_publish_report_pair,
+        args=(matrix, out_dir, "first", first_markdown_published, finish_first),
+    )
+    second = context.Process(
+        target=_publish_report_pair,
+        args=(matrix, out_dir, "second", second_pair_staged, None),
+    )
+    first.start()
+    try:
+        assert first_markdown_published.wait(timeout=15)
+        second.start()
+        assert second_pair_staged.wait(timeout=15)
+        second.join(timeout=1)
+        assert second.is_alive(), "the second pair published while the first was open"
+        finish_first.set()
+        for process in (first, second):
+            process.join(timeout=15)
+            assert process.exitcode == 0
+    finally:
+        finish_first.set()
+        for process in (first, second):
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+
+    assert (out_dir / "report.md").read_text(encoding="utf-8") == "second"
+    assert (out_dir / "report.html").read_text(encoding="utf-8") == "second"

@@ -6,12 +6,22 @@ from types import SimpleNamespace
 import pytest
 from qiskit import QuantumCircuit
 from qiskit.circuit import Delay, Instruction, Measure, Parameter, Reset
-from qiskit.circuit.library import CCXGate, CXGate, HGate, RXGate, XGate, YGate, ZGate
+from qiskit.circuit.library import (
+    CCXGate,
+    CXGate,
+    HGate,
+    RXGate,
+    SXGate,
+    XGate,
+    YGate,
+    ZGate,
+)
 from qiskit.providers import BackendV2, Options
 from qiskit.providers.basic_provider import BasicSimulator
 from qiskit.providers.fake_provider import GenericBackendV2
 from qiskit.quantum_info import Operator, Statevector
 from qiskit.transpiler import CouplingMap, InstructionProperties, PassManager, Target
+from qiskit.transpiler.exceptions import TranspilerError
 from qiskit.transpiler.passes import ALAPScheduleAnalysis, PadDelay, SetIOLatency
 
 from qbalance.backends import aer, fake
@@ -24,6 +34,7 @@ from qbalance.transpile.noise_aware_layout import (
     _logical_interactions,
     estimate_circuit_error,
     noise_aware_initial_layout,
+    target_without_broken_couplers,
 )
 from qbalance.transpile.suppression import (
     apply_measurement_twirling,
@@ -114,19 +125,33 @@ def test_measurement_twirl_rejects_a_basis_unavailable_at_the_selected_qubit():
         )
 
 
-def _fixed_rx_measurement_target(native_name, physical):
+def _fixed_rx_measurement_target(native_name, physical, angle):
     target = Target(num_qubits=2)
     calibrated = InstructionProperties(error=0.01)
-    target.add_instruction(RXGate(pi / 2), {(physical,): calibrated}, name=native_name)
+    target.add_instruction(RXGate(angle), {(physical,): calibrated}, name=native_name)
     target.add_instruction(CXGate(), {(0, 1): calibrated, (1, 0): calibrated})
     target.add_instruction(Measure(), {(q,): calibrated for q in range(2)})
     return target
 
 
-@pytest.mark.parametrize("native_name", ["rx", "rx_half"])
-def test_measurement_twirl_preserves_x_phase_on_a_fixed_angle_rx_target(native_name):
-    target = _fixed_rx_measurement_target(native_name, physical=0)
-    circuit = QuantumCircuit(1, 1)
+@pytest.mark.parametrize(
+    "native_name, angle, other_rx, pulse_count",
+    [
+        ("rx", pi / 2, False, 2),
+        ("rx_half", pi / 2, False, 2),
+        ("rx_half", pi / 2, True, 2),
+        ("rx", pi, False, 1),
+        ("rx_full", pi, False, 1),
+        ("rx_full", pi, True, 1),
+    ],
+)
+def test_measurement_twirl_preserves_x_phase_on_a_fixed_angle_rx_target(
+    native_name, angle, other_rx, pulse_count
+):
+    target = _fixed_rx_measurement_target(native_name, physical=0, angle=angle)
+    if other_rx:
+        target.add_instruction(RXGate(pi), {(1,): InstructionProperties(error=0.01)})
+    circuit = QuantumCircuit(1, 1, global_phase=0.3)
     circuit.measure(0, 0)
 
     compiled, metrics = pipeline.compile_one(
@@ -137,15 +162,17 @@ def test_measurement_twirl_preserves_x_phase_on_a_fixed_angle_rx_target(native_n
 
     assert compiled.layout is not None
     assert metrics["measurement_flip_map"] == {0: 1}
-    assert [entry.operation.name for entry in compiled.data] == ["rx", "rx", "measure"]
-    for entry in compiled.data[:2]:
-        assert entry.operation.params == [pi / 2]
+    assert [entry.operation.name for entry in compiled.data] == ["rx"] * pulse_count + [
+        "measure"
+    ]
+    for entry in compiled.data[:pulse_count]:
+        assert entry.operation.params == [angle]
         assert target.instruction_supported(
             operation_name=native_name,
             qargs=tuple(compiled.find_bit(bit).index for bit in entry.qubits),
             parameters=entry.operation.params,
         )
-    ideal = QuantumCircuit(compiled.num_qubits)
+    ideal = QuantumCircuit(compiled.num_qubits, global_phase=circuit.global_phase)
     measured = compiled.find_bit(compiled.data[-1].qubits[0]).index
     ideal.x(measured)
     actual = Operator(compiled.remove_final_measurements(inplace=False))
@@ -157,8 +184,11 @@ def test_measurement_twirl_preserves_x_phase_on_a_fixed_angle_rx_target(native_n
     ) == {"0": 8}
 
 
-def test_measurement_twirl_does_not_use_a_fixed_angle_from_another_qubit():
-    target = _fixed_rx_measurement_target("rx", physical=1)
+@pytest.mark.parametrize("native_name, angle", [("rx", pi / 2), ("rx_full", pi)])
+def test_measurement_twirl_does_not_use_a_fixed_angle_from_another_qubit(
+    native_name, angle
+):
+    target = _fixed_rx_measurement_target(native_name, physical=1, angle=angle)
     circuit = QuantumCircuit(1, 1)
     circuit.measure(0, 0)
 
@@ -168,6 +198,40 @@ def test_measurement_twirl_does_not_use_a_fixed_angle_from_another_qubit():
             SimpleNamespace(target=target),
             StrategySpec(optimization_level=0, measurement_twirling=True),
         )
+
+
+@pytest.mark.parametrize("angle, pulse_count", [(pi / 2, 2), (pi, 1)])
+def test_measurement_twirl_combines_aliased_rx_and_translated_sx(angle, pulse_count):
+    target = _fixed_rx_measurement_target("rx_fixed", physical=0, angle=angle)
+    target.add_instruction(SXGate(), {(1,): InstructionProperties(error=0.01)})
+    circuit = QuantumCircuit(2, 2, global_phase=0.3)
+    circuit.measure(range(2), range(2))
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(optimization_level=0, measurement_twirling=True),
+    )
+
+    assert compiled.layout is not None
+    assert metrics["measurement_flip_map"] == {0: 1, 1: 1}
+    assert compiled.count_ops()["rx"] == pulse_count
+    assert compiled.count_ops()["sx"] == 2
+    for entry in compiled.data:
+        operation = entry.operation
+        qargs = tuple(compiled.find_bit(qubit).index for qubit in entry.qubits)
+        name = "rx_fixed" if operation.name == "rx" else operation.name
+        assert target.instruction_supported(
+            operation_name=name, qargs=qargs, parameters=operation.params
+        )
+    ideal = QuantumCircuit(2, global_phase=circuit.global_phase)
+    ideal.x(range(2))
+    actual = Operator(compiled.remove_final_measurements(inplace=False))
+    assert actual.data == pytest.approx(Operator(ideal).data, abs=1e-14)
+    counts = BasicSimulator().run(compiled, shots=8).result().get_counts()
+    assert apply_measurement_untwirl_counts(
+        counts, metrics["measurement_flip_map"]
+    ) == {"00": 8}
 
 
 @pytest.mark.parametrize("consumer", ["if", "switch", "store_read", "store_write"])
@@ -704,6 +768,37 @@ def test_noise_aware_compile_retries_a_target_rejected_placement():
     )
 
 
+@pytest.mark.skipif(
+    not hasattr(Target, "has_angle_bounds"), reason="Qiskit has no angle bounds"
+)
+def test_noise_aware_routing_preserves_hardware_angle_constraints():
+    target = Target(num_qubits=3)
+    good = InstructionProperties(error=0.01)
+    broken = InstructionProperties(error=1.0)
+    target.add_instruction(
+        RXGate(Parameter("theta")),
+        {(q,): good for q in range(3)},
+        angle_bounds=[(-pi / 2, pi / 2)],
+    )
+    target.add_instruction(
+        CXGate(),
+        {
+            (0, 1): good,
+            (1, 0): good,
+            (1, 2): good,
+            (2, 1): good,
+            (0, 2): broken,
+            (2, 0): broken,
+        },
+    )
+
+    filtered = target_without_broken_couplers(SimpleNamespace(target=target))
+
+    compiler_target = target if filtered is None else filtered
+    assert compiler_target.instruction_supported("rx", (0,), parameters=[pi / 4])
+    assert not compiler_target.instruction_supported("rx", (0,), parameters=[pi])
+
+
 @pytest.mark.parametrize("target_only", [False, True])
 def test_noise_aware_routing_avoids_a_broken_shortcut(target_only):
     device = GenericBackendV2(
@@ -1170,6 +1265,23 @@ def test_measurement_twirl_drops_stale_operation_start_times():
     assert scheduled.op_start_times == original_starts
 
 
+def test_measurement_twirl_preserves_schedule_when_no_flip_is_drawn():
+    target = _target_with_distinct_pulse_and_acquisition_alignments()
+    circuit = QuantumCircuit(2, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    scheduled = build_timing_pass_manager(target).run(circuit)
+
+    twirled, flips = apply_measurement_twirling(scheduled, seed=1)
+
+    assert flips == {}
+    assert twirled is not scheduled
+    assert twirled == scheduled
+    assert twirled.op_start_times == scheduled.op_start_times
+    assert twirled._duration == scheduled._duration
+    assert twirled._unit == scheduled._unit
+
+
 @pytest.mark.parametrize("dd", [False, True])
 def test_scheduled_measurement_twirls_respect_acquisition_alignment(monkeypatch, dd):
     target = _target_with_distinct_pulse_and_acquisition_alignments()
@@ -1205,6 +1317,100 @@ def test_scheduled_measurement_twirls_respect_acquisition_alignment(monkeypatch,
             assert start % 32 == 0
         elif entry.operation.name == "x":
             assert start % 16 == 0
+
+
+@pytest.mark.parametrize("dd", [False, True])
+def test_scheduled_measurement_twirls_use_aliased_rx_duration(dd):
+    target = Target(num_qubits=2, dt=1e-9, pulse_alignment=16, acquire_alignment=32)
+    pulse = InstructionProperties(duration=16e-9)
+    rotation = InstructionProperties(duration=48e-9)
+    target.add_instruction(RXGate(pi), {(0,): rotation}, name="rx_full")
+    target.add_instruction(XGate(), {(1,): pulse})
+    target.add_instruction(CXGate(), {(0, 1): pulse})
+    target.add_instruction(Delay(Parameter("duration")), {(q,): None for q in range(2)})
+    target.add_instruction(Measure(), {(q,): pulse for q in range(2)})
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(1)
+    circuit.delay(96, 1)
+    circuit.measure(range(2), range(2))
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        _AlapScheduledBackend(target),
+        StrategySpec(
+            optimization_level=0,
+            measurement_twirling=True,
+            dynamical_decoupling=dd,
+            dd_sequence="XX",
+        ),
+    )
+
+    assert compiled.layout is not None
+    assert metrics["measurement_flip_map"] == {0: 1, 1: 1}
+    assert metrics["dd_applied"] is dd
+    starts = {}
+    for entry, start in zip(compiled.data, compiled.op_start_times, strict=True):
+        name = entry.operation.name
+        qubit = compiled.find_bit(entry.qubits[0]).index
+        if name == "measure":
+            assert start % 32 == 0
+        elif name != "delay":
+            assert start % 16 == 0
+        starts[name, qubit] = start
+        if name == "rx":
+            assert qubit == 0
+            assert entry.operation.params == [pi]
+    assert starts["measure", 0] >= starts["rx", 0] + 48
+    counts = BasicSimulator().run(compiled, shots=8).result().get_counts()
+    assert apply_measurement_untwirl_counts(
+        counts, metrics["measurement_flip_map"]
+    ) == {"10": 8}
+
+
+@pytest.mark.parametrize("level", [0, 3])
+def test_preset_compiles_an_input_gate_under_a_native_target_alias(level):
+    target = Target(num_qubits=2, dt=1e-9, pulse_alignment=16, acquire_alignment=32)
+    pulse = InstructionProperties(duration=16e-9)
+    target.add_instruction(RXGate(pi), {(0,): pulse}, name="rx_full")
+    target.add_instruction(CXGate(), {(0, 1): pulse})
+    target.add_instruction(Delay(Parameter("duration")), {(q,): None for q in range(2)})
+    target.add_instruction(Measure(), {(q,): pulse for q in range(2)})
+    circuit = QuantumCircuit(1, 1)
+    rotation = RXGate(pi, label="preparation")
+    circuit.append(rotation, [0])
+    circuit.measure(0, 0)
+
+    compiled, _ = pipeline.compile_one(
+        circuit,
+        _AlapScheduledBackend(target),
+        StrategySpec(optimization_level=level, layout_method="trivial"),
+    )
+
+    assert compiled.layout.final_index_layout() == [0]
+    starts = {}
+    for entry, start in zip(compiled.data, compiled.op_start_times, strict=True):
+        starts[entry.operation.name] = start
+        if entry.operation.name == "rx":
+            assert compiled.find_bit(entry.qubits[0]).index == 0
+            assert entry.operation == rotation
+            assert entry.operation.label == rotation.label
+    assert starts["measure"] % 32 == 0
+    assert starts["measure"] >= starts["rx"] + 16
+    assert BasicSimulator().run(compiled, shots=8).result().get_counts() == {"1": 8}
+
+
+def test_preset_rejects_an_input_angle_outside_a_fixed_target_registration():
+    target = _fixed_rx_measurement_target("rx", physical=0, angle=pi / 2)
+    circuit = QuantumCircuit(1, 1)
+    circuit.rx(pi / 4, 0)
+    circuit.measure(0, 0)
+
+    with pytest.raises(TranspilerError, match=r"unsupported 'rx' on \(0,\)"):
+        pipeline.compile_one(
+            circuit,
+            SimpleNamespace(target=target),
+            StrategySpec(optimization_level=0),
+        )
 
 
 def _target_with_sparse_pauli_basis(h_qubits):

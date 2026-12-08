@@ -523,7 +523,8 @@ def test_target_gate_parameter_change_invalidates_cached_compilation(
         return target
 
     circuit = QuantumCircuit(1, name="q")
-    circuit.rx(0.4, 0)
+    # Both targets can compile this rotation on every supported Qiskit release.
+    circuit.rx(pi / 2, 0)
     dataset = save_dataset(tmp_path / "dataset", [circuit])
     backend = SimpleNamespace(name="rx", target=target_with_rx(Parameter("rx")))
     monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
@@ -551,8 +552,7 @@ def test_target_gate_parameter_change_invalidates_cached_compilation(
     assert compiled.count(spec) == 1
 
     backend.target = target_with_rx(pi / 2)
-    # Qiskit versions can translate fixed-angle targets differently. The
-    # cached path must consult the new target and match fresh compilation.
+    # The cached path must consult the new target and match fresh compilation.
     updated_depth = depth("shared")
     assert compiled.count(spec) == 2
     assert updated_depth == depth("fresh")

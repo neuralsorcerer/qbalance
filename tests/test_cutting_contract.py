@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from qiskit import QuantumCircuit
+from qiskit.providers import Options
 from qiskit.providers.basic_provider import BasicSimulator
 
 from qbalance.cutting import (
@@ -54,6 +55,25 @@ def test_cut_sampler_recovers_classical_register_order(partially_measured_cut):
     )
 
 
+@pytest.mark.parametrize("copy_returns_self", [False, True])
+def test_cut_sampler_uses_original_backend_without_copying_or_mutating_it(
+    partially_measured_cut, copy_returns_self
+):
+    class ProviderBackend(BasicSimulator):
+        def __copy__(self):
+            if copy_returns_self:
+                return self
+            raise TypeError("provider connection cannot be copied")
+
+    experiment = partially_measured_cut
+    backend = ProviderBackend()
+
+    assert run_cutting_experiment(
+        experiment, experiment.subexperiments, backend, shots=8, seed=0
+    ) == pytest.approx(-1.0)
+    assert "run" not in vars(backend)
+
+
 @pytest.mark.parametrize(
     "change, message",
     [
@@ -91,8 +111,8 @@ def test_cut_sampler_validates_compiled_readouts_before_submission(
         run_cutting_experiment(experiment, compiled, NoSubmissionBackend(), shots=8)
 
 
-@pytest.mark.parametrize("accepts_memory", [False, True])
-def test_cut_sampler_reconstructs_joint_counts_without_shot_memory(accepts_memory):
+@pytest.mark.parametrize("options_style", ["explicit", "ignores_memory", "mapping"])
+def test_cut_sampler_reconstructs_joint_counts_without_shot_memory(options_style):
     pytest.importorskip("qiskit_addon_cutting")
 
     class CountsOnlyBackend(BasicSimulator):
@@ -105,6 +125,15 @@ def test_cut_sampler_reconstructs_joint_counts_without_shot_memory(accepts_memor
         def run(self, run_input, *, shots, seed_simulator, memory):
             return super().run(run_input, shots=shots, seed_simulator=seed_simulator)
 
+    class CountsOnlyOptionsBackend(BasicSimulator):
+        @classmethod
+        def _default_options(cls):
+            return Options(shots=1024, seed_simulator=None)
+
+        def run(self, run_input, **options):
+            assert options.keys() <= self.options.keys()
+            return BasicSimulator().run(run_input, memory=False, **options)
+
     circuit = QuantumCircuit(2, 2)
     circuit.h(0)
     circuit.cx(0, 1)
@@ -115,7 +144,11 @@ def test_cut_sampler_reconstructs_joint_counts_without_shot_memory(accepts_memor
     expected = run_cutting_experiment(
         experiment, experiment.subexperiments, BasicSimulator(), shots=40, seed=7
     )
-    backend = IgnoresMemoryBackend() if accepts_memory else CountsOnlyBackend()
+    backend = {
+        "explicit": CountsOnlyBackend,
+        "ignores_memory": IgnoresMemoryBackend,
+        "mapping": CountsOnlyOptionsBackend,
+    }[options_style]()
     actual = run_cutting_experiment(
         experiment, experiment.subexperiments, backend, shots=40, seed=7
     )
@@ -205,6 +238,18 @@ def test_cutting_requires_a_positive_integral_width(prepare, width):
         ValueError, match="max_subcircuit_qubits must be a positive integer"
     ):
         prepare(QuantumCircuit(1), width)
+
+
+@pytest.mark.parametrize("limit", [0, False, 1.5, float("nan"), float("inf")])
+def test_cutting_requires_a_positive_integral_subexperiment_limit(limit):
+    circuit = QuantumCircuit(2, 2)
+    circuit.cx(0, 1)
+    circuit.measure([0, 1], [0, 1])
+
+    with pytest.raises(
+        ValueError, match="max_subexperiments must be a positive integer"
+    ):
+        prepare_cutting_experiment(circuit, 1, max_subexperiments=limit)
 
 
 @pytest.mark.parametrize("inside_definition", [False, True])

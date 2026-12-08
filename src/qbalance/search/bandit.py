@@ -152,6 +152,10 @@ class BanditSearcher:
         if len(self._y) < 2:
             return 1.0 / math.sqrt(_PRIOR_NOISE_VARIANCE)
         scores = np.asarray(self._y)
+        if np.all(scores >= 0) or np.all(scores <= 0):
+            # Nearby large scores can lose their dispersion when normalized
+            # around zero. Shifting same-sign scores preserves it without overflow.
+            scores = scores - scores[0]
         scale = float(np.max(np.abs(scores))) or 1.0
         relative_std = float(np.std(scores / scale, ddof=1))
         max_precision_sqrt = 1.0 / math.sqrt(_MIN_NOISE_VARIANCE)

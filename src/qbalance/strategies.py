@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterable, Mapping, Optional
 import numpy as np
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from qbalance.utils import QISKIT_MAX_SEED, load_json
+from qbalance.utils import QISKIT_MAX_SEED, _has_numpy_mask, load_json
 
 # Dynamical-decoupling sequences qbalance knows how to build.
 _DD_SEQUENCES = frozenset({"XY4", "XX", "YY"})
@@ -64,9 +64,22 @@ class StrategySpec(BaseModel):
         mode="before",
     )
     @classmethod
-    def _reject_bool_integer_fields(cls, value: Any, info: Any) -> Any:
-        if isinstance(value, (bool, np.bool_)):
+    def _normalize_integer_fields(cls, value: Any, info: Any) -> Any:
+        scalar = value
+        if (
+            isinstance(value, np.ndarray)
+            and value.ndim == 0
+            and value.dtype.kind in "biuO"
+            and not _has_numpy_mask(value)
+        ):
+            scalar = value.item()
+        if isinstance(scalar, (bool, np.bool_)):
             raise ValueError(f"{info.field_name} must be an integer, not a boolean")
+        # Hand Pydantic a Python int so validation skips its lossy float coercion.
+        if type(scalar) is int or (
+            isinstance(scalar, np.integer) and scalar.dtype.kind in "iu"
+        ):
+            return int(scalar)
         return value
 
     @field_validator("dd_sequence", mode="before")

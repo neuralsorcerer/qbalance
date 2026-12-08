@@ -393,8 +393,8 @@ def prepare_cutting_experiment(
         max_backjumps (default: 10000): Cut-finder search budget.
         max_gamma (default: 1e6): Cut-finder cutoff in gamma, the square root
             of sampling overhead. A greedy fallback may exceed it.
-        max_subexperiments (default: MAX_SUBEXPERIMENTS): Refuse cuts that
-            would need more subexperiments than this.
+        max_subexperiments (default: MAX_SUBEXPERIMENTS): Positive integer
+            limit on the number of subexperiments.
 
     Returns:
         The cutting experiment, or ``None`` when the circuit fits the width
@@ -406,15 +406,18 @@ def prepare_cutting_experiment(
     Raises:
         OptionalDependencyError: If the circuit exceeds the width limit and
             qiskit-addon-cutting is not installed.
-        ValueError: If the width is invalid, a circuit to be cut has
-            non-terminal measurements or classically controlled operations,
-            or no cut fits the width or subexperiment limit.
+        ValueError: If the width or subexperiment limit is invalid, a circuit
+            to be cut has non-terminal measurements or classically controlled
+            operations, or no cut fits the width or subexperiment limit.
     """
     width_limit = validate_integral(
         "max_subcircuit_qubits", max_subcircuit_qubits, positive=True
     )
     if circuit.num_qubits <= width_limit:
         return None
+    max_subexperiments = validate_integral(
+        "max_subexperiments", max_subexperiments, positive=True
+    )
 
     try:
         import qiskit_addon_cutting as addon
@@ -743,6 +746,7 @@ def run_cutting_experiment(
         )
     _validate_compiled_subexperiments(experiment, compiled)
     from qiskit.primitives import BackendSamplerV2
+    from qiskit.providers import BackendV2, Options
     from qiskit_addon_cutting import reconstruct_expectation_values
 
     from qbalance.execution.runner import (
@@ -770,18 +774,31 @@ def run_cutting_experiment(
     supported_kwargs = _prepare_run_kwargs(original_run, optional_kwargs)
     unsupported_kwargs = optional_kwargs.keys() - supported_kwargs.keys()
 
-    def run_for_sampler(circuits: Sequence[Any], **kwargs: Any) -> Any:
-        # BackendSamplerV2 always passes these options, even to counts-only
-        # backends or ones with no simulator seeding.
-        for key in unsupported_kwargs:
-            kwargs.pop(key, None)
-        job = original_run(circuits, **kwargs)
-        return SimpleNamespace(
-            result=lambda: _sampler_readout(job.result(), circuits, shots)
-        )
+    class SamplerBackend(BackendV2):
+        """Adapt the sampler's run options and readout around the live backend."""
 
-    sampler_backend = copy(runnable)
-    sampler_backend.run = run_for_sampler
+        @property
+        def target(self) -> Any:
+            return runnable.target
+
+        @property
+        def max_circuits(self) -> Any:
+            return runnable.max_circuits
+
+        @classmethod
+        def _default_options(cls) -> Any:
+            return Options()
+
+        def run(self, circuits: Sequence[Any], **kwargs: Any) -> Any:
+            # BackendSamplerV2 always requests memory and a simulator seed.
+            for key in unsupported_kwargs:
+                kwargs.pop(key, None)
+            job = original_run(circuits, **kwargs)
+            return SimpleNamespace(
+                result=lambda: _sampler_readout(job.result(), circuits, shots)
+            )
+
+    sampler_backend = SamplerBackend()
     results = {}
     for index, (lab, circuits) in enumerate(prepared.items()):
         if base_seed is not None and "seed_simulator" in supported_kwargs:

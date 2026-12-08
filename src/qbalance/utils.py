@@ -13,9 +13,11 @@ import math
 import os
 import secrets
 import shutil
+import sys
 import threading
 import time
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from numbers import Integral
 from pathlib import Path
 from typing import (
@@ -42,6 +44,47 @@ _ATOMIC_WRITE_LOCKS = tuple(threading.Lock() for _ in range(64))
 def _atomic_write_lock(path: Path) -> threading.Lock:
     normalized_path = os.path.normcase(path.parent.resolve() / path.name)
     return _ATOMIC_WRITE_LOCKS[hash(normalized_path) % len(_ATOMIC_WRITE_LOCKS)]
+
+
+@contextmanager
+def _directory_write_lock(directory: Path) -> Iterator[None]:
+    """Serialize publication of related files in an existing directory."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateMutexW.argtypes = wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR
+        kernel.CreateMutexW.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = wintypes.HANDLE, wintypes.DWORD
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.ReleaseMutex.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        path = os.path.normcase(str(directory.resolve()))
+        name = f"Global\\qbalance-write-{stable_hash_bytes(os.fsencode(path))}"
+        mutex = kernel.CreateMutexW(None, False, name)
+        if not mutex:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            result = kernel.WaitForSingleObject(mutex, 0xFFFFFFFF)  # INFINITE
+            if result not in (0, 0x80):  # WAIT_OBJECT_0, WAIT_ABANDONED
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                yield
+            finally:
+                kernel.ReleaseMutex(mutex)
+        finally:
+            kernel.CloseHandle(mutex)
+    else:
+        from fcntl import LOCK_EX, flock
+
+        # Lock the directory itself so there is no lockfile to leave behind.
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            flock(fd, LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
 
 
 def linked_path_targets(path: Path, inspected: set[Path]) -> Iterable[Path]:
@@ -440,7 +483,8 @@ def load_json(path: Path) -> Dict[str, Any]:
 def _circuit_schedule(circuit: Any) -> dict[str, Any] | None:
     """Collect schedule fields omitted from QPY by Qiskit 2."""
     starts = getattr(circuit, "op_start_times", None)
-    if starts is None:
+    # Qiskit can retain the old start times after instructions are added or removed.
+    if starts is None or len(starts) != len(circuit.data):
         return None
     return {
         "start_times": [strict_json_value(start) for start in starts],
@@ -627,17 +671,50 @@ _LOOP_JUMPS = frozenset({"break_loop", "continue_loop"})
 
 def executable_instruction_parts(
     data: Iterable[Any],
+    *,
+    include_loop_jump: bool = False,
 ) -> Iterator[tuple[Any, tuple[Any, ...], tuple[Any, ...]]]:
-    """Yield instructions of one block up to its first direct loop jump."""
+    """Yield a block's instructions until every path jumps out of the block.
+
+    Include the jump when copying the executable instructions or tracking where
+    control flows next. Branch instructions are yielded before testing whether
+    every arm jumps.
+    """
     for entry in data:
         parts = instruction_parts(entry)
         operation = parts[0]
         name = getattr(operation, "name", "")
         if name in _LOOP_JUMPS:
+            if include_loop_jump:
+                yield parts
             break
         if _is_zero_trip_loop(operation):
             continue
         yield parts
+        if _exits_current_block(operation):
+            break
+
+
+def _exits_current_block(operation: Any) -> bool:
+    """Whether all paths through an instruction jump out of its block."""
+    name = getattr(operation, "name", "")
+    if name in _LOOP_JUMPS:
+        return True
+    if name not in {"box", "if_else", "switch_case"}:
+        # A nested loop consumes its own break and continue instructions.
+        return False
+    blocks = _reachable_measurement_blocks(operation)
+    return (
+        bool(blocks)
+        and _measurement_blocks_cover_paths(operation, blocks)
+        and all(
+            any(
+                _exits_current_block(instruction_parts(entry)[0])
+                for entry in block.data
+            )
+            for block in blocks
+        )
+    )
 
 
 def _loop_iterations(operation: Any) -> int:
@@ -711,11 +788,12 @@ def _largest_count(counts: Iterable[int]) -> int:
     return max(counts)
 
 
-def _has_control_flow(circuit: Any) -> bool:
-    """Whether the circuit contains blocks or a loop jump."""
+def _needs_executed_metrics(circuit: Any, *, track_store_bits: bool = False) -> bool:
+    """Whether blocks, jumps, or precise store dependencies need a custom walk."""
+    special_names = _LOOP_JUMPS | {"store"} if track_store_bits else _LOOP_JUMPS
     return any(
         getattr(operation, "blocks", None)
-        or getattr(operation, "name", "") in _LOOP_JUMPS
+        or getattr(operation, "name", "") in special_names
         for operation, _, _ in map(
             instruction_parts, getattr(circuit, "data", None) or ()
         )
@@ -801,7 +879,9 @@ def operation_depth(circuit: Any) -> int:
     :func:`control_flow_cost`), so a loop of ten gates is no shallower than
     the ten gates.
     """
-    if _has_control_flow(circuit):
+    # Qiskit's depth also treats a store with a literal register index as
+    # using the whole register. Track the addressed bit instead.
+    if _needs_executed_metrics(circuit, track_store_bits=True):
         return _executed_depth(circuit)
     return int(circuit.depth(filter_function=_counts_as_operation))
 
@@ -812,7 +892,7 @@ def operation_size(circuit: Any) -> int:
     Directives are excluded, and a control-flow instruction counts the
     operations its blocks run (see :func:`control_flow_cost`).
     """
-    if _has_control_flow(circuit):
+    if _needs_executed_metrics(circuit):
         return executed_operation_count(
             circuit, lambda operation, qargs: _is_operation(operation)
         )
@@ -910,15 +990,16 @@ def measured_clbits(circuit: Any) -> Optional[list[int]]:
 def measured_output_clbits(circuit: Any) -> Optional[tuple[int, ...]]:
     """Identify measurement outputs when they are a subset of the count slots.
 
-    Include measurements inside control-flow blocks, whose output slots are
-    mapped through each enclosing instruction. A definite classical assignment
-    that replaces a measurement removes that slot until it is measured again.
+    Map measurements inside control-flow blocks through each enclosing
+    instruction. Keep slots that can carry a measurement on at least one
+    path, including paths that exit or continue a loop early.
     Return ``None`` when all slots are measured or no output map is available.
     Return an empty tuple if assignments replaced all measurement outputs.
     """
     if not hasattr(circuit, "clbits") or not hasattr(circuit, "data"):
         return None
-    outputs, measured = _measured_output_bits(circuit)
+    paths, measured = _measurement_paths(circuit.data, set())
+    outputs = paths.get("fallthrough", set())
     if not measured or len(outputs) == len(circuit.clbits):
         return None
     return tuple(sorted(bit_index(circuit, bit) for bit in outputs))
@@ -977,47 +1058,107 @@ def _reachable_measurement_blocks(operation: Any) -> tuple[Any, ...]:
     return tuple(getattr(operation, "blocks", None) or ())
 
 
-def _measured_output_bits(
-    circuit: Any, incoming: set[Any] | None = None
-) -> tuple[set[Any], bool]:
-    """Collect remaining readout slots and record whether measurements occurred."""
+@dataclass
+class _MeasurementAccesses:
+    """Possible reads of live measurements and possible classical writes."""
+
+    feedback: set[Any] = field(default_factory=set)
+    stores: set[Any] = field(default_factory=set)
+
+
+def _measurement_paths(
+    data: Iterable[Any],
+    incoming: set[Any],
+    accesses: _MeasurementAccesses | None = None,
+) -> tuple[dict[str, set[Any]], bool]:
+    """Find which readouts can survive on each reachable block exit."""
     from qiskit.circuit.classical import expr
 
-    outputs = set() if incoming is None else incoming.copy()
+    outputs = incoming.copy()
+    exits: dict[str, set[Any]] = {}
     measured = False
-    for entry in circuit.data:
-        operation, _, cargs = instruction_parts(entry)
-        if operation.name == "measure":
+    for operation, _, cargs in executable_instruction_parts(
+        data, include_loop_jump=True
+    ):
+        name = getattr(operation, "name", "")
+        if name in _LOOP_JUMPS:
+            exits.setdefault(name, set()).update(outputs)
+            return exits, measured
+        if accesses is not None and outputs:
+            accesses.feedback.update(outputs.intersection(_read_clbits(operation)))
+        if name == "measure":
             measured = True
             outputs.update(cargs)
-        elif operation.name == "store":
+        elif name == "store":
+            stored = set(_stored_clbits(operation))
+            if accesses is not None:
+                accesses.stores.update(stored)
             target = operation.lvalue
             if (
                 isinstance(target, expr.Var)
                 or _static_indexed_clbit(target) is not None
             ):
-                outputs.difference_update(_stored_clbits(operation, cargs))
+                outputs.difference_update(stored)
 
         blocks = _reachable_measurement_blocks(operation)
-        branch_outputs: set[Any] = set()
-        for block in blocks:
-            block_inputs = {
-                bit for bit, outer in zip(block.clbits, cargs) if outer in outputs
-            }
-            block_outputs, block_measured = _measured_output_bits(block, block_inputs)
+        if blocks:
+            paths, block_measured = _measurement_block_paths(
+                operation, blocks, cargs, outputs, accesses
+            )
             measured = measured or block_measured
-            branch_outputs.update(cargs[bit_index(block, bit)] for bit in block_outputs)
-        if blocks and _measurement_blocks_execute(operation, blocks):
-            outputs.difference_update(cargs)
-        outputs.update(branch_outputs)
-    return outputs, measured
+            if name in {"for_loop", "while_loop"}:
+                # Another iteration can retain a slot, generate it by
+                # measuring, or remove it by storing. Any slot that can
+                # survive a later exit is already present on a first exit
+                # or at the start of the next iteration.
+                outputs = set().union(*paths.values())
+                continue
+            following = paths.pop("fallthrough", None)
+            for jump, readouts in paths.items():
+                exits.setdefault(jump, set()).update(readouts)
+            if following is None:
+                return exits, measured
+            outputs = following
+    exits["fallthrough"] = outputs
+    return exits, measured
 
 
-def _measurement_blocks_execute(operation: Any, blocks: tuple[Any, ...]) -> bool:
-    """Whether some block executes to completion on every path."""
+def _measurement_block_paths(
+    operation: Any,
+    blocks: tuple[Any, ...],
+    cargs: tuple[Any, ...],
+    incoming: set[Any],
+    accesses: _MeasurementAccesses | None,
+) -> tuple[dict[str, set[Any]], bool]:
+    """Map the paths of each child block back to its parent's slots."""
+    paths: dict[str, set[Any]] = {}
+    if not _measurement_blocks_cover_paths(operation, blocks):
+        paths["fallthrough"] = incoming.copy()
+    outside = incoming.difference(cargs)
+    measured = False
+    for block in blocks:
+        parent_bits = dict(zip(block.clbits, cargs))
+        block_inputs = {bit for bit, outer in parent_bits.items() if outer in incoming}
+        block_accesses = _MeasurementAccesses() if accesses is not None else None
+        block_paths, block_measured = _measurement_paths(
+            block.data, block_inputs, block_accesses
+        )
+        measured = measured or block_measured
+        for exit_kind, readouts in block_paths.items():
+            mapped = paths.setdefault(exit_kind, set())
+            mapped.update(outside)
+            mapped.update(parent_bits[bit] for bit in readouts)
+        if accesses is not None and block_accesses is not None:
+            accesses.feedback.update(
+                parent_bits[bit] for bit in block_accesses.feedback
+            )
+            accesses.stores.update(parent_bits[bit] for bit in block_accesses.stores)
+    return paths, measured
+
+
+def _measurement_blocks_cover_paths(operation: Any, blocks: tuple[Any, ...]) -> bool:
+    """Whether at least one block is entered on every path."""
     name = operation.name
-    if any(_can_interrupt_measurement_block(block) for block in blocks):
-        return False
     if name in {"box", "for_loop"}:
         return True
     if name == "if_else":
@@ -1044,20 +1185,6 @@ def _measurement_blocks_execute(operation: Any, blocks: tuple[Any, ...]) -> bool
     return len(labels).bit_length() == width + 1 and len(labels) == 1 << width
 
 
-def _can_interrupt_measurement_block(circuit: Any) -> bool:
-    """Whether a loop jump can bypass instructions in this block."""
-    for entry in circuit.data:
-        operation, _, _ = instruction_parts(entry)
-        if operation.name in {"break_loop", "continue_loop"}:
-            return True
-        if operation.name not in {"for_loop", "while_loop"} and any(
-            _can_interrupt_measurement_block(block)
-            for block in _reachable_measurement_blocks(operation)
-        ):
-            return True
-    return False
-
-
 def measurement_mitigation_layout(
     circuit: Any,
 ) -> tuple[list[int], Optional[list[int]]]:
@@ -1071,15 +1198,9 @@ def measurement_mitigation_layout(
 
 
 def _contains_measurement(data: Any) -> bool:
-    """Whether ``data`` holds a measurement, inside nested blocks too."""
-    for entry in data:
-        operation = instruction_parts(entry)[0]
-        if getattr(operation, "name", "") == "measure":
-            return True
-        for block in _reachable_measurement_blocks(operation):
-            if _contains_measurement(getattr(block, "data", None) or ()):
-                return True
-    return False
+    """Find measurements in executable instructions, including nested blocks."""
+    _, measured = _measurement_paths(data, set())
+    return measured
 
 
 def _reject_conditional_measurements(circuit: Any) -> None:
@@ -1119,7 +1240,7 @@ def _measurement_map(circuit: Any, *, reject_feedback: bool = False) -> Dict[int
     """Map outputs to their last measurement, detecting classical overwrites."""
     mapping: Dict[int, int] = {}
     overwritten: set[int] = set()
-    live_readouts: set[int] = set()
+    live_readouts: set[Any] = set()
     feedback: set[int] = set()
     try:
         for entry in list(getattr(circuit, "data", None) or []):
@@ -1130,28 +1251,16 @@ def _measurement_map(circuit: Any, *, reject_feedback: bool = False) -> Dict[int
                 mapping[output] = bit_index(circuit, qargs[0])
                 overwritten.discard(output)
                 if reject_feedback:
-                    live_readouts.add(output)
+                    live_readouts.add(cargs[0])
             elif mapping:
-                if live_readouts:
-                    feedback = live_readouts.intersection(
-                        bit_index(circuit, bit) for bit in _read_clbits(inst, cargs)
-                    )
-                    if feedback:
-                        break
-                stored = {
-                    bit_index(circuit, bit) for bit in _stored_clbits(inst, cargs)
-                }
+                accesses = _MeasurementAccesses()
+                paths, _ = _measurement_paths((entry,), live_readouts, accesses)
+                feedback = {bit_index(circuit, bit) for bit in accesses.feedback}
+                if feedback:
+                    break
+                stored = {bit_index(circuit, bit) for bit in accesses.stores}
                 overwritten.update(stored.intersection(mapping))
-                if live_readouts and name == "store":
-                    from qiskit.circuit.classical import expr
-
-                    # A direct assignment replaces the readout on every shot.
-                    # A store in a block or through an index might not.
-                    if (
-                        isinstance(inst.lvalue, expr.Var)
-                        or _static_indexed_clbit(inst.lvalue) is not None
-                    ):
-                        live_readouts.difference_update(stored)
+                live_readouts = paths.get("fallthrough", set())
     except Exception:
         if reject_feedback:
             raise
@@ -1169,40 +1278,29 @@ def _measurement_map(circuit: Any, *, reject_feedback: bool = False) -> Dict[int
     return mapping
 
 
-def _read_clbits(operation: Any, cargs: tuple[Any, ...]) -> Iterator[Any]:
-    """Classical reads from a condition or store, including reads in blocks."""
+def _read_clbits(operation: Any) -> Iterator[Any]:
+    """Classical reads from an instruction's own condition or store."""
     from qiskit.circuit.classical import expr
     from qiskit.circuit.controlflow import node_resources
 
     for operand in _classical_operands(operation, include_write_target=False):
         yield from node_resources(expr.lift(operand)).clbits
-    for block in _reachable_measurement_blocks(operation):
-        for entry in block.data:
-            nested, _, nested_cargs = instruction_parts(entry)
-            for bit in _read_clbits(nested, nested_cargs):
-                yield cargs[bit_index(block, bit)]
 
 
-def _stored_clbits(operation: Any, cargs: tuple[Any, ...]) -> Iterator[Any]:
-    """Storage targets in the parent circuit, including writes within blocks."""
-    if getattr(operation, "name", "") == "store":
-        from qiskit.circuit.classical import expr
-        from qiskit.circuit.controlflow import node_resources
+def _stored_clbits(operation: Any) -> Iterator[Any]:
+    """Classical bits a store may write."""
+    from qiskit.circuit.classical import expr
+    from qiskit.circuit.controlflow import node_resources
 
-        target = operation.lvalue
-        indexed_bit = _static_indexed_clbit(target)
-        if indexed_bit is not None:
-            yield indexed_bit
-        else:
-            # An unknown index may write any bit of the destination register.
-            # The index expression itself is read, so it is not a destination.
-            destination = target.target if isinstance(target, expr.Index) else target
-            yield from node_resources(destination).clbits
-    for block in _reachable_measurement_blocks(operation):
-        for entry in block.data:
-            nested, _, nested_cargs = instruction_parts(entry)
-            for bit in _stored_clbits(nested, nested_cargs):
-                yield cargs[bit_index(block, bit)]
+    target = operation.lvalue
+    indexed_bit = _static_indexed_clbit(target)
+    if indexed_bit is not None:
+        yield indexed_bit
+    else:
+        # An unknown index may write any bit of the destination register.
+        # The index expression itself is read, so it is not a destination.
+        destination = target.target if isinstance(target, expr.Index) else target
+        yield from node_resources(destination).clbits
 
 
 def default_cache_dir(app: str = "qbalance") -> Path:
