@@ -16,11 +16,36 @@ Each index record contains:
 - `name`: circuit identifier,
 - `artifact`: relative artifact path,
 - `format`: `"qpy"` (what `save_dataset` writes) or `"qasm"`,
-- `metadata`: optional JSON metadata.
+- `metadata`: optional JSON metadata,
+- `artifact_sha256`: optional SHA-256 digest for an unscheduled QPY artifact.
 
-When a QPY circuit is scheduled, its version 2 index record stores `schedule` with the instruction start times, circuit duration, time unit, and a digest of the QPY bytes. `CircuitDataset.load_circuits()` checks the digest when present before restoring timing. Workload saves retain this information and verify copied QPY files against their saved digests before publication.
+When a QPY circuit is scheduled, its version 2 index record stores `schedule` with the instruction start times, circuit duration, time unit, and `qpy_sha256`. `CircuitDataset.load_circuits()` verifies the exact QPY bytes it deserializes against the recorded digest. Workload saves verify the copied QPY bytes before publication and retain the digest in the copied index. Older indexes without either digest still load.
 
 Create datasets programmatically with `qbalance.save_dataset(...)` and load them with `qbalance.load_dataset(...)` or `qbalance.load_data("tiny")`.
+
+Dataset, workload, and CLI compilation outputs are assembled in sibling directories before publication. On filesystems that support atomic exchange, overwriting an existing directory keeps the destination visible throughout publication. With the portable backup and rename path, the destination can briefly be absent during an overwrite.
+
+Dataset objects returned by `load_dataset()` or `save_dataset()` and their splits track the directory and index they came from. Circuit reads and workload exports raise an error when they detect that the source has been replaced. Reload the dataset after replacement. `load_balanced_workload()` also checks for replacement while reading the results and dataset index.
+
+## QPY circuit artifacts
+
+`qbalance.load_qpy_circuits(path)` loads every circuit in a standalone QPY file, including compiled ensembles. It restores the original delay units, labels, and bindable durations recorded by QBalance. It also rebuilds parameter bindings that the Rust QPY reader omits for annotated operations. The dataset loader restores schedule timing from the dataset index when available.
+
+When saving with the legacy Python QPY writer, QBalance preserves operand order in compound subtraction, division, and exponentiation. Those expressions can also be read and bound by plain Qiskit QPY readers.
+
+For Python QPY v14 and v15, QBalance writes symbolic substitutions and partial numeric bindings as ordinary expression records. It saves fully bound values as scalars. Plain Qiskit QPY readers can bind the remaining parameters using their original identities. If rewriting fails, QBalance keeps the original replay only when the current reader recovers the same expression and parameters. Otherwise it reports a serialization error.
+
+For Rust QPY v17 and v18, QBalance saves vector-backed loop indices as temporary standalone parameters. When loading through the Rust QPY reader, `qbalance.load_qpy_circuits()` and the dataset loader restore the original vector element and its loop scope. Plain Qiskit loads and older Python readers retain the temporary loop parameter.
+
+When saving with the Rust QPY writer, QBalance records labels in the circuit metadata for CX, CY, CZ, CH, CS, CSdg, CSX, CSwap, CCX, CCZ, C3X, and C3SX when at least one control is open. It records C4X labels for every control state. QBalance loaders restore the gate type, label, and control state, including inside control-flow blocks and custom definitions. Plain Qiskit readers use the original control states and leave the recorded labels in metadata. QBalance can also recover native labels on these gates in supported QPY v13 through v18 artifacts.
+
+In historical QPY v13 artifacts, QBalance restores legacy `c_if` conditions as `IfElseOp` instructions for these controlled gates, CRX, CRY, CRZ, CPhase, CU, CU1, CU3, MCPhase, MCU1, and standard one-qubit unitary gates such as X, H, RZ, and U. The gate inside the branch retains its original parameters, control state, qubit order, and any label. The condition uses the original classical bit or register and comparison value. QBalance also restores the saved control masks of MCPhase, MCU1, and MCX when loading QPY v13 through v17 with the Python reader.
+
+QBalance records the types, ownership, and positions of ancilla wires and registers, including those used by a transpilation layout. `qbalance.load_qpy_circuits()` and the dataset loader restore this information. When a QPY writer cannot represent the ancillas directly, a plain Qiskit reader sees ordinary quantum wires in the same positions. Older files may lack the information needed to restore the original ancillas.
+
+These restorations also apply inside annotated base instructions and user-defined controlled gates. Open-controlled gates retain their control state. Delays used directly as an annotation base may appear as temporary instructions to plain QPY readers. The QBalance loader restores them as delays. A control-flow operation used directly as the base of a wrapper raises an error when saving with Rust QPY. Control flow inside a wrapped instruction's definition is supported.
+
+Plain Qiskit QPY readers see concrete non-tick delays as native duration expressions. Use the qbalance reader for unbound delays, or bind their parameters before exporting for use with plain Qiskit. Older artifacts whose writer discarded units need to be regenerated from the original circuits to recover those units.
 
 ## Balanced workload output
 

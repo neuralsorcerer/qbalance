@@ -10,6 +10,7 @@ import random
 from typing import List
 
 from qbalance.strategies import StrategySpec
+from qbalance.utils import validate_integral
 
 # Instances per measurement-twirled candidate, as for the Pauli-twirled ones.
 _MEASUREMENT_TWIRLS = 8
@@ -40,10 +41,8 @@ def default_candidate_strategies(
     Raises:
         ValueError: If max_candidates is not an integer, or if seed is not an integer.
     """
-    if not isinstance(max_candidates, int) or isinstance(max_candidates, bool):
-        raise ValueError("max_candidates must be an integer")
-    if not isinstance(seed, int) or isinstance(seed, bool):
-        raise ValueError("seed must be an integer")
+    max_candidates = validate_integral("max_candidates", max_candidates)
+    seed = validate_integral("seed", seed)
 
     if max_candidates <= 0:
         return []

@@ -16,8 +16,10 @@ testing cannot reach at all, noted individually.
 from __future__ import annotations
 
 import json
+import math
 import types
 
+import numpy as np
 import pytest
 
 from qbalance.dataset import _MAX_ARTIFACT_STEM, _sanitize_artifact_stem
@@ -125,6 +127,22 @@ def test_entropy_ignores_outcomes_that_were_never_observed():
     """
     assert _entropy_from_counts({"0": 10, "1": 0}) == 0.0
     assert _entropy_from_counts({"0": 5, "1": 5}) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    ("counts", "expected"),
+    [
+        ({"0": 2**1085 - 1, "1": 1}, math.ulp(0.0)),
+        ({"00": 2**1086 - 2, "01": 1, "10": 1}, math.ulp(0.0)),
+        ({"0": 2**1086 - 1, "1": 1}, 0.0),
+        ({"0": 3 * 2**1050 - 1, "1": 1}, 2.9095315846e-314),
+    ],
+    ids=["one-rare-outcome", "two-rare-outcomes", "rounds-to-zero", "strict-underflow"],
+)
+def test_entropy_rounds_only_after_accumulating_subnormal_terms(counts, expected):
+    # Reference values are Shannon entropies evaluated before rounding to float.
+    with np.errstate(under="raise"):
+        assert _entropy_from_counts(counts) == expected
 
 
 def test_sanitize_artifact_stem_keeps_a_stem_of_exactly_the_maximum_length():

@@ -5,17 +5,108 @@
 # LICENSE file in the root directory of this source tree.
 
 import pickle
-from decimal import Decimal
+from decimal import Decimal, FloatOperation, localcontext
 from fractions import Fraction
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from qiskit import QuantumCircuit
+from qiskit.circuit.classical import expr
 
 from qbalance.diagnostics.distribution import cvm_1d, emd_1d, ks_1d, weighted_cdf
+from qbalance.metrics import extract_circuit_metrics
 from qbalance.objectives import Objective
 from qbalance.search.bandit import BanditSearcher
 from qbalance.search.pareto import pareto_front
 from qbalance.strategies import StrategySpec
+from qbalance.transpile.noise_aware_layout import (
+    _logical_interactions,
+    estimate_circuit_error,
+)
+
+
+@pytest.mark.parametrize("branches", ["if_else", "nested_if", "switch", "default"])
+def test_exhaustive_break_branches_only_execute_one_loop_iteration(branches):
+    circuit = QuantumCircuit(2, 2)
+    with circuit.for_loop(range(3)):
+        circuit.cx(0, 1)
+        if branches in ("if_else", "nested_if"):
+            with circuit.if_test((circuit.clbits[0], 0)) as otherwise:
+                if branches == "nested_if":
+                    with circuit.if_test((circuit.clbits[1], 0)):
+                        circuit.break_loop()
+                circuit.break_loop()
+            with otherwise:
+                circuit.break_loop()
+        else:
+            with circuit.switch(circuit.clbits[0]) as case:
+                with case(0):
+                    circuit.break_loop()
+                with case(1 if branches == "switch" else case.DEFAULT):
+                    circuit.break_loop()
+        circuit.cx(1, 0)
+
+    single = QuantumCircuit(2, 2)
+    single.cx(0, 1)
+    backend = SimpleNamespace(target=None)
+
+    assert extract_circuit_metrics(circuit) == extract_circuit_metrics(single)
+    assert estimate_circuit_error(backend, circuit) == estimate_circuit_error(
+        backend, single
+    )
+    assert _logical_interactions(circuit, 2)[1] == {(0, 1): 1.0}
+
+
+def test_unreachable_continue_does_not_prevent_a_guaranteed_break():
+    circuit = QuantumCircuit(2, 1)
+    with circuit.for_loop(range(3)):
+        circuit.cx(0, 1)
+        with circuit.if_test((circuit.clbits[0], 0)):
+            circuit.break_loop()
+            circuit.continue_loop()
+        circuit.break_loop()
+
+    assert extract_circuit_metrics(circuit)["two_qubit_ops"] == 1
+
+
+@pytest.mark.parametrize("barrier", [False, True])
+def test_loop_depth_synchronizes_only_reachable_wires(barrier):
+    circuit = QuantumCircuit(2, 1)
+    for _ in range(3):
+        circuit.x(0)
+    with circuit.for_loop(range(3)):
+        if barrier:
+            circuit.barrier(0, 1)
+        with circuit.if_test((circuit.clbits[0], 0)) as otherwise:
+            circuit.break_loop()
+        with otherwise:
+            circuit.break_loop()
+        circuit.cx(0, 1)
+    circuit.x(1)
+
+    assert extract_circuit_metrics(circuit)["depth"] == (4 if barrier else 3)
+
+
+@pytest.mark.parametrize("operand", ["destination", "source"])
+def test_indexed_classical_stores_only_synchronize_the_bits_they_use(operand):
+    circuit = QuantumCircuit(2, 3)
+    for _ in range(3):
+        circuit.x(0)
+    circuit.measure(0, 0)
+    direct = circuit.copy()
+
+    if operand == "destination":
+        circuit.store(expr.index(circuit.cregs[0], 1), False)
+        direct.store(direct.clbits[1], False)
+    else:
+        circuit.store(circuit.clbits[1], expr.index(circuit.cregs[0], 2))
+        direct.store(direct.clbits[1], direct.clbits[2])
+    circuit.measure(1, 1)
+    direct.measure(1, 1)
+
+    assert extract_circuit_metrics(circuit) == extract_circuit_metrics(direct)
+    assert extract_circuit_metrics(circuit)["depth"] == 4
 
 
 def test_finite_distances_can_span_more_than_float_max():
@@ -117,6 +208,24 @@ def test_pareto_distinguishes_adjacent_large_integer_metrics(keys):
 def test_pareto_distinguishes_precise_rational_metrics(metric):
     items = [("higher", {"error": metric}), ("lower", {"error": 0.5})]
     assert pareto_front(items, ["error"]) == [1]
+
+
+@pytest.mark.parametrize("keys", [("error",), ("error", "depth")])
+def test_pareto_distinguishes_decimals_below_float_range(keys):
+    tiny_negative = Decimal("-1e-1000000000")
+    items = [
+        ("tiny positive", {"error": Decimal("1e-400"), "depth": 1}),
+        ("zero", {"error": 0.0, "depth": 1}),
+        ("tiny negative", {"error": tiny_negative, "depth": 1}),
+        ("array", {"error": np.array(tiny_negative), "depth": 1}),
+        ("fraction", {"error": Fraction(1, 3), "depth": 1}),
+        ("missing", {"depth": 1}),
+    ]
+
+    with localcontext() as context:
+        context.traps[FloatOperation] = True
+        assert pareto_front(items, keys) == [2, 3]
+        assert not context.flags[FloatOperation]
 
 
 def test_pareto_distinguishes_extended_numpy_float_metrics():

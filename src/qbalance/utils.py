@@ -13,9 +13,13 @@ import math
 import os
 import secrets
 import shutil
+import stat
+import subprocess
+import sys
 import threading
 import time
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from numbers import Integral
 from pathlib import Path
 from typing import (
@@ -29,6 +33,7 @@ from typing import (
     TypeVar,
     cast,
 )
+from unicodedata import normalize
 
 import numpy as np
 from platformdirs import user_cache_dir
@@ -42,6 +47,289 @@ _ATOMIC_WRITE_LOCKS = tuple(threading.Lock() for _ in range(64))
 def _atomic_write_lock(path: Path) -> threading.Lock:
     normalized_path = os.path.normcase(path.parent.resolve() / path.name)
     return _ATOMIC_WRITE_LOCKS[hash(normalized_path) % len(_ATOMIC_WRITE_LOCKS)]
+
+
+_DIRECTORY_LOCK_NAME = ".qbalance-write.lock"
+_HARD_LINK_UNAVAILABLE = (
+    errno.EPERM,
+    errno.ENOSYS,
+    errno.ENOTSUP,
+    errno.EOPNOTSUPP,
+    errno.EXDEV,
+)
+
+
+def _directory_lock_marker(directory: Path, file: os.stat_result) -> bytes:
+    parent = directory.stat()
+    return (
+        f"qbalance publication lock {parent.st_dev:x}:{parent.st_ino:x}/"
+        f"{file.st_dev:x}:{file.st_ino:x}\n"
+    ).encode("ascii")
+
+
+def _lock_still_named(path: Path, fd: int) -> bool:
+    try:
+        return os.path.samestat(path.lstat(), os.fstat(fd))
+    except FileNotFoundError:
+        return False
+
+
+def _initialize_directory_lock(directory: Path, fd: int) -> None:
+    file = os.fstat(fd)
+    os.fchmod(fd, stat.S_IMODE(file.st_mode) | stat.S_IRUSR | stat.S_IWUSR)
+    os.write(fd, _directory_lock_marker(directory, file))
+
+
+def _try_posix_rename_noreplace(source: Path, destination: Path) -> bool:
+    """Rename without overwriting an existing entry if the filesystem supports it."""
+    return _try_posix_rename(source, destination, exchange=False)
+
+
+def _try_posix_rename_exchange(source: Path, destination: Path) -> bool:
+    """Exchange two entries atomically if the filesystem supports it."""
+    return _try_posix_rename(source, destination, exchange=True)
+
+
+def _try_posix_rename(source: Path, destination: Path, *, exchange: bool) -> bool:
+    if sys.platform not in {"linux", "darwin"}:
+        return False
+
+    from ctypes import CDLL, c_char_p, c_int, c_uint, get_errno
+
+    libc = CDLL(None, use_errno=True)
+    source_name, destination_name = os.fsencode(source), os.fsencode(destination)
+    if b"\x00" in source_name or b"\x00" in destination_name:
+        raise ValueError("embedded null byte")
+    if sys.platform == "linux":
+        rename = getattr(libc, "renameat2", None)
+        if rename is None:
+            return False
+        rename.argtypes = (c_int, c_char_p, c_int, c_char_p, c_uint)
+        at_fdcwd = -100
+        rename_noreplace, rename_exchange = 1, 2
+        flags = rename_exchange if exchange else rename_noreplace
+        result = rename(at_fdcwd, source_name, at_fdcwd, destination_name, flags)
+    else:
+        rename = getattr(libc, "renamex_np", None)
+        if rename is None:
+            return False
+        rename.argtypes = (c_char_p, c_char_p, c_uint)
+        rename_excl, rename_swap = 0x00000004, 0x00000002
+        flags = rename_swap if exchange else rename_excl
+        result = rename(source_name, destination_name, flags)
+    if result == 0:
+        return True
+    error = get_errno()
+    if error == errno.EINVAL or error in _HARD_LINK_UNAVAILABLE:
+        return False
+    raise OSError(error, os.strerror(error), destination)
+
+
+def _open_posix_lock_without_hard_links(path: Path, flags: int, mode: int) -> int:
+    create_flags = flags | os.O_RDWR | os.O_CREAT | os.O_EXCL
+    owner_rw = stat.S_IRUSR | stat.S_IWUSR
+    if mode & owner_rw == owner_rw:
+        return os.open(path, create_flags, 0o666)
+
+    # Apply the owner's permissions when the name first appears. A child can
+    # change its umask without affecting other threads in the publishing process.
+    creator = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            """\
+import os
+import stat
+import sys
+
+try:
+    mode = int(sys.argv[3])
+    fd = os.open(sys.argv[1], int(sys.argv[2]), mode)
+    file = os.fstat(fd)
+    if stat.S_IMODE(file.st_mode) != mode:
+        os.fchmod(fd, mode)
+    print(file.st_dev, file.st_ino)
+    os.close(fd)
+except OSError as error:
+    sys.exit(error.errno or 1)
+""",
+            os.fspath(path),
+            str(create_flags),
+            str(mode | owner_rw),
+        ],
+        umask=0,
+        capture_output=True,
+        check=False,
+    )
+    if creator.returncode:
+        error = creator.returncode if creator.returncode > 0 else errno.EIO
+        raise OSError(error, os.strerror(error), path)
+
+    try:
+        fd = os.open(path, flags | os.O_RDWR)
+    except FileNotFoundError as error:
+        raise FileExistsError(
+            errno.EEXIST, "Lock was removed during creation", path
+        ) from error
+    try:
+        file = os.fstat(fd)
+        identity = f"{file.st_dev} {file.st_ino}\n".encode("ascii")
+        if creator.stdout != identity:
+            raise FileExistsError(
+                errno.EEXIST, "Lock was replaced during creation", path
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _create_posix_directory_lock(path: Path, flags: int) -> Tuple[int, bool]:
+    """Publish an openable inode and report whether it still needs its marker."""
+    fd, temporary = _create_temporary_file(path.parent, _TEMPORARY_PREFIX, ".lock")
+    try:
+        try:
+            mode = stat.S_IMODE(os.fstat(fd).st_mode)
+            _initialize_directory_lock(path.parent, fd)
+            try:
+                os.link(temporary, path)
+            except OSError as error:
+                if error.errno not in _HARD_LINK_UNAVAILABLE:
+                    raise
+                published = _try_posix_rename_noreplace(temporary, path)
+            else:
+                published = True
+        finally:
+            temporary.unlink(missing_ok=True)
+    except BaseException:
+        os.close(fd)
+        raise
+
+    if published:
+        return fd, False
+    os.close(fd)
+    return _open_posix_lock_without_hard_links(path, flags, mode), True
+
+
+@contextmanager
+def _posix_directory_write_lock(
+    directory: Path, *, name: str = _DIRECTORY_LOCK_NAME
+) -> Iterator[None]:
+    from fcntl import LOCK_EX, LOCK_UN, flock
+
+    # Opening the directory itself requires list permission. A lock file in
+    # that directory only needs the write/search permissions publication uses.
+    path = directory / name
+    flags = os.O_NONBLOCK | os.O_NOFOLLOW
+    while True:
+        created = False
+        needs_marker = False
+        try:
+            try:
+                fd = os.open(path, flags | os.O_RDWR)
+            except PermissionError:
+                fd = os.open(path, flags | os.O_RDONLY)
+        except FileNotFoundError:
+            try:
+                fd, needs_marker = _create_posix_directory_lock(path, flags)
+                created = True
+            except FileExistsError:
+                continue
+        try:
+            file = os.fstat(fd)
+            if not stat.S_ISREG(file.st_mode):
+                raise FileExistsError(errno.EEXIST, "Lock is not a regular file", path)
+            flock(fd, LOCK_EX)
+            try:
+                # A previous owner may have retired the inode while we waited.
+                if not _lock_still_named(path, fd):
+                    continue
+                removable = created
+                if not removable:
+                    marker = _directory_lock_marker(directory, file)
+                    removable = os.read(fd, len(marker) + 1) == marker
+                try:
+                    if needs_marker:
+                        _initialize_directory_lock(directory, fd)
+                    yield
+                finally:
+                    if removable:
+                        with suppress(OSError):
+                            if _lock_still_named(path, fd):
+                                path.unlink()
+                return
+            finally:
+                # A forked child may still hold an inherited copy of the fd.
+                flock(fd, LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def _legacy_posix_directory_lock(directory: Path) -> Iterator[None]:
+    """Also coordinate with older qbalance writers when directory flock is available."""
+    from fcntl import LOCK_EX, LOCK_UN, flock
+
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        yield
+        return
+    locked = False
+    try:
+        try:
+            flock(fd, LOCK_EX)
+            locked = True
+        except OSError:
+            # The current publication lock is already held. Directory flock
+            # is only for compatibility with a previous implementation.
+            pass
+        yield
+    finally:
+        if locked:
+            with suppress(OSError):
+                flock(fd, LOCK_UN)
+        with suppress(OSError):
+            os.close(fd)
+
+
+@contextmanager
+def _directory_write_lock(directory: Path) -> Iterator[None]:
+    """Serialize publication of related files in an existing directory."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateMutexW.argtypes = wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR
+        kernel.CreateMutexW.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = wintypes.HANDLE, wintypes.DWORD
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.ReleaseMutex.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        path = os.path.normcase(str(directory.resolve()))
+        name = f"Global\\qbalance-write-{stable_hash_bytes(os.fsencode(path))}"
+        mutex = kernel.CreateMutexW(None, False, name)
+        if not mutex:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            result = kernel.WaitForSingleObject(mutex, 0xFFFFFFFF)  # INFINITE
+            if result not in (0, 0x80):  # WAIT_OBJECT_0, WAIT_ABANDONED
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                yield
+            finally:
+                kernel.ReleaseMutex(mutex)
+        finally:
+            kernel.CloseHandle(mutex)
+    else:
+        with (
+            _posix_directory_write_lock(directory),
+            _legacy_posix_directory_lock(directory),
+        ):
+            yield
 
 
 def linked_path_targets(path: Path, inspected: set[Path]) -> Iterable[Path]:
@@ -162,10 +450,12 @@ def finite_float_or_none(value: Any) -> Optional[float]:
     if isinstance(value, np.ndarray):
         if value.ndim != 0 or value.dtype.kind in "Mm" or _has_numpy_mask(value):
             return None
-        value = value.item()
+        value = value[()]
         if _has_numpy_mask(value):
             return None
-    if isinstance(value, (complex, np.complexfloating, np.datetime64, np.timedelta64)):
+    if isinstance(
+        value, (np.ndarray, complex, np.complexfloating, np.datetime64, np.timedelta64)
+    ):
         return None
     try:
         result = float(value)
@@ -197,11 +487,12 @@ def validate_integral(
         The validated value as a builtin ``int``.
 
     Raises:
-        ValueError: If the value is bool, non-integral, or violates bounds.
+        ValueError: If the value is a boolean, a timedelta, non-integral, or out of bounds.
     """
     if positive and non_negative:
         raise ValueError("positive and non_negative are mutually exclusive")
-    if isinstance(value, bool) or not isinstance(value, Integral):
+    # NumPy registers timedelta64 as Integral despite its unit-dependent conversion.
+    if isinstance(value, (bool, np.timedelta64)) or not isinstance(value, Integral):
         if positive:
             raise ValueError(f"{name} must be a positive integer")
         if non_negative:
@@ -297,21 +588,78 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
             raise
 
 
+def _grant_directory_owner_access(path: Path) -> int | None:
+    """Allow work in a POSIX staging directory and return its prior mode."""
+    if os.name != "posix":
+        return None
+    file = path.lstat()
+    mode = stat.S_IMODE(file.st_mode)
+    allowed = mode | stat.S_IRWXU
+    if stat.S_ISDIR(file.st_mode) and mode != allowed:
+        path.chmod(allowed, follow_symlinks=False)
+        return mode
+    return None
+
+
+def _discard_replaced_directory(path: Path) -> None:
+    modes: dict[Path, int] = {}
+
+    def grant_access(directory: Path) -> None:
+        with suppress(OSError):
+            previous = _grant_directory_owner_access(directory)
+            if previous is not None:
+                modes[directory] = previous
+
+    if os.name == "posix" and not path.is_symlink():
+        grant_access(path)
+        for directory, children, _ in path.walk():
+            for child in children:
+                grant_access(directory / child)
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    finally:
+        # Restore surviving children before their parents can lose search access.
+        for directory, mode in reversed(modes.items()):
+            with suppress(OSError):
+                directory.chmod(mode, follow_symlinks=False)
+
+
+@contextmanager
+def _directory_replacement_lock(target: Path) -> Iterator[None]:
+    """Keep the old-to-new directory swap indivisible to other writers."""
+    if os.name != "posix":
+        with _directory_write_lock(target.parent):
+            yield
+        return
+    # The sentinel lives in the stable parent. Use a target-specific name so
+    # an ordinary dataset path can also be named like the report lock.
+    basename = normalize("NFC", target.name).casefold()
+    prefix = ".qbalance-swap-"
+    if basename.startswith(prefix):
+        prefix = ".qbalance-directory-"
+    name = f"{prefix}{stable_hash_bytes(os.fsencode(basename))}.lock"
+    with (
+        _posix_directory_write_lock(target.parent, name=name),
+        _legacy_posix_directory_lock(target.parent),
+    ):
+        yield
+
+
 @contextmanager
 def replacing_directory(
     target: Path, *, overwrite: bool = True, require_directory: bool = False
 ) -> Iterator[Path]:
     """Yield an empty staging directory that replaces ``target`` on success.
 
-    The staging directory is a sibling of ``target``, so the final rename
-    stays on one filesystem.  When the ``with`` block raises, ``target`` is
-    left exactly as it was and the staging directory is removed.  Otherwise
-    whatever is at ``target`` is moved aside, the staging directory renamed
-    into its place, and the old entry deleted; should that rename fail, the
-    old entry is put back. With ``overwrite=False``, a target created while
-    staging is preserved. The new directory gets the permissions the umask
-    gives any newly created directory. If restoring the previous output also
-    fails, the error identifies the recovery path beside ``target``.
+    The staging directory is a sibling of ``target``, so both directories
+    are on the same filesystem. When the ``with`` block raises, ``target`` is
+    left as it was and the staging directory is removed. On a filesystem
+    that supports atomic exchange, a directory overwrite keeps ``target``
+    continuously visible. Other overwrites move the old entry aside and put
+    it back if publication fails. With ``overwrite=False``, a target created
+    while staging is preserved. The new directory keeps its creation mode.
+    If restoring the previous output fails, the error identifies the
+    recovery path beside ``target``.
 
     Args:
         target: Directory to create or replace.
@@ -331,31 +679,56 @@ def replacing_directory(
     staging = _create_temporary_directory(target.parent, prefix=_TEMPORARY_PREFIX)
     committed = False
     try:
+        final_mode = _grant_directory_owner_access(staging)
         yield staging
-        backup = Path(f"{staging}.backup")
-        backed_up = False
-        with _atomic_write_lock(target):
+        if final_mode is not None:
+            staging.chmod(final_mode, follow_symlinks=False)
+        staged_entry = staging.lstat()
+        retired = None
+        with _directory_replacement_lock(target), _atomic_write_lock(target):
             try:
                 if os.path.lexists(target):
                     if not overwrite:
                         raise FileExistsError(f"{target} exists (use overwrite=True)")
-                    _replace_with_retry(target, backup)
-                    backed_up = True
+                    if stat.S_ISDIR(target.lstat().st_mode) and (
+                        _try_posix_rename_exchange(staging, target)
+                    ):
+                        retired = staging
+                        committed = True
+                    else:
+                        backup = Path(f"{staging}.backup")
+                        _replace_with_retry(target, backup)
+                        retired = backup
                     # Check the entry that was moved, since the destination
-                    # can change between an earlier check and the rename.
-                    if require_directory and not backup.is_dir():
+                    # can change between an earlier check and publication.
+                    if require_directory and not retired.is_dir():
                         raise NotADirectoryError(
                             f"Cannot overwrite {target}: it exists and is not a directory."
                         )
-                _replace_with_retry(staging, target)
-                committed = True
+                if not committed:
+                    if overwrite or not _try_posix_rename_noreplace(staging, target):
+                        _replace_with_retry(staging, target)
+                    committed = True
             except BaseException as exc:
-                if backed_up and not os.path.lexists(target):
+                if retired is not None and (committed or not os.path.lexists(target)):
                     try:
-                        _replace_with_retry(backup, target)
+                        if committed:
+                            if not os.path.samestat(staged_entry, target.lstat()):
+                                raise OSError(
+                                    errno.EBUSY,
+                                    "Published directory was replaced",
+                                    target,
+                                )
+                            if not _try_posix_rename_exchange(staging, target):
+                                raise OSError(
+                                    errno.ENOTSUP, "Atomic exchange unavailable", target
+                                )
+                            committed = False
+                        else:
+                            _replace_with_retry(retired, target)
                     except OSError as restore_error:
                         recovery = (
-                            f"The previous output remains at {backup}. "
+                            f"The previous output remains at {retired}. "
                             f"Restoring it to {target} failed ({restore_error})."
                         )
                         if isinstance(exc, OSError):
@@ -364,7 +737,7 @@ def replacing_directory(
                 if (
                     not overwrite
                     and isinstance(exc, OSError)
-                    and exc.errno == errno.ENOTEMPTY
+                    and exc.errno in (errno.EEXIST, errno.ENOTEMPTY)
                 ):
                     raise FileExistsError(
                         f"{target} exists (use overwrite=True)"
@@ -372,15 +745,15 @@ def replacing_directory(
                 raise
         # The new contents are in place: failing to delete the old ones must
         # not report the completed replacement as a failure.
-        if backed_up:
-            if backup.is_dir() and not backup.is_symlink():
-                shutil.rmtree(backup, ignore_errors=True)
+        if retired is not None:
+            if retired.is_dir() and not retired.is_symlink():
+                _discard_replaced_directory(retired)
             else:
                 with suppress(OSError):
-                    backup.unlink()
+                    retired.unlink()
     finally:
         if not committed:
-            shutil.rmtree(staging, ignore_errors=True)
+            _discard_replaced_directory(staging)
 
 
 def strict_json_value(value: Any) -> Any:
@@ -437,22 +810,215 @@ def load_json(path: Path) -> Dict[str, Any]:
     return cast(Dict[str, Any], data)
 
 
+def _schedule_inputs(circuit: Any) -> tuple[Any, ...]:
+    """Capture the instruction order and operands used for timing."""
+    from qiskit.circuit import ControlFlowOp, Delay
+
+    return tuple(
+        (
+            getattr(operation, "base_class", type(operation)),
+            operation.name,
+            qubits,
+            clbits,
+            (
+                (operation.duration, operation.unit)
+                if isinstance(operation, Delay)
+                else None
+            ),
+            (
+                tuple(_schedule_inputs(block) for block in operation.blocks)
+                if isinstance(operation, ControlFlowOp)
+                else ()
+            ),
+        )
+        for operation, qubits, clbits in map(instruction_parts, circuit.data)
+    )
+
+
+_ScheduleParameterSlots = tuple[tuple[int, int], ...]
+
+
+def _target_schedule_parameter_slots(
+    circuit: Any, target: Any
+) -> _ScheduleParameterSlots:
+    """Find parameters whose values can select a different target registration."""
+    from qbalance.transpile._target_operations import target_alias_source
+    from qbalance.transpile.noise_aware_layout import _registered_gate_names
+
+    has_bounds = getattr(target, "gate_has_angle_bounds", lambda name: False)
+    by_name: dict[str, set[int]] = {}
+    aliases: dict[str, tuple[Any, set[int]]] = {}
+    for gate_name, registrations in _registered_gate_names(target).items():
+        for name in registrations:
+            native = target.operation_from_name(name)
+            bounded = has_bounds(name)
+            positions = {
+                index
+                for index, param in enumerate(getattr(native, "params", ()))
+                if bounded or not getattr(param, "parameters", ())
+            }
+            by_name.setdefault(gate_name, set()).update(positions)
+            if name != gate_name and positions:
+                aliases[name] = (native, positions)
+
+    def parameter_positions(operation: Any) -> Iterable[int]:
+        alias = aliases.get(operation.name)
+        if alias is not None:
+            native, positions = alias
+            if target_alias_source(operation, operation.name, native) is not None:
+                # The carrier dispatches under this registration's name.
+                return positions
+        return by_name.get(operation.name, ())
+
+    return tuple(
+        (instruction, parameter)
+        for instruction, entry in enumerate(circuit.data)
+        for parameter in sorted(parameter_positions(entry.operation))
+        if parameter < len(getattr(entry.operation, "params", ()))
+    )
+
+
+def _schedule_parameter_inputs(
+    circuit: Any, slots: _ScheduleParameterSlots
+) -> tuple[Any, ...]:
+    values: list[Any] = []
+    for instruction, parameter in slots:
+        params = getattr(circuit.data[instruction].operation, "params", ())
+        current = params[parameter : parameter + 1]
+        values.append(
+            tuple(
+                (
+                    (value.dtype.str, value.shape, value.tobytes())
+                    if isinstance(value, np.ndarray)
+                    else value
+                )
+                for value in current
+            )
+        )
+    return tuple(values)
+
+
+def _remember_circuit_schedule(
+    circuit: Any, *, target: Any = None, slots: _ScheduleParameterSlots = ()
+) -> None:
+    """Associate a fresh or restored schedule with the timed instructions."""
+    if getattr(circuit, "op_start_times", None) is not None:
+        if target is not None:
+            slots = _target_schedule_parameter_slots(circuit, target)
+        circuit._qbalance_schedule_inputs = (
+            _schedule_inputs(circuit),
+            slots,
+            _schedule_parameter_inputs(circuit, slots),
+        )
+
+
 def _circuit_schedule(circuit: Any) -> dict[str, Any] | None:
-    """Collect schedule fields omitted from QPY by Qiskit 2."""
+    """Collect QPY-omitted timing if it still describes the circuit."""
     starts = getattr(circuit, "op_start_times", None)
-    if starts is None:
+    # Qiskit can retain the old start times after instructions are added or removed.
+    if starts is None or len(starts) != len(circuit.data):
         return None
-    return {
-        "start_times": [strict_json_value(start) for start in starts],
-        "duration": strict_json_value(circuit._duration),
-        "unit": circuit._unit,
-    }
+    original = getattr(circuit, "_qbalance_schedule_inputs", None)
+    slots: _ScheduleParameterSlots = ()
+    if original is not None:
+        inputs, slots, params = original
+        if inputs != _schedule_inputs(circuit) or params != _schedule_parameter_inputs(
+            circuit, slots
+        ):
+            return None
+    starts = [strict_json_value(start) for start in starts]
+    duration = strict_json_value(circuit._duration)
+    unit = circuit._unit
+    if (
+        not all(_is_schedule_time(start) for start in starts)
+        or (duration is not None and not _is_schedule_time(duration))
+        or not isinstance(unit, str)
+        or _schedule_timing_conflicts(circuit, starts, duration, unit)
+    ):
+        return None
+    schedule = {"start_times": starts, "duration": duration, "unit": unit}
+    if slots:
+        schedule["parameter_slots"] = [list(slot) for slot in slots]
+    return schedule
 
 
 def _is_schedule_time(value: Any) -> bool:
     if type(value) not in (int, float):
         return False
     return value >= 0 and (isinstance(value, int) or math.isfinite(value))
+
+
+_SECONDS_EXPONENT = {"s": 0, "ms": -3, "us": -6, "ns": -9, "ps": -12}
+
+
+def _time_after(first: int | float, second: int | float) -> bool:
+    if first <= second:
+        return False
+    if isinstance(first, int) and isinstance(second, int):
+        return True
+    return not math.isclose(first, second, rel_tol=4 * sys.float_info.epsilon)
+
+
+def _schedule_timing_conflicts(
+    circuit: Any, starts: list[Any], duration: int | float | None, unit: str
+) -> bool:
+    """Find impossible starts or explicit delays without estimating gate durations."""
+    from qiskit.circuit import Delay
+
+    delay_ends: dict[Any, int | float] = {}
+    last_starts: dict[Any, int | float] = {}
+    for entry, start in zip(circuit.data, starts, strict=True):
+        operation, qubits, _ = instruction_parts(entry)
+        if duration is not None and _time_after(start, duration):
+            return True
+        if any(_time_after(delay_ends.get(bit, 0), start) for bit in qubits):
+            return True
+        if isinstance(operation, Delay):
+            length = strict_json_value(operation.duration)
+            if _is_schedule_time(length) and length > 0:
+                if operation.unit == unit:
+                    end = start + length
+                elif operation.unit in _SECONDS_EXPONENT and unit in _SECONDS_EXPONENT:
+                    exponent = (
+                        _SECONDS_EXPONENT[operation.unit] - _SECONDS_EXPONENT[unit]
+                    )
+                    end = start + length * 10**exponent
+                else:
+                    # Without a backend, device ticks cannot be converted to seconds.
+                    end = None
+                if end is not None:
+                    if duration is not None and _time_after(end, duration):
+                        return True
+                    for bit in qubits:
+                        if _time_after(last_starts.get(bit, 0), start):
+                            return True
+                        delay_ends[bit] = end
+        for bit in qubits:
+            last_starts[bit] = max(start, last_starts.get(bit, 0))
+    return False
+
+
+def _load_schedule_parameter_slots(circuit: Any, items: Any) -> _ScheduleParameterSlots:
+    if not isinstance(items, list):
+        raise ValueError("Invalid circuit schedule parameter slots")
+    slots: list[tuple[int, int]] = []
+    for item in items:
+        if not isinstance(item, list) or len(item) != 2:
+            raise ValueError("Invalid circuit schedule parameter slot")
+        instruction, parameter = item
+        if (
+            type(instruction) is not int
+            or not 0 <= instruction < len(circuit.data)
+            or type(parameter) is not int
+            or not 0
+            <= parameter
+            < len(getattr(circuit.data[instruction].operation, "params", ()))
+        ):
+            raise ValueError("Invalid circuit schedule parameter slot")
+        slots.append((instruction, parameter))
+    if len(slots) != len(set(slots)):
+        raise ValueError("Duplicate circuit schedule parameter slots")
+    return tuple(slots)
 
 
 def restore_circuit_schedule(circuit: Any, schedule: Any) -> None:
@@ -472,9 +1038,11 @@ def restore_circuit_schedule(circuit: Any, schedule: Any) -> None:
         or not isinstance(unit, str)
     ):
         raise ValueError("Invalid circuit schedule")
+    slots = _load_schedule_parameter_slots(circuit, schedule.get("parameter_slots", []))
     circuit._op_start_times = starts.copy()
     circuit._duration = duration
     circuit._unit = unit
+    _remember_circuit_schedule(circuit, slots=slots)
 
 
 def instruction_parts(entry: Any) -> tuple[Any, tuple[Any, ...], tuple[Any, ...]]:
@@ -499,6 +1067,20 @@ def instruction_parts(entry: Any) -> tuple[Any, tuple[Any, ...], tuple[Any, ...]
             "instruction entry must provide operation, qubits, and clbits"
         ) from exc
     return inst, tuple(qargs), tuple(cargs)
+
+
+def _replace_control_flow_blocks(operation: Any, blocks: Iterable[Any]) -> Any:
+    """Rebuild control flow, preserving labels omitted by stock SwitchCaseOp."""
+    replacement = operation.replace_blocks(blocks)
+    if (
+        getattr(operation, "name", None) == "switch_case"
+        and (label := getattr(operation, "label", None)) is not None
+    ):
+        from qiskit.circuit import SwitchCaseOp
+
+        if type(operation) is SwitchCaseOp and replacement.label != label:
+            replacement.label = label
+    return replacement
 
 
 def shares_bit(bits: Any, other: Any) -> bool:
@@ -534,6 +1116,33 @@ def _is_zero_trip_loop(operation: Any) -> bool:
     return getattr(operation, "name", "") == "for_loop" and not operation.params[0]
 
 
+def _is_inactive_control_flow(operation: Any) -> bool:
+    """Whether a control-flow instruction provably executes no block."""
+    if getattr(operation, "name", "") in {"if_else", "while_loop"}:
+        blocks, literal_condition = _readout_blocks(operation)
+        return literal_condition is False and not blocks
+    return _is_zero_trip_loop(operation)
+
+
+def _classical_store_operation(operation: Any) -> Any | None:
+    """Find the Store executed directly or through an Aer instruction wrapper."""
+    name = getattr(operation, "name", "")
+    if name not in {"store", "aer_store"}:
+        return None
+
+    from qiskit.circuit import Store
+
+    if name == "store":
+        return operation if isinstance(operation, Store) else None
+    try:
+        from qiskit_aer.library.control_flow_instructions import AerStore
+    except ImportError:
+        return None
+    if isinstance(operation, AerStore) and isinstance(operation.store, Store):
+        return operation.store
+    return None
+
+
 def _classical_operands(operation: Any, *, include_write_target: bool) -> Iterator[Any]:
     """Yield classical expressions read by an instruction and optionally written by it."""
     name = getattr(operation, "name", "")
@@ -546,14 +1155,16 @@ def _classical_operands(operation: Any, *, include_write_target: bool) -> Iterat
         )
     elif name == "switch_case":
         yield _lower_literal_clbit_indices(operation.target)
-    elif name == "store":
+    elif (
+        store := operation if name == "store" else _classical_store_operation(operation)
+    ) is not None:
         from qiskit.circuit.classical import expr
 
         if include_write_target:
-            yield _lower_literal_clbit_indices(operation.lvalue)
-        elif isinstance(operation.lvalue, expr.Index):
-            yield _lower_literal_clbit_indices(operation.lvalue.index)
-        yield _lower_literal_clbit_indices(operation.rvalue)
+            yield _lower_literal_clbit_indices(store.lvalue)
+        elif isinstance(store.lvalue, expr.Index):
+            yield _lower_literal_clbit_indices(store.lvalue.index)
+        yield _lower_literal_clbit_indices(store.rvalue)
 
 
 def _classical_resources(operation: Any) -> tuple[list[Any], list[Any]]:
@@ -561,7 +1172,7 @@ def _classical_resources(operation: Any) -> tuple[list[Any], list[Any]]:
     operands = list(_classical_operands(operation, include_write_target=True))
 
     clbits: list[Any] = []
-    variables = [v.var for v in getattr(operation, "iter_captured_vars", lambda: ())()]
+    variables: list[Any] = []
     if operands:
         from qiskit.circuit import ClassicalRegister
         from qiskit.circuit.classical import expr
@@ -583,8 +1194,8 @@ def is_terminal_measurement(
     """Return True when nothing after ``data[index]`` can observe that measurement.
 
     A measurement is terminal only if no later instruction acts on the measured
-    qubit or touches the classical bit it wrote. Scheduling directives and
-    zero-trip loops cannot observe it.
+    qubit or reads or overwrites its result. Scheduling directives, identity
+    stores, and control flow with no executable block preserve that result.
 
     Args:
         data: Instruction parts ``(operation, qubits, clbits)`` in circuit order.
@@ -599,7 +1210,11 @@ def is_terminal_measurement(
     _, qargs, cargs = data[index]
     for later_inst, later_qargs, later_cargs in data[index + 1 :]:
         later_name = getattr(later_inst, "name", "")
-        if later_name in SCHEDULING_DIRECTIVES or _is_zero_trip_loop(later_inst):
+        if (
+            later_name in SCHEDULING_DIRECTIVES
+            or _is_inactive_control_flow(later_inst)
+            or _is_identity_store(later_inst)
+        ):
             continue
         if shares_bit(qargs, later_qargs) or shares_bit(cargs, later_cargs):
             return False
@@ -625,31 +1240,99 @@ _T = TypeVar("_T")
 _LOOP_JUMPS = frozenset({"break_loop", "continue_loop"})
 
 
+def _reachable_cost_blocks(operation: Any) -> tuple[tuple[Any, ...], bool]:
+    """Return reachable blocks and whether the branch outcome is known."""
+    blocks, condition = _readout_blocks(operation, resolve_constants=True)
+    if condition is not None:
+        return blocks, True
+    if getattr(operation, "name", "") != "switch_case":
+        return blocks, False
+
+    from qiskit.circuit.controlflow import CASE_DEFAULT
+
+    selector = _constant_classical_value(operation.target)
+    if selector is None:
+        return blocks, False
+    default: tuple[Any, ...] = ()
+    for labels, block in operation.cases_specifier():
+        if selector in labels:
+            return (block,), True
+        if CASE_DEFAULT in labels:
+            default = (block,)
+    return default, True
+
+
 def executable_instruction_parts(
     data: Iterable[Any],
+    *,
+    include_loop_jump: bool = False,
+    resolve_literals: bool = False,
 ) -> Iterator[tuple[Any, tuple[Any, ...], tuple[Any, ...]]]:
-    """Yield instructions of one block up to its first direct loop jump."""
+    """Yield a block's instructions until every path jumps out of the block.
+
+    Include the jump when copying the executable instructions or tracking where
+    control flows next. Branch instructions are yielded before testing whether
+    every arm jumps. Metrics can resolve literal conditions before pricing.
+    """
     for entry in data:
         parts = instruction_parts(entry)
         operation = parts[0]
         name = getattr(operation, "name", "")
         if name in _LOOP_JUMPS:
+            if include_loop_jump:
+                yield parts
             break
         if _is_zero_trip_loop(operation):
             continue
+        if resolve_literals and name in {"if_else", "while_loop", "switch_case"}:
+            blocks, known = _reachable_cost_blocks(operation)
+            if known and not blocks:
+                continue
         yield parts
+        if _exits_current_block(operation, resolve_literals=resolve_literals):
+            break
+
+
+def _exits_current_block(operation: Any, *, resolve_literals: bool = False) -> bool:
+    """Whether all paths through an instruction jump out of its block."""
+    name = getattr(operation, "name", "")
+    if name in _LOOP_JUMPS:
+        return True
+    if name not in {"box", "if_else", "switch_case"}:
+        # A nested loop consumes its own break and continue instructions.
+        return False
+    blocks, known = (
+        _reachable_cost_blocks(operation)
+        if resolve_literals
+        else (_reachable_measurement_blocks(operation), False)
+    )
+    return (
+        bool(blocks)
+        and (known or _measurement_blocks_cover_paths(operation, blocks))
+        and all(
+            any(
+                _exits_current_block(
+                    instruction_parts(entry)[0], resolve_literals=resolve_literals
+                )
+                for entry in block.data
+            )
+            for block in blocks
+        )
+    )
 
 
 def _loop_iterations(operation: Any) -> int:
     """Shorten a for loop when its first iteration is guaranteed to break."""
     iterations = len(operation.params[0])
     if iterations > 1:
-        for entry in getattr(operation.blocks[0], "data", None) or ():
-            instruction = instruction_parts(entry)[0]
-            if getattr(instruction, "name", "") == "break_loop":
-                return 1
+        data = getattr(operation.blocks[0], "data", None) or ()
+        for instruction, _, _ in executable_instruction_parts(
+            data, include_loop_jump=True, resolve_literals=True
+        ):
             if _may_continue_loop(instruction):
-                return iterations
+                break
+            if _exits_current_block(instruction, resolve_literals=True):
+                return 1
     return iterations
 
 
@@ -660,10 +1343,13 @@ def _may_continue_loop(operation: Any) -> bool:
         return True
     if name in {"for_loop", "while_loop"}:
         return False
+    blocks, _ = _reachable_cost_blocks(operation)
     return any(
-        _may_continue_loop(instruction_parts(entry)[0])
-        for block in getattr(operation, "blocks", None) or ()
-        for entry in block.data
+        _may_continue_loop(instruction)
+        for block in blocks
+        for instruction, _, _ in executable_instruction_parts(
+            block.data, include_loop_jump=True, resolve_literals=True
+        )
     )
 
 
@@ -678,11 +1364,10 @@ def control_flow_cost(
 
     A control-flow instruction stands for the instructions its blocks run, so
     metrics price it by them: a ``for_loop`` runs its body once per index
-    unless a direct break is reached on its first iteration, an
-    ``if_else`` or ``switch_case`` its costliest branch (an ``if`` without
-    ``else`` may run nothing, so its body is the worst case), and a
-    ``while_loop`` or ``box`` its body once -- a while loop's iteration count
-    is only known at run time, so it is priced by its first pass.
+    unless every path through its first iteration breaks, an
+    ``if_else`` or ``switch_case`` its costliest reachable branch, and a
+    ``while_loop`` or ``box`` its body once when it can run. A known constant
+    condition or switch selector selects a branch at compile time.
 
     Args:
         operation: The instruction's operation.
@@ -698,7 +1383,10 @@ def control_flow_cost(
         return None
     if getattr(operation, "name", "") == "for_loop":
         return repeat(block_cost(blocks[0]), _loop_iterations(operation))
-    return worst(block_cost(block) for block in blocks)
+    reachable, _ = _reachable_cost_blocks(operation)
+    if not reachable:
+        return repeat(block_cost(blocks[0]), 0)
+    return worst(block_cost(block) for block in reachable)
 
 
 def _repeated_count(count: int, times: int) -> int:
@@ -711,11 +1399,12 @@ def _largest_count(counts: Iterable[int]) -> int:
     return max(counts)
 
 
-def _has_control_flow(circuit: Any) -> bool:
-    """Whether the circuit contains blocks or a loop jump."""
+def _needs_executed_metrics(circuit: Any, *, track_store_bits: bool = False) -> bool:
+    """Whether blocks, jumps, or precise store dependencies need a custom walk."""
+    special_names = _LOOP_JUMPS | {"store"} if track_store_bits else _LOOP_JUMPS
     return any(
         getattr(operation, "blocks", None)
-        or getattr(operation, "name", "") in _LOOP_JUMPS
+        or getattr(operation, "name", "") in special_names
         for operation, _, _ in map(
             instruction_parts, getattr(circuit, "data", None) or ()
         )
@@ -733,7 +1422,7 @@ def executed_operation_count(
     """
     total = 0
     for operation, qargs, _ in executable_instruction_parts(
-        getattr(circuit, "data", None) or ()
+        getattr(circuit, "data", None) or (), resolve_literals=True
     ):
         nested = control_flow_cost(
             operation,
@@ -761,21 +1450,52 @@ def two_qubit_operation_count(circuit: Any) -> int:
     )
 
 
-def _executed_depth(circuit: Any) -> int:
-    """Depth of ``circuit`` with every control-flow block priced in layers."""
-    levels: Dict[Tuple[str, Any], int] = {}
+_WireDepths = dict[tuple[str, Any], int]
+
+
+def _repeat_depth(levels: _WireDepths, times: int) -> _WireDepths:
+    """Price the layers of a loop body for its reachable iterations."""
+    return {wire: level * times for wire, level in levels.items()} if times else {}
+
+
+def _merge_branch_depths(branches: Iterable[_WireDepths]) -> _WireDepths:
+    """Collect the wires reached by any branch and their maximum depth."""
+    levels: _WireDepths = {}
+    for branch in branches:
+        for wire, level in branch.items():
+            levels[wire] = max(levels.get(wire, 0), level)
+    return levels
+
+
+def _executed_depth(circuit: Any) -> _WireDepths:
+    """Track layers and reachable wires of a circuit and its control-flow blocks."""
+    levels: _WireDepths = {}
     for operation, qargs, cargs in executable_instruction_parts(
-        getattr(circuit, "data", None) or ()
+        getattr(circuit, "data", None) or (), resolve_literals=True
     ):
-        weight = control_flow_cost(
+        block_levels = control_flow_cost(
             operation,
             _executed_depth,
-            repeat=_repeated_count,
-            worst=_largest_count,
+            repeat=_repeat_depth,
+            worst=_merge_branch_depths,
         )
-        if weight is None:
-            weight = 1 if _is_operation(operation) else 0
         implicit_clbits, variables = _classical_resources(operation)
+        if block_levels is None:
+            weight = 1 if _is_operation(operation) else 0
+        else:
+            weight = max(block_levels.values(), default=0)
+            # Block signatures can include wires that only occur after a jump.
+            qargs = tuple(
+                bit for i, bit in enumerate(qargs) if ("q", i) in block_levels
+            )
+            cargs = tuple(
+                bit for i, bit in enumerate(cargs) if ("c", i) in block_levels
+            )
+            variables.extend(
+                var.var
+                for var in getattr(operation, "iter_captured_vars", lambda: ())()
+                if ("var", var.var) in block_levels
+            )
         wires = [("q", bit_index(circuit, bit)) for bit in qargs]
         wires.extend(
             ("c", bit_index(circuit, bit)) for bit in (*cargs, *implicit_clbits)
@@ -784,7 +1504,7 @@ def _executed_depth(circuit: Any) -> int:
         level = max((levels.get(wire, 0) for wire in wires), default=0) + weight
         for wire in wires:
             levels[wire] = level
-    return max(levels.values(), default=0)
+    return levels
 
 
 def operation_depth(circuit: Any) -> int:
@@ -801,8 +1521,10 @@ def operation_depth(circuit: Any) -> int:
     :func:`control_flow_cost`), so a loop of ten gates is no shallower than
     the ten gates.
     """
-    if _has_control_flow(circuit):
-        return _executed_depth(circuit)
+    # Qiskit's depth also treats a store with a literal register index as
+    # using the whole register. Track the addressed bit instead.
+    if _needs_executed_metrics(circuit, track_store_bits=True):
+        return max(_executed_depth(circuit).values(), default=0)
     return int(circuit.depth(filter_function=_counts_as_operation))
 
 
@@ -812,7 +1534,7 @@ def operation_size(circuit: Any) -> int:
     Directives are excluded, and a control-flow instruction counts the
     operations its blocks run (see :func:`control_flow_cost`).
     """
-    if _has_control_flow(circuit):
+    if _needs_executed_metrics(circuit):
         return executed_operation_count(
             circuit, lambda operation, qargs: _is_operation(operation)
         )
@@ -910,15 +1632,16 @@ def measured_clbits(circuit: Any) -> Optional[list[int]]:
 def measured_output_clbits(circuit: Any) -> Optional[tuple[int, ...]]:
     """Identify measurement outputs when they are a subset of the count slots.
 
-    Include measurements inside control-flow blocks, whose output slots are
-    mapped through each enclosing instruction. A definite classical assignment
-    that replaces a measurement removes that slot until it is measured again.
+    Map measurements inside control-flow blocks through each enclosing
+    instruction. Keep slots that can carry a measurement on at least one
+    path, including paths that exit or continue a loop early.
     Return ``None`` when all slots are measured or no output map is available.
     Return an empty tuple if assignments replaced all measurement outputs.
     """
     if not hasattr(circuit, "clbits") or not hasattr(circuit, "data"):
         return None
-    outputs, measured = _measured_output_bits(circuit)
+    paths, measured = _measurement_paths(circuit.data, set())
+    outputs = paths.get("fallthrough", set())
     if not measured or len(outputs) == len(circuit.clbits):
         return None
     return tuple(sorted(bit_index(circuit, bit) for bit in outputs))
@@ -970,6 +1693,22 @@ def _lower_literal_clbit_indices(expression: Any) -> Any:
     return expression
 
 
+def _is_identity_store(operation: Any) -> bool:
+    """Recognize self-copies of classical memory with a fixed destination."""
+    store = _classical_store_operation(operation)
+    if store is None:
+        return False
+
+    from qiskit.circuit.classical import expr
+
+    destination = _lower_literal_clbit_indices(store.lvalue)
+    return (
+        isinstance(destination, expr.Var)
+        and not destination.standalone
+        and destination == _lower_literal_clbit_indices(store.rvalue)
+    )
+
+
 def _reachable_measurement_blocks(operation: Any) -> tuple[Any, ...]:
     """Return blocks that may execute, excluding zero-trip static loops."""
     if _is_zero_trip_loop(operation):
@@ -977,47 +1716,172 @@ def _reachable_measurement_blocks(operation: Any) -> tuple[Any, ...]:
     return tuple(getattr(operation, "blocks", None) or ())
 
 
-def _measured_output_bits(
-    circuit: Any, incoming: set[Any] | None = None
-) -> tuple[set[Any], bool]:
-    """Collect remaining readout slots and record whether measurements occurred."""
+def _constant_classical_value(expression: Any) -> int | None:
+    """Evaluate a supported constant expression without assuming runtime values."""
+    if not getattr(expression, "const", False):
+        return None
+
+    # The provenance evaluator can also resolve runtime reads given their state.
+    from qbalance._readout_provenance import _known_value
+
+    return _known_value(expression, {})
+
+
+def _readout_blocks(
+    operation: Any, *, resolve_constants: bool = False
+) -> tuple[tuple[Any, ...], bool | None]:
+    """Select reachable branches under a known Boolean condition."""
+    blocks = _reachable_measurement_blocks(operation)
+    condition = getattr(operation, "condition", None)
+    if not blocks or condition is None:
+        return blocks, None
+
+    from qiskit.circuit.classical import expr, types
+
+    if not isinstance(condition, expr.Expr) or not isinstance(
+        condition.type, types.Bool
+    ):
+        return blocks, None
+    if isinstance(condition, expr.Value):
+        value = bool(condition.value)
+    elif (
+        resolve_constants
+        and (constant := _constant_classical_value(condition)) is not None
+    ):
+        value = bool(constant)
+    else:
+        return blocks, None
+    if operation.name == "if_else":
+        return (blocks[:1] if value else blocks[1:]), value
+    if operation.name == "while_loop":
+        return (blocks if value else ()), value
+    return blocks, None
+
+
+@dataclass
+class _MeasurementAccesses:
+    """Possible reads of live measurements and possible classical writes."""
+
+    feedback: set[Any] = field(default_factory=set)
+    stores: set[Any] = field(default_factory=set)
+
+
+def _measurement_paths(
+    data: Iterable[Any],
+    incoming: set[Any],
+    accesses: _MeasurementAccesses | None = None,
+) -> tuple[dict[str, set[Any]], bool]:
+    """Find which readouts can survive on each reachable block exit."""
     from qiskit.circuit.classical import expr
 
-    outputs = set() if incoming is None else incoming.copy()
+    outputs = incoming.copy()
+    exits: dict[str, set[Any]] = {}
     measured = False
-    for entry in circuit.data:
-        operation, _, cargs = instruction_parts(entry)
-        if operation.name == "measure":
+    for operation, _, cargs in executable_instruction_parts(
+        data, include_loop_jump=True
+    ):
+        name = getattr(operation, "name", "")
+        if name in _LOOP_JUMPS:
+            exits.setdefault(name, set()).update(outputs)
+            return exits, measured
+        store = operation if name == "store" else _classical_store_operation(operation)
+        if store is not None and _is_identity_store(store):
+            continue
+        if accesses is not None and outputs:
+            accesses.feedback.update(outputs.intersection(_read_clbits(operation)))
+        if name == "measure":
             measured = True
             outputs.update(cargs)
-        elif operation.name == "store":
-            target = operation.lvalue
+        elif store is not None:
+            stored = set(_stored_clbits(store))
+            if accesses is not None:
+                accesses.stores.update(stored)
+            target = store.lvalue
             if (
                 isinstance(target, expr.Var)
                 or _static_indexed_clbit(target) is not None
             ):
-                outputs.difference_update(_stored_clbits(operation, cargs))
+                outputs.difference_update(stored)
 
-        blocks = _reachable_measurement_blocks(operation)
-        branch_outputs: set[Any] = set()
-        for block in blocks:
-            block_inputs = {
-                bit for bit, outer in zip(block.clbits, cargs) if outer in outputs
-            }
-            block_outputs, block_measured = _measured_output_bits(block, block_inputs)
+        blocks, literal_condition = _readout_blocks(operation)
+        if blocks:
+            paths, block_measured = _measurement_block_paths(
+                operation, blocks, cargs, outputs, accesses, literal_condition
+            )
             measured = measured or block_measured
-            branch_outputs.update(cargs[bit_index(block, bit)] for bit in block_outputs)
-        if blocks and _measurement_blocks_execute(operation, blocks):
-            outputs.difference_update(cargs)
-        outputs.update(branch_outputs)
-    return outputs, measured
+            if name == "while_loop" and literal_condition is True:
+                breaking = paths.get("break_loop")
+                if breaking is None:
+                    return exits, measured
+                loopback = paths.get("fallthrough", set()) | paths.get(
+                    "continue_loop", set()
+                )
+                if loopback.difference(outputs, breaking):
+                    # A measurement from a previous iteration can survive a
+                    # later break. Further iterations cannot add more slots
+                    # because the body's readout effects are bit-local.
+                    later, _ = _measurement_block_paths(
+                        operation, blocks, cargs, loopback, None, literal_condition
+                    )
+                    breaking.update(later["break_loop"])
+                outputs = breaking
+                continue
+            if name in {"for_loop", "while_loop"}:
+                # Another iteration can retain a slot, generate it by
+                # measuring, or remove it by storing. Any slot that can
+                # survive a later exit is already present on a first exit
+                # or at the start of the next iteration.
+                outputs = set().union(*paths.values())
+                continue
+            following = paths.pop("fallthrough", None)
+            for jump, readouts in paths.items():
+                exits.setdefault(jump, set()).update(readouts)
+            if following is None:
+                return exits, measured
+            outputs = following
+    exits["fallthrough"] = outputs
+    return exits, measured
 
 
-def _measurement_blocks_execute(operation: Any, blocks: tuple[Any, ...]) -> bool:
-    """Whether some block executes to completion on every path."""
+def _measurement_block_paths(
+    operation: Any,
+    blocks: tuple[Any, ...],
+    cargs: tuple[Any, ...],
+    incoming: set[Any],
+    accesses: _MeasurementAccesses | None,
+    literal_condition: bool | None = None,
+) -> tuple[dict[str, set[Any]], bool]:
+    """Map the paths of each child block back to its parent's slots."""
+    paths: dict[str, set[Any]] = {}
+    if literal_condition is None and not _measurement_blocks_cover_paths(
+        operation, blocks
+    ):
+        paths["fallthrough"] = incoming.copy()
+    outside = incoming.difference(cargs)
+    measured = False
+    for block in blocks:
+        parent_bits = dict(zip(block.clbits, cargs))
+        block_inputs = {bit for bit, outer in parent_bits.items() if outer in incoming}
+        block_accesses = _MeasurementAccesses() if accesses is not None else None
+        block_paths, block_measured = _measurement_paths(
+            block.data, block_inputs, block_accesses
+        )
+        measured = measured or block_measured
+        for exit_kind, readouts in block_paths.items():
+            mapped = paths.setdefault(exit_kind, set())
+            mapped.update(outside)
+            mapped.update(parent_bits[bit] for bit in readouts)
+        if accesses is not None and block_accesses is not None:
+            accesses.feedback.update(
+                parent_bits[bit] for bit in block_accesses.feedback
+            )
+            accesses.stores.update(parent_bits[bit] for bit in block_accesses.stores)
+    return paths, measured
+
+
+def _measurement_blocks_cover_paths(operation: Any, blocks: tuple[Any, ...]) -> bool:
+    """Whether at least one block is entered on every path."""
     name = operation.name
-    if any(_can_interrupt_measurement_block(block) for block in blocks):
-        return False
     if name in {"box", "for_loop"}:
         return True
     if name == "if_else":
@@ -1044,20 +1908,6 @@ def _measurement_blocks_execute(operation: Any, blocks: tuple[Any, ...]) -> bool
     return len(labels).bit_length() == width + 1 and len(labels) == 1 << width
 
 
-def _can_interrupt_measurement_block(circuit: Any) -> bool:
-    """Whether a loop jump can bypass instructions in this block."""
-    for entry in circuit.data:
-        operation, _, _ = instruction_parts(entry)
-        if operation.name in {"break_loop", "continue_loop"}:
-            return True
-        if operation.name not in {"for_loop", "while_loop"} and any(
-            _can_interrupt_measurement_block(block)
-            for block in _reachable_measurement_blocks(operation)
-        ):
-            return True
-    return False
-
-
 def measurement_mitigation_layout(
     circuit: Any,
 ) -> tuple[list[int], Optional[list[int]]]:
@@ -1071,15 +1921,9 @@ def measurement_mitigation_layout(
 
 
 def _contains_measurement(data: Any) -> bool:
-    """Whether ``data`` holds a measurement, inside nested blocks too."""
-    for entry in data:
-        operation = instruction_parts(entry)[0]
-        if getattr(operation, "name", "") == "measure":
-            return True
-        for block in _reachable_measurement_blocks(operation):
-            if _contains_measurement(getattr(block, "data", None) or ()):
-                return True
-    return False
+    """Find measurements in executable instructions, including nested blocks."""
+    _, measured = _measurement_paths(data, set())
+    return measured
 
 
 def _reject_conditional_measurements(circuit: Any) -> None:
@@ -1101,7 +1945,7 @@ def _reject_conditional_measurements(circuit: Any) -> None:
         conditional = any(
             _contains_measurement(getattr(block, "data", None) or ())
             for entry in list(getattr(circuit, "data", None) or [])
-            for block in _reachable_measurement_blocks(instruction_parts(entry)[0])
+            for block in _readout_blocks(instruction_parts(entry)[0])[0]
         )
     except ValueError:
         # Not a readable circuit: there is no measurement map to protect.
@@ -1119,7 +1963,7 @@ def _measurement_map(circuit: Any, *, reject_feedback: bool = False) -> Dict[int
     """Map outputs to their last measurement, detecting classical overwrites."""
     mapping: Dict[int, int] = {}
     overwritten: set[int] = set()
-    live_readouts: set[int] = set()
+    live_readouts: set[Any] = set()
     feedback: set[int] = set()
     try:
         for entry in list(getattr(circuit, "data", None) or []):
@@ -1130,28 +1974,16 @@ def _measurement_map(circuit: Any, *, reject_feedback: bool = False) -> Dict[int
                 mapping[output] = bit_index(circuit, qargs[0])
                 overwritten.discard(output)
                 if reject_feedback:
-                    live_readouts.add(output)
+                    live_readouts.add(cargs[0])
             elif mapping:
-                if live_readouts:
-                    feedback = live_readouts.intersection(
-                        bit_index(circuit, bit) for bit in _read_clbits(inst, cargs)
-                    )
-                    if feedback:
-                        break
-                stored = {
-                    bit_index(circuit, bit) for bit in _stored_clbits(inst, cargs)
-                }
+                accesses = _MeasurementAccesses()
+                paths, _ = _measurement_paths((entry,), live_readouts, accesses)
+                feedback = {bit_index(circuit, bit) for bit in accesses.feedback}
+                if feedback:
+                    break
+                stored = {bit_index(circuit, bit) for bit in accesses.stores}
                 overwritten.update(stored.intersection(mapping))
-                if live_readouts and name == "store":
-                    from qiskit.circuit.classical import expr
-
-                    # A direct assignment replaces the readout on every shot.
-                    # A store in a block or through an index might not.
-                    if (
-                        isinstance(inst.lvalue, expr.Var)
-                        or _static_indexed_clbit(inst.lvalue) is not None
-                    ):
-                        live_readouts.difference_update(stored)
+                live_readouts = paths.get("fallthrough", set())
     except Exception:
         if reject_feedback:
             raise
@@ -1169,40 +2001,29 @@ def _measurement_map(circuit: Any, *, reject_feedback: bool = False) -> Dict[int
     return mapping
 
 
-def _read_clbits(operation: Any, cargs: tuple[Any, ...]) -> Iterator[Any]:
-    """Classical reads from a condition or store, including reads in blocks."""
+def _read_clbits(operation: Any) -> Iterator[Any]:
+    """Classical reads from an instruction's own condition or store."""
     from qiskit.circuit.classical import expr
     from qiskit.circuit.controlflow import node_resources
 
     for operand in _classical_operands(operation, include_write_target=False):
         yield from node_resources(expr.lift(operand)).clbits
-    for block in _reachable_measurement_blocks(operation):
-        for entry in block.data:
-            nested, _, nested_cargs = instruction_parts(entry)
-            for bit in _read_clbits(nested, nested_cargs):
-                yield cargs[bit_index(block, bit)]
 
 
-def _stored_clbits(operation: Any, cargs: tuple[Any, ...]) -> Iterator[Any]:
-    """Storage targets in the parent circuit, including writes within blocks."""
-    if getattr(operation, "name", "") == "store":
-        from qiskit.circuit.classical import expr
-        from qiskit.circuit.controlflow import node_resources
+def _stored_clbits(operation: Any) -> Iterator[Any]:
+    """Classical bits a store may write."""
+    from qiskit.circuit.classical import expr
+    from qiskit.circuit.controlflow import node_resources
 
-        target = operation.lvalue
-        indexed_bit = _static_indexed_clbit(target)
-        if indexed_bit is not None:
-            yield indexed_bit
-        else:
-            # An unknown index may write any bit of the destination register.
-            # The index expression itself is read, so it is not a destination.
-            destination = target.target if isinstance(target, expr.Index) else target
-            yield from node_resources(destination).clbits
-    for block in _reachable_measurement_blocks(operation):
-        for entry in block.data:
-            nested, _, nested_cargs = instruction_parts(entry)
-            for bit in _stored_clbits(nested, nested_cargs):
-                yield cargs[bit_index(block, bit)]
+    target = operation.lvalue
+    indexed_bit = _static_indexed_clbit(target)
+    if indexed_bit is not None:
+        yield indexed_bit
+    else:
+        # An unknown index may write any bit of the destination register.
+        # The index expression itself is read, so it is not a destination.
+        destination = target.target if isinstance(target, expr.Index) else target
+        yield from node_resources(destination).clbits
 
 
 def default_cache_dir(app: str = "qbalance") -> Path:

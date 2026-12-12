@@ -1,0 +1,317 @@
+# Copyright (c) Soumyadip Sarkar.
+# All rights reserved.
+#
+# This source code is licensed under the MIT license found in the
+# LICENSE file in the root directory of this source tree.
+
+from collections.abc import Callable, Iterator
+from copy import copy
+from functools import cache, wraps
+from typing import Any
+
+from qiskit import QuantumCircuit
+from qiskit.circuit import ControlFlowOp, EquivalenceLibrary, ForLoopOp, Gate, Parameter
+from qiskit.circuit.equivalence_library import SessionEquivalenceLibrary
+from qiskit.circuit.library import SwapGate, UGate
+from qiskit.converters import circuit_to_dag
+from qiskit.dagcircuit import DAGCircuit
+from qiskit.passmanager import BaseController
+from qiskit.transpiler import Target
+from qiskit.transpiler.exceptions import TranspilerError
+from qiskit.transpiler.passes import BasisTranslator
+from qiskit.transpiler.preset_passmanagers import generate_translation_passmanager
+
+from qbalance.transpile._synthesis_switch import _basis_with_switch_labels
+from qbalance.transpile._target_aliases import CheckTargetAliasBasis
+from qbalance.transpile._target_operations import target_alias_name_is_safe
+from qbalance.transpile._target_rx import (
+    _bounded_parameters_are_supported,
+    _has_bounded_native_u,
+    _NormalizeUPhases,
+    _rewrite_pulses,
+)
+from qbalance.transpile.noise_aware_layout import (
+    _gate_registration_supported,
+    _registered_gate_names,
+    _target_gate_alias,
+)
+from qbalance.utils import finite_float_or_none
+
+
+def _missing_equivalence(error: TranspilerError) -> bool:
+    return bool(
+        error.args
+        and isinstance(error.args[0], str)
+        and error.args[0].startswith(
+            "Unable to translate the operations in the circuit:"
+        )
+    )
+
+
+@cache
+def _basis_translator_uses_block_local_wires() -> bool:
+    target = Target(num_qubits=2)
+    target.add_instruction(
+        UGate(Parameter("theta"), Parameter("phi"), Parameter("lambda")),
+        {(1,): None},
+        angle_bounds=[(0, 0.25), None, None],
+    )
+    target.add_instruction(ForLoopOp, name="for_loop")
+    circuit = QuantumCircuit(2)
+    with circuit.for_loop(range(2)):
+        circuit.u(0.2, 0.0, 0.0, 1)
+    try:
+        BasisTranslator(EquivalenceLibrary(), None, target=target).run(
+            circuit_to_dag(circuit)
+        )
+    except TranspilerError as error:
+        return _missing_equivalence(error)
+    return False
+
+
+def _operation_wires(
+    dag: DAGCircuit, physical: tuple[int, ...]
+) -> Iterator[tuple[Any, tuple[int, ...], tuple[int, ...]]]:
+    for node in dag.op_nodes():
+        operation = node.op
+        local = tuple(dag.find_bit(bit).index for bit in node.qargs)
+        qubits = tuple(physical[index] for index in local)
+        yield operation, local, qubits
+        if isinstance(operation, ControlFlowOp):
+            for block in operation.blocks:
+                yield from _operation_wires(circuit_to_dag(block), qubits)
+
+
+def _bounded_u_angles_on_misindexed_wire(
+    dag: DAGCircuit, target: Target, physical: tuple[int, ...]
+) -> tuple[float, float, float] | None:
+    for operation, local, qubits in _operation_wires(dag, physical):
+        if (
+            local == qubits
+            or not isinstance(operation, UGate)
+            or operation.base_class is not UGate
+            or operation.name != "u"
+            or operation.is_parameterized()
+            or target.instruction_supported("u", qargs=local)
+        ):
+            continue
+        theta, phi, lam = (finite_float_or_none(param) for param in operation.params)
+        if theta is None or phi is None or lam is None:
+            continue
+        angles = (theta, phi, lam)
+        if target.supported_angle_bound("u", angles) and _gate_registration_supported(
+            target, "u", operation, qubits
+        ):
+            return angles
+    return None
+
+
+def _has_unavailable_gate(dag: DAGCircuit, target: Target) -> bool:
+    names = _registered_gate_names(target)
+    physical = tuple(range(dag.num_qubits()))
+    for operation, _, qubits in _operation_wires(dag, physical):
+        if not isinstance(operation, Gate) or target.instruction_supported(
+            operation.name, qargs=qubits
+        ):
+            continue
+        aliases = [
+            name
+            for name in names.get(operation.name, [])
+            if target_alias_name_is_safe(name, operation)
+        ]
+        # Subsequent target naming can still legalize an exact physical alias.
+        if _target_gate_alias(target, operation, qubits, aliases) is None:
+            return True
+    return False
+
+
+def _compact_physical_fragment(
+    translated: DAGCircuit, target: Target, qubits: tuple[int, ...]
+) -> DAGCircuit | None:
+    local = {wire: index for index, wire in enumerate(qubits)}
+    compact = QuantumCircuit(len(qubits), global_phase=translated.global_phase)
+    for node in translated.topological_op_nodes():
+        gate = node.op
+        wires = tuple(translated.find_bit(bit).index for bit in node.qargs)
+        if (
+            not isinstance(gate, Gate)
+            or node.cargs
+            or any(wire not in local for wire in wires)
+            or not _gate_registration_supported(target, gate.name, gate, wires)
+        ):
+            return None
+        compact.append(gate, [local[wire] for wire in wires])
+    return circuit_to_dag(compact)
+
+
+def _recover_bounded_u_basis(
+    dag: DAGCircuit, target: Target, run: Callable[[DAGCircuit], DAGCircuit]
+) -> DAGCircuit | None:
+    physical = tuple(range(dag.num_qubits()))
+    if not dag.control_flow_op_nodes():
+        return None
+    native_angles = _bounded_u_angles_on_misindexed_wire(dag, target, physical)
+    if native_angles is None:
+        return None
+
+    check = CheckTargetAliasBasis(target)
+    if check._in_basis(dag, physical):
+        return dag
+    normalize = _NormalizeUPhases(target, bounded=True)
+
+    def translate_gate(operation: Any, qubits: tuple[int, ...], _: bool) -> Any | None:
+        if not isinstance(operation, Gate) or _gate_registration_supported(
+            target, operation.name, operation, qubits
+        ):
+            return None
+        # The stock pass reads wire indices from a flat DAG correctly. Use
+        # the original Target and equivalence library, without remapping it.
+        isolated = QuantumCircuit(len(physical))
+        isolated.append(operation, qubits)
+        try:
+            translated = normalize.run(run(circuit_to_dag(isolated)))
+        except TranspilerError:
+            return None
+
+        return _compact_physical_fragment(translated, target, qubits)
+
+    candidate = copy(dag)
+    if (
+        _rewrite_pulses(candidate, physical, translate_gate)
+        and check._in_basis(candidate, physical)
+        and _bounded_parameters_are_supported(
+            (operation for operation, _, _ in _operation_wires(candidate, physical)),
+            target,
+            native_angles,
+        )
+    ):
+        return candidate
+    return None
+
+
+def _preserve_bounded_u_basis(
+    run: Callable[[DAGCircuit], DAGCircuit], target: Target
+) -> Callable[[DAGCircuit], DAGCircuit]:
+    @wraps(run)
+    def translate(dag: DAGCircuit) -> DAGCircuit:
+        try:
+            translated = run(dag)
+        except TranspilerError as error:
+            if _missing_equivalence(error):
+                recovered = _recover_bounded_u_basis(dag, target, run)
+                if recovered is not None:
+                    return recovered
+            raise
+
+        # Later passes may still legalize numerical parameters on supported wires.
+        if (
+            translated is not dag
+            and dag.control_flow_op_nodes()
+            and _has_unavailable_gate(translated, target)
+        ):
+            recovered = _recover_bounded_u_basis(dag, target, run)
+            if recovered is not None:
+                return recovered
+        return translated
+
+    return translate
+
+
+def _basis_with_nested_swap_repair(
+    task: BasisTranslator, run: Callable[[DAGCircuit], DAGCircuit]
+) -> Callable[[DAGCircuit], DAGCircuit]:
+    target = task._target
+    if (
+        not isinstance(target, Target)
+        or task._equiv_lib is not SessionEquivalenceLibrary
+        or task._min_qubits > 2
+    ):
+        return run
+    if "swap" in target.operation_names:
+        registered = target.operation_from_name("swap")
+        if registered is SwapGate or (
+            isinstance(registered, SwapGate) and registered.base_class is SwapGate
+        ):
+            return run
+
+    @wraps(run)
+    def translate(dag: DAGCircuit) -> DAGCircuit:
+        translated = run(dag)
+        if not translated.control_flow_op_nodes() or not translated.count_ops(
+            recurse=True
+        ).get("swap"):
+            return translated
+
+        physical = tuple(range(translated.num_qubits()))
+        flat_translator = None
+        alias_names = None
+
+        def lower_swap(
+            operation: Any, qubits: tuple[int, ...], in_block: bool
+        ) -> DAGCircuit | None:
+            nonlocal flat_translator, alias_names
+            if (
+                not in_block
+                or not isinstance(operation, SwapGate)
+                or operation.base_class is not SwapGate
+                or operation.name != "swap"
+                or _gate_registration_supported(target, "swap", operation, qubits)
+            ):
+                return None
+            if alias_names is None:
+                alias_names = [
+                    name
+                    for name in _registered_gate_names(target).get("swap", ())
+                    if target_alias_name_is_safe(name, operation)
+                ]
+            if _target_gate_alias(target, operation, qubits, alias_names) is not None:
+                return None
+
+            # The older recursive translator can discard changes to one arm
+            # when a later arm stays unchanged. Translate the affected SWAP
+            # on its actual physical operands, including direction checks.
+            if flat_translator is None:
+                flat_translator = generate_translation_passmanager(
+                    target=target,
+                    basis_gates=list(target.operation_names),
+                    coupling_map=target.build_coupling_map(),
+                )
+            isolated = QuantumCircuit(len(physical))
+            isolated.append(operation, qubits)
+            try:
+                native = flat_translator.run(isolated)
+            except TranspilerError:
+                return None
+            if native.parameters:
+                return None
+            return _compact_physical_fragment(circuit_to_dag(native), target, qubits)
+
+        candidate = copy(translated)
+        if _rewrite_pulses(candidate, physical, lower_swap):
+            return candidate
+        return translated
+
+    return translate
+
+
+def preserve_sparse_bounded_u_basis(preset: Any) -> None:
+    """Keep exact physical blocks when stock BasisTranslator uses local wires."""
+    tasks = [
+        stage.to_flow_controller()
+        for name in ("translation", "optimization")
+        if (stage := getattr(preset, name, None)) is not None
+    ]
+    while tasks:
+        task = tasks.pop()
+        if (
+            type(task) is BasisTranslator
+            and "run" not in vars(task)
+            and _has_bounded_native_u(task._target)
+            and _basis_translator_uses_block_local_wires()
+        ):
+            run = _preserve_bounded_u_basis(
+                _basis_with_switch_labels(task.run), task._target
+            )
+            task.run = _basis_with_nested_swap_repair(task, run)
+        elif isinstance(task, BaseController):
+            tasks.extend(getattr(task, "tasks", ()))

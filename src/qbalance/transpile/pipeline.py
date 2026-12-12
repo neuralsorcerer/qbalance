@@ -7,20 +7,26 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 from importlib import import_module
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Literal, Tuple, cast
 
 from qbalance.errors import OptionalDependencyError, QBalanceError
 from qbalance.logging import get_logger
 from qbalance.mitigation.zne import zne_sampling_overhead
-from qbalance.strategies import StrategySpec
+from qbalance.strategies import StrategySpec, _validate_strategy_spec
 from qbalance.transpile.noise_aware_layout import (
+    _registered_gate_names,
+    _sparse_cx_alias_layouts,
     estimate_circuit_error,
     noise_aware_initial_layout,
+    sparse_alias_initial_layout,
     target_without_broken_couplers,
 )
 from qbalance.transpile.profiling import ProfileReport, make_callback
 from qbalance.transpile.suppression import (
+    _first_unsupported_gate,
+    _target_alias_passes,
     apply_measurement_twirling,
     apply_pauli_twirling,
     build_dd_pass_manager,
@@ -32,6 +38,7 @@ from qbalance.transpile.suppression import (
     translate_twirled_instances,
 )
 from qbalance.utils import (
+    _remember_circuit_schedule,
     backend_display_name,
     operation_depth,
     operation_size,
@@ -169,7 +176,15 @@ def _generate_stage_pm(backend: Any, spec: StrategySpec, initial_layout: Any = N
     basis_gates = _backend_basis_gates(backend, target)
     translation_method = spec.translation_method or "translator"
 
+    from qbalance.transpile._target_operations import ExpandConflictingDefinitions
+
     pm = PassManager()
+    registrations = (
+        target if callable(getattr(target, "operation_from_name", None)) else None
+    )
+    pm.append(
+        ExpandConflictingDefinitions(registrations, reserved_names=basis_gates or ())
+    )
     if initial_layout is not None and target is not None:
         pm.append(SetLayout(initial_layout))
         pm.append(FullAncillaAllocation(target))
@@ -194,6 +209,11 @@ def _generate_pm(
     initial_layout: Any = None,
     *,
     scheduling_method: str | None = None,
+    preserve_native_pulses: bool = False,
+    canonical_rx_mode: Literal["early", "late"] | None = None,
+    allow_rx_to_u: bool = False,
+    repair_u_phases: bool = False,
+    repair_nested_u_phases: bool = False,
 ):
     """Build the compilation pass manager for one strategy.
 
@@ -210,6 +230,17 @@ def _generate_pm(
             ``qbalance_noise_aware`` layout method.
         scheduling_method (default: None): Explicit scheduler used when
             target timing constraints require a schedule.
+        preserve_native_pulses (default: False): Preserve already-native fixed
+            pulses by using the level-zero gate stages with the selected layout,
+            routing, translation, and scheduler.
+        canonical_rx_mode (default: None): Lower logical X before translation
+            or repair unsupported RX(±π) after optimization.
+        allow_rx_to_u (default: False): Repair remaining bound RX gates with
+            an exact native U on the same physical wire.
+        repair_u_phases (default: False): Lift signed U phases to an exact
+            fixed target registration after gate optimization.
+        repair_nested_u_phases (default: False): Lift bounded signed U phases
+            inside control-flow blocks before scheduling.
 
     Returns:
         Pass manager that compiles a circuit for ``backend`` under ``spec``.
@@ -222,6 +253,7 @@ def _generate_pm(
     preset_target = _preset_target(backend)
     if preset_target is not None:
         try:
+            from qiskit.transpiler import PassManager
             from qiskit.transpiler.preset_passmanagers import (
                 generate_preset_pass_manager,
             )
@@ -237,9 +269,8 @@ def _generate_pm(
                 # not constrain routing, which uses the Target's own edges.
                 preset_target["target"] = usable_target
 
-        return generate_preset_pass_manager(
-            optimization_level=spec.optimization_level,
-            **preset_target,
+        preset_options = dict(
+            preset_target,
             layout_method=_preset_layout_method(spec),
             routing_method=spec.routing_method,
             translation_method=spec.translation_method,
@@ -247,6 +278,193 @@ def _generate_pm(
             seed_transpiler=spec.seed_transpiler,
             initial_layout=initial_layout,
         )
+        preset = generate_preset_pass_manager(
+            optimization_level=spec.optimization_level, **preset_options
+        )
+        routing = getattr(preset, "routing", None)
+        if routing is not None:
+            from qbalance.transpile._basic_swap import preserve_basic_swap_phase
+            from qbalance.transpile._routing_switch import (
+                preserve_routing_switch_labels,
+            )
+
+            preserve_basic_swap_phase(routing)
+            preserve_routing_switch_labels(routing)
+        if preserve_native_pulses:
+            # Both init and optimization can combine exact calibrated pulses
+            # into unsupported angles, or cancel them with the wrong phase.
+            level_zero = generate_preset_pass_manager(
+                optimization_level=0, **preset_options
+            )
+            preset.init = level_zero.init
+            preset.optimization = level_zero.optimization
+        target = preset_target.get("target", getattr(backend, "target", None))
+        from qbalance.transpile._target_operations import (
+            ExpandConflictingDefinitions,
+            target_alias_name_is_safe,
+        )
+        from qbalance.transpile._target_rx import (
+            _SYNTHESIZED_CANONICAL_RX,
+            RepairUnsupportedFullRX,
+            SynthesizeUnsupportedRX,
+            SynthesizeXUsingTargetRX,
+            _has_bounded_native_u,
+            _NormalizeUPhases,
+            has_canonical_rx_for_x,
+            has_canonical_u_for_rx,
+            has_fixed_nonnegative_u_phases,
+        )
+
+        checked_init = PassManager(
+            ExpandConflictingDefinitions(target, defer_gate_aliases=True)
+        )
+        if preset.pre_init is not None:
+            checked_init += preset.pre_init
+        preset.pre_init = checked_init
+        _add_rx_synthesis(preset, target)
+        aliases, restore = _target_alias_passes(target)
+        registrations = _registered_gate_names(target)
+        rx_names = registrations.get("rx", [])
+        canonical_rx = canonical_rx_mode is not None and has_canonical_rx_for_x(target)
+        if canonical_rx and canonical_rx_mode == "late":
+            before_scheduling = preset.pre_scheduling or PassManager()
+            before_scheduling.append(RepairUnsupportedFullRX(target, rx_names))
+            preset.pre_scheduling = before_scheduling
+        if allow_rx_to_u and has_canonical_u_for_rx(target):
+            # Preserve ZSX and fixed half-turn repairs before trying U.
+            before_scheduling = preset.pre_scheduling or PassManager()
+            before_scheduling.append(
+                SynthesizeUnsupportedRX(
+                    target, rx_names, u_names=registrations.get("u", [])
+                )
+            )
+            preset.pre_scheduling = before_scheduling
+        if repair_u_phases and has_fixed_nonnegative_u_phases(target):
+            before_scheduling = preset.pre_scheduling or PassManager()
+            before_scheduling.append(_NormalizeUPhases(target))
+            preset.pre_scheduling = before_scheduling
+        if (
+            repair_nested_u_phases
+            and target is not None
+            and _has_bounded_native_u(target)
+        ):
+            registered_u = target.operation_from_name("u")
+            before_scheduling = preset.pre_scheduling or PassManager()
+            before_scheduling.append(
+                _NormalizeUPhases(
+                    target,
+                    bounded=True,
+                    nested_only=True,
+                    calibrated_aliases=tuple(
+                        name
+                        for name in registrations.get("u", [])
+                        if target_alias_name_is_safe(name, registered_u)
+                    ),
+                )
+            )
+            preset.pre_scheduling = before_scheduling
+        canonical_x = canonical_rx and canonical_rx_mode == "early"
+        synthesize_x = canonical_x or any(name != "rx" for name in rx_names)
+        if aliases or synthesize_x:
+            before_translation = PassManager()
+            if aliases:
+                before_translation.append(
+                    ExpandConflictingDefinitions(
+                        target, defer_gate_aliases=True, physical=True
+                    )
+                )
+            if synthesize_x:
+                before_translation.append(
+                    SynthesizeXUsingTargetRX(
+                        target,
+                        registrations.get("x", []),
+                        rx_names,
+                        allow_canonical=canonical_x,
+                    )
+                )
+            if aliases:
+                before_translation.append(aliases)
+            if preset.pre_translation is not None:
+                before_translation += preset.pre_translation
+            preset.pre_translation = before_translation
+        if aliases:
+            if preset.translation is not None:
+                after_translation = preset.post_translation or PassManager()
+                after_translation.append(aliases)
+                preset.post_translation = after_translation
+            timed, _ = _target_alias_passes(target, calibrate=True)
+            before_scheduling = preset.pre_scheduling or PassManager()
+            before_scheduling.append(timed)
+            preset.pre_scheduling = before_scheduling
+            after_scheduling = preset.post_scheduling or PassManager()
+            after_scheduling.append(restore)
+            preset.post_scheduling = after_scheduling
+        if aliases or preserve_native_pulses or canonical_x:
+            from qiskit.passmanager import ConditionalController
+
+            from qbalance.transpile._target_aliases import (
+                _ALREADY_IN_ALIAS_BASIS,
+                _HAS_REQUIRED_ALIAS,
+                CheckTargetAliasBasis,
+            )
+
+            if preset.optimization is not None:
+                # Protect exact pulses that name-based synthesis could
+                # combine into unsupported angles or turn into opaque gates.
+                preset.optimization = PassManager(
+                    ConditionalController(
+                        preset.optimization.to_flow_controller(),
+                        condition=lambda properties: (
+                            not (
+                                properties[_HAS_REQUIRED_ALIAS]
+                                or properties[_SYNTHESIZED_CANONICAL_RX]
+                            )
+                        ),
+                    )
+                )
+            if preset.translation is not None:
+                # Some Qiskit releases test non-global support inside a block
+                # against local wire numbers even after the circuit is placed.
+                before_translation = preset.pre_translation or PassManager()
+                before_translation.append(
+                    CheckTargetAliasBasis(
+                        target,
+                        require_alias=not preserve_native_pulses,
+                        protected_pulses_property=_SYNTHESIZED_CANONICAL_RX,
+                    )
+                )
+                preset.pre_translation = before_translation
+                preset.translation = PassManager(
+                    ConditionalController(
+                        preset.translation.to_flow_controller(),
+                        condition=lambda properties: (
+                            not properties[_ALREADY_IN_ALIAS_BASIS]
+                        ),
+                    )
+                )
+        from qbalance.transpile._target_swaps import native_swap_orientation_pass
+
+        if (
+            orientation := native_swap_orientation_pass(
+                target, registrations.get("swap", [])
+            )
+        ) is not None:
+            before_translation = PassManager(orientation)
+            if preset.pre_translation is not None:
+                before_translation += preset.pre_translation
+            preset.pre_translation = before_translation
+        if _has_bounded_native_u(target):
+            from qbalance.transpile._basis_translation import (
+                preserve_sparse_bounded_u_basis,
+            )
+
+            preserve_sparse_bounded_u_basis(preset)
+        from qbalance.transpile._synthesis_switch import (
+            preserve_synthesis_switch_labels,
+        )
+
+        preserve_synthesis_switch_labels(preset)
+        return preset
 
     log.warning(
         "Backend %s exposes no transpiler Target; falling back to translation-only "
@@ -256,6 +474,27 @@ def _generate_pm(
     return _generate_stage_pm(backend, spec, initial_layout=initial_layout)
 
 
+def _add_rx_synthesis(preset: Any, target: Any) -> None:
+    """Use an exact local SX/RZ repair when a target restricts native RX angles."""
+    names = getattr(target, "operation_names", ())
+    if not {"rx", "rz", "sx"} <= set(names):
+        return
+    rx = target.operation_from_name("rx")
+    has_bounds = getattr(target, "gate_has_angle_bounds", lambda name: False)
+    if rx.is_parameterized() and not has_bounds("rx"):
+        return
+
+    from qiskit.transpiler import PassManager
+
+    from qbalance.transpile._target_rx import SynthesizeUnsupportedRX
+
+    rx_names = _registered_gate_names(target).get("rx", ["rx"])
+    synthesis = PassManager(SynthesizeUnsupportedRX(target, rx_names))
+    if preset.pre_scheduling is not None:
+        synthesis += preset.pre_scheduling
+    preset.pre_scheduling = synthesis
+
+
 def _run_compilation(
     circuit: Any,
     backend: Any,
@@ -263,46 +502,355 @@ def _run_compilation(
     initial_layout: Any,
     profile_report: ProfileReport,
     run_options: dict[str, Any],
+    *,
+    allow_canonical_rx: bool = False,
+    allow_rx_to_u: bool = False,
+    repair_u_phases: bool = False,
+    repair_nested_u_phases: bool = False,
+    preserve_native_u: bool = False,
 ) -> tuple[Any, int]:
     """Run the preset, enabling its scheduler if Qiskit requires one."""
-    pm = _generate_pm(backend, spec, initial_layout=initial_layout)
-    try:
-        compiled = pm.run(circuit, **run_options)
-    except Exception as exc:
-        message = str(exc)
-        if "is not scheduled" not in message or "ConstrainedReschedule" not in message:
-            raise
-        from qiskit.transpiler.exceptions import TranspilerError
+    target = getattr(backend, "target", None)
+    preset_options: dict[str, Any] = {"initial_layout": initial_layout}
+    if allow_rx_to_u:
+        preset_options["allow_rx_to_u"] = True
+    if repair_u_phases:
+        preset_options["repair_u_phases"] = True
+    if repair_nested_u_phases:
+        preset_options["repair_nested_u_phases"] = True
+    if preserve_native_u:
+        preset_options["preserve_native_pulses"] = True
+    if spec.optimization_level and callable(
+        getattr(target, "operation_from_name", None)
+    ):
+        from qbalance.transpile._target_rx import contains_native_fixed_rx
 
-        if not isinstance(exc, TranspilerError):
-            raise
-        # Qiskit's default scheduling stage can request rescheduling for an
-        # explicit delay even though it never assigned instruction times.
-        pm = _generate_pm(
-            backend, spec, initial_layout=initial_layout, scheduling_method="alap"
+        if contains_native_fixed_rx(circuit, target):
+            preset_options["preserve_native_pulses"] = True
+
+    def compile_preset(options: dict[str, Any]) -> tuple[Any, Any]:
+        pm = _generate_pm(backend, spec, **options)
+        try:
+            compiled = pm.run(circuit, **run_options)
+        except KeyError as exc:
+            from qbalance.transpile._target_rx import (
+                _missing_u_angle_wrapper,
+                _prepare_bounded_u_wraps,
+            )
+
+            if not _missing_u_angle_wrapper(exc, target):
+                raise
+            pm = _generate_pm(backend, spec, **options)
+            if not _prepare_bounded_u_wraps(pm, target):
+                raise
+            profile_report.passes.clear()
+            compiled = pm.run(circuit, **run_options)
+        return compiled, pm
+
+    def run_preset(mode: Literal["early", "late"] | None = None) -> tuple[Any, int]:
+        options = dict(preset_options)
+        if mode is not None:
+            options["canonical_rx_mode"] = mode
+        try:
+            compiled, pm = compile_preset(options)
+        except Exception as exc:
+            message = str(exc)
+            if (
+                "is not scheduled" not in message
+                or "ConstrainedReschedule" not in message
+            ):
+                raise
+            from qiskit.transpiler.exceptions import TranspilerError
+
+            if not isinstance(exc, TranspilerError):
+                raise
+            # The default scheduling stage can request rescheduling for a
+            # delay even though Qiskit never assigned instruction times.
+            profile_report.passes.clear()
+            compiled, pm = compile_preset({**options, "scheduling_method": "alap"})
+        if callable(getattr(target, "instruction_supported", None)):
+            unsupported = _first_unsupported_gate(
+                compiled,
+                target,
+                _registered_gate_names(target),
+                require_named_x=True,
+                require_named_rx=True,
+                require_named_swap=True,
+                require_named_cx=True,
+            )
+            if unsupported is not None:
+                from qbalance.transpile._target_operations import (
+                    _unsupported_target_gate_error,
+                )
+
+                name, qubits = unsupported
+                error = _unsupported_target_gate_error(name, qubits)
+                if name == "u":
+                    from qbalance.transpile._target_rx import has_repairable_nested_u
+
+                    if has_repairable_nested_u(compiled, target, qubits):
+                        cast(Any, error)._qbalance_rejected_nested_u = True
+                raise error
+        properties = getattr(pm, "property_set", None)
+        latency = (
+            properties.get("clbit_write_latency", 0) if properties is not None else 0
         )
+        return compiled, int(latency or 0)
+
+    if not allow_canonical_rx:
+        return run_preset()
+    try:
+        return run_preset("late")
+    except Exception as exc:
+        if not _rejected_initial_layout(exc, include_invalid_layout=False):
+            raise
+        # Translation can fail before reaching the late repair, notably
+        # when Qiskit tests sparse support against block-local wire numbers.
         profile_report.passes.clear()
-        compiled = pm.run(circuit, **run_options)
-    properties = getattr(pm, "property_set", None)
-    latency = properties.get("clbit_write_latency", 0) if properties is not None else 0
-    return compiled, int(latency or 0)
+        try:
+            return run_preset("early")
+        except Exception as retry_error:
+            _carry_u_rejections(exc, retry_error)
+            raise exc from None
 
 
-def _rejected_initial_layout(error: Exception) -> bool:
+def _carry_u_rejections(error: Exception, retry_error: Exception) -> None:
+    """Remember target U rejections while retaining the original diagnostic."""
+    for flag in ("_qbalance_rejected_u", "_qbalance_rejected_nested_u"):
+        if getattr(retry_error, flag, False):
+            setattr(error, flag, True)
+
+
+def _rejected_initial_layout(
+    error: Exception, *, include_invalid_layout: bool = True
+) -> bool:
     """Identify target translation or routing errors a different layout may avoid."""
     message = str(error).lower()
     if not any(
         fragment in message
-        for fragment in (
-            "unable to translate",
-            "unable to synthesize",
-            "invalid layout",
-        )
-    ):
+        for fragment in ("unable to translate", "unable to synthesize")
+    ) and not (include_invalid_layout and "invalid layout" in message):
         return False
     from qiskit.transpiler.exceptions import TranspilerError
 
     return isinstance(error, TranspilerError)
+
+
+def _retry_layouts(
+    backend: Any,
+    circuit: Any,
+    spec: StrategySpec,
+    initial_layout: Any,
+    *,
+    allow_canonical_rx: bool = False,
+) -> Iterator[tuple[StrategySpec, Any, str | None]]:
+    """Try existing sparse placements before requiring fixed-angle RX pulses."""
+    attempted = [initial_layout]
+    for realize_fixed_x in (
+        (False, True) if initial_layout is None and not allow_canonical_rx else (True,)
+    ):
+        try:
+            layout = sparse_alias_initial_layout(
+                backend,
+                circuit,
+                realize_fixed_x=realize_fixed_x,
+                allow_canonical_rx=allow_canonical_rx,
+            )
+        except Exception:
+            continue
+        if layout is not None and layout not in attempted:
+            attempted.append(layout)
+            yield spec, layout, "sparse_alias" if initial_layout is not None else None
+    if initial_layout is not None and not allow_canonical_rx:
+        # Let SABRE try a different placement using its usual routing policy.
+        yield spec.model_copy(update={"layout_method": "sabre"}), None, "sabre"
+
+
+def _compile_with_layout_retries(
+    circuit: Any,
+    backend: Any,
+    spec: StrategySpec,
+    initial_layout: Any,
+    profile_report: ProfileReport,
+    run_options: dict[str, Any],
+    *,
+    allow_canonical_rx: bool = False,
+    allow_rx_to_u: bool = False,
+    repair_u_phases: bool = False,
+    repair_nested_u_phases: bool = False,
+    preserve_native_u: bool = False,
+) -> tuple[Any, int, str | None]:
+    """Compile on the chosen placement, then try eligible automatic placements."""
+
+    def attempt(strategy: StrategySpec, layout: Any) -> tuple[Any, int]:
+        return _run_compilation(
+            circuit,
+            backend,
+            strategy,
+            layout,
+            profile_report,
+            run_options,
+            allow_canonical_rx=allow_canonical_rx,
+            allow_rx_to_u=allow_rx_to_u,
+            repair_u_phases=repair_u_phases,
+            repair_nested_u_phases=repair_nested_u_phases,
+            preserve_native_u=preserve_native_u,
+        )
+
+    try:
+        compiled, latency = attempt(spec, initial_layout)
+        return compiled, latency, None
+    except Exception as exc:
+        if not _rejected_initial_layout(exc) or spec.layout_method not in (
+            None,
+            NOISE_AWARE_LAYOUT,
+        ):
+            raise
+        for retry_spec, retry_layout, fallback in _retry_layouts(
+            backend,
+            circuit,
+            spec,
+            initial_layout,
+            allow_canonical_rx=allow_canonical_rx,
+        ):
+            profile_report.passes.clear()
+            try:
+                compiled, latency = attempt(retry_spec, retry_layout)
+            except Exception as retry_error:
+                _carry_u_rejections(exc, retry_error)
+                continue
+            return compiled, latency, fallback
+        raise exc from None
+
+
+def _compile_with_gate_retries(
+    circuit: Any,
+    backend: Any,
+    spec: StrategySpec,
+    initial_layout: Any,
+    profile_report: ProfileReport,
+    run_options: dict[str, Any],
+    *,
+    retry_layouts: bool = True,
+) -> tuple[Any, int, str | None]:
+    """Try native pulse repairs while keeping established compilation choices first."""
+    target = getattr(backend, "target", None)
+
+    def attempt(**options: Any) -> tuple[Any, int, str | None]:
+        args = (circuit, backend, spec, initial_layout, profile_report, run_options)
+        if retry_layouts:
+            return _compile_with_layout_retries(*args, **options)
+        compiled, latency = _run_compilation(*args, **options)
+        return compiled, latency, None
+
+    try:
+        return attempt()
+    except Exception as exc:
+        if not _rejected_initial_layout(
+            exc, include_invalid_layout=False
+        ) or not callable(getattr(target, "operation_from_name", None)):
+            raise
+        from qbalance.transpile._target_rx import (
+            contains_native_constrained_u,
+            has_canonical_rx_for_x,
+            has_canonical_u_for_rx,
+            has_fixed_nonnegative_u_phases,
+        )
+
+        allow_canonical_rx = has_canonical_rx_for_x(target)
+        allow_rx_to_u = has_canonical_u_for_rx(target)
+        can_repair_u_phases = has_fixed_nonnegative_u_phases(target)
+        retries = []
+        if allow_canonical_rx:
+            retries.append((False, False, False))
+        if allow_rx_to_u:
+            retries.append((True, False, False))
+        if can_repair_u_phases:
+            retries.append((allow_rx_to_u, True, False))
+        if spec.optimization_level:
+            retries.append((allow_rx_to_u, can_repair_u_phases, True))
+        # U legalization comes after existing decompositions and layout retries.
+        for use_rx_to_u, repair_u_phases, preserve_native_u in retries:
+            if preserve_native_u and (
+                not getattr(exc, "_qbalance_rejected_u", False)
+                or not contains_native_constrained_u(circuit, target)
+            ):
+                continue
+            profile_report.passes.clear()
+            try:
+                return attempt(
+                    allow_canonical_rx=allow_canonical_rx,
+                    allow_rx_to_u=use_rx_to_u,
+                    repair_u_phases=repair_u_phases,
+                    preserve_native_u=preserve_native_u,
+                )
+            except Exception as retry_error:
+                _carry_u_rejections(exc, retry_error)
+        if not getattr(exc, "_qbalance_rejected_nested_u", False):
+            raise exc from None
+        profile_report.passes.clear()
+        try:
+            return attempt(
+                allow_canonical_rx=allow_canonical_rx,
+                allow_rx_to_u=allow_rx_to_u,
+                repair_u_phases=can_repair_u_phases,
+                repair_nested_u_phases=True,
+            )
+        except Exception:
+            raise exc from None
+
+
+def _retry_ordered_cx_layouts(
+    circuit: Any,
+    backend: Any,
+    spec: StrategySpec,
+    initial_layout: Any,
+    profile_report: ProfileReport,
+    run_options: dict[str, Any],
+    error: Exception,
+) -> tuple[Any, int, str | None] | None:
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    if spec.layout_method not in (None, NOISE_AWARE_LAYOUT) or not (
+        _rejected_initial_layout(error)
+        or (
+            spec.routing_method == "none"
+            and isinstance(error, TranspilerError)
+            and error.message.startswith(
+                "No routing method selected, but circuit is not routed to device. "
+                "CheckMap Error: "
+            )
+        )
+    ):
+        return None
+    try:
+        for layout in _sparse_cx_alias_layouts(
+            backend, circuit, allow_canonical_rx=True
+        ):
+            if layout == initial_layout:
+                continue
+            profile_report.passes.clear()
+            try:
+                compiled, latency, _ = _compile_with_gate_retries(
+                    circuit,
+                    backend,
+                    spec,
+                    layout,
+                    profile_report,
+                    run_options,
+                    retry_layouts=False,
+                )
+            except Exception:
+                continue
+            return (
+                compiled,
+                latency,
+                "sparse_alias" if initial_layout is not None else None,
+            )
+    except Exception:
+        # A placement hint must not replace the original compiler error.
+        return None
+    return None
 
 
 def _restore_layout(result: Any, source: Any) -> Any:
@@ -376,7 +924,7 @@ def _circuit_metrics(backend: Any, circuit: Any) -> Dict[str, Any]:
 def _twirl_instance_count(spec: StrategySpec) -> int:
     """Number of randomized instances a strategy compiles into."""
     if spec.pauli_twirling or spec.measurement_twirling:
-        return max(1, int(spec.num_twirls))
+        return spec.num_twirls
     return 1
 
 
@@ -412,13 +960,16 @@ def compile_ensemble(
         structural metrics and ``estimated_error`` are the maxima over the
         instances, ``measurement_flip_maps`` holds one flip map per instance
         (``measurement_flip_map`` repeats the first), and ``twirl_instances``
-        is the ensemble size. ``layout_fallback`` records a successful SABRE
-        retry of a rejected noise-aware placement. ``dd_applied`` indicates
+        is the ensemble size. ``layout_fallback`` records a successful
+        ``sparse_alias`` or ``sabre`` retry of a rejected noise-aware placement.
+        ``dd_applied`` indicates
         that DD inserted pulses in every instance.
 
     Raises:
         OptionalDependencyError: If qiskit is unavailable.
+        ValueError: If the strategy contains invalid values.
     """
+    spec = _validate_strategy_spec(spec)
     try:
         import_module("qiskit.converters")
     except Exception as e:  # pragma: no cover
@@ -437,27 +988,19 @@ def compile_ensemble(
             )
     cb = make_callback(profile_report) if profile else None
     run_options = {} if cb is None else {"callback": cb}
-    layout_fallback = False
+    target = getattr(backend, "target", None)
     try:
-        compiled, clbit_write_latency = _run_compilation(
+        compiled, clbit_write_latency, layout_fallback = _compile_with_gate_retries(
             circuit, backend, spec, initial_layout, profile_report, run_options
         )
     except Exception as exc:
-        if initial_layout is None or not _rejected_initial_layout(exc):
+        recovered = _retry_ordered_cx_layouts(
+            circuit, backend, spec, initial_layout, profile_report, run_options, exc
+        )
+        if recovered is None:
             raise
-        # Low-error qubits can lack native gates required by this circuit.
-        # Give Qiskit a chance to choose a different placement itself.
-        fallback_spec = spec.model_copy(update={"layout_method": "sabre"})
-        profile_report.passes.clear()
-        try:
-            compiled, clbit_write_latency = _run_compilation(
-                circuit, backend, fallback_spec, None, profile_report, run_options
-            )
-        except Exception:
-            raise exc from None
-        layout_fallback = True
+        compiled, clbit_write_latency, layout_fallback = recovered
 
-    target = getattr(backend, "target", None)
     preserve_schedule = getattr(compiled, "op_start_times", None) is not None
     count = _twirl_instance_count(spec)
     instances: List[Any] = [compiled]
@@ -533,6 +1076,7 @@ def compile_ensemble(
                 timing_pm = build_timing_pass_manager(target)
             out = _restore_layout(timing_pm.run(out), out)
 
+        _remember_circuit_schedule(out, target=target)
         finished.append(out)
         flip_maps.append(flip_map)
         dd_flags.append(dd_applied)
@@ -565,7 +1109,7 @@ def compile_ensemble(
     if metrics["dd_applied"]:
         metrics["dd_sequence_applied"] = dd_sequence_label(dd_sequence)
     if layout_fallback:
-        metrics["layout_fallback"] = "sabre"
+        metrics["layout_fallback"] = layout_fallback
     if profile:
         metrics["pass_profile"] = profile_report.to_json()
     return finished, metrics

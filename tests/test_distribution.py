@@ -4,6 +4,8 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
+from collections import UserList, deque
+from decimal import Decimal
 from fractions import Fraction
 
 import numpy as np
@@ -58,6 +60,64 @@ def test_masked_iterable_is_rejected_and_unmasked_array_is_usable():
     assert emd_1d(unmasked, [0]) == 50.0
 
 
+@pytest.mark.parametrize("container", [deque, UserList])
+def test_non_numpy_sequences_reject_masks_before_dtype_inference(container):
+    with pytest.raises(ValueError, match="Input samples"):
+        distribution.weighted_cdf(container([1.0, np.ma.masked]))
+
+
+def test_array_provider_shape_is_preserved_before_validation():
+    class MatrixWithLabels:
+        def __array__(self, dtype=None, copy=None):
+            return np.asarray([[1, 2], [3, 4]], dtype=dtype)
+
+        def __iter__(self):
+            return iter([0, 1])
+
+    with pytest.raises(ValueError, match="one-dimensional"):
+        distribution.weighted_cdf(MatrixWithLabels())
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        np.timedelta64(1, "ns"),
+        np.datetime64("2026-01-01", "D"),
+        np.complex128(2 + 3j),
+        np.ma.masked,
+        Decimal("1e-400"),
+        Fraction(1, 10**400),
+    ],
+    ids=[
+        "duration",
+        "date",
+        "complex",
+        "mask",
+        "decimal-underflow",
+        "fraction-underflow",
+    ],
+)
+def test_object_scalar_arrays_cannot_hide_invalid_inputs(entry):
+    boxed = np.empty((), dtype=object)
+    boxed[()] = entry
+    values = np.fromiter([0.5, boxed], dtype=object)
+
+    with pytest.raises(ValueError, match="Input samples"):
+        distribution.weighted_cdf(values)
+    with pytest.raises(ValueError, match="Weights"):
+        emd_1d([0, 1], [0], w1=values)
+
+
+@pytest.mark.parametrize("dtype", ["datetime64[D]", "timedelta64[ns]"])
+def test_native_temporal_scalar_arrays_are_rejected_before_numeric_conversion(dtype):
+    values = [0.5, np.array(1, dtype=dtype)]
+
+    with pytest.raises(ValueError, match="Input samples"):
+        distribution.weighted_cdf(values)
+    with pytest.raises(ValueError, match="Weights"):
+        distribution.weighted_cdf([0, 1], values)
+
+
 @pytest.mark.parametrize("dtype", [np.longdouble, object])
 def test_wider_nonzero_inputs_cannot_silently_become_zero(dtype):
     too_small = np.finfo(np.longdouble).smallest_subnormal
@@ -80,6 +140,67 @@ def test_nonzero_numeric_text_cannot_silently_become_zero(tiny):
         distribution.weighted_cdf([0], [tiny])
     _, cdf = distribution.weighted_cdf([0, 1], ["0e-400", "1"])
     assert cdf.tolist() == [0.0, 1.0]
+
+
+def test_nonzero_numpy_string_dtype_values_cannot_silently_become_zero():
+    string_dtype = getattr(getattr(np, "dtypes", None), "StringDType", None)
+    if string_dtype is None:
+        pytest.skip("requires NumPy StringDType")
+    values = np.array(["1e-400", "1.0"], dtype=string_dtype())
+
+    with pytest.raises(ValueError, match="Input samples"):
+        distribution.weighted_cdf(values)
+    with pytest.raises(ValueError, match="Weights"):
+        distribution.weighted_cdf([0, 1], values)
+
+
+@pytest.mark.parametrize("text", ["0.1", b"0.1"])
+def test_numeric_text_does_not_change_a_native_float_before_conversion(text):
+    lower, upper = 0.1, float(np.float32(0.1))
+    samples = [np.float32(0.1), text]
+
+    support, cdf = distribution.weighted_cdf(iter(samples))
+    assert support.tolist() == [lower, upper]
+    assert cdf.tolist() == [0.5, 1.0]
+    assert emd_1d(samples, [text]) == (upper - lower) / 2
+    assert ks_1d(samples, [text]) == 0.5
+
+    exact = Fraction(upper) / (Fraction(upper) + Fraction(lower))
+    _, weighted = distribution.weighted_cdf([0, 1], samples)
+    assert weighted.tolist() == [float(exact), 1.0]
+
+
+def test_numeric_text_preserves_an_extended_numpy_coordinate():
+    if np.finfo(np.longdouble).nmant == np.finfo(float).nmant:
+        pytest.skip("longdouble has the same precision as float")
+    lower = np.longdouble("0.5")
+    upper = np.nextafter(lower, np.longdouble("1"))
+
+    assert emd_1d([upper, "0.5"], ["0.5"]) == float(upper - lower) / 2
+
+
+@pytest.mark.parametrize(
+    ("baseline", "entry", "width"),
+    [
+        (float(2**53), 2**53 + 1, 1.0),
+        (0.5, Decimal("0.5000000000000000001"), 1e-19),
+    ],
+    ids=["integer", "decimal"],
+)
+def test_boxed_exact_coordinates_and_weights_survive_conversion(baseline, entry, width):
+    boxed = np.array(entry)
+    samples = [baseline, boxed]
+    support, cdf = distribution.weighted_cdf(samples)
+
+    assert support.tolist() == [baseline, Fraction(entry)]
+    assert cdf.tolist() == [0.5, 1.0]
+    assert emd_1d(iter(samples), [baseline]) == width / 2
+
+    # Equal raw weights give exactly one half. The two exact values differ.
+    reference = Fraction(baseline) / (Fraction(baseline) + Fraction(entry))
+    assert ks_1d([0, 1], [0, 1], samples, [baseline, baseline]) == float(
+        Fraction(1, 2) - reference
+    )
 
 
 def test_large_integer_support_keeps_distinct_adjacent_coordinates():
@@ -138,6 +259,44 @@ def test_distances_keep_differences_from_large_adjacent_integer_weights():
     assert cvm_1d([0, 1], [0, 1], first, second) == 1 / denominator**2
 
 
+@pytest.mark.parametrize(
+    ("lower", "upper"),
+    [
+        (Decimal("0.5"), Decimal("0.5000000000000000001")),
+        (Fraction(1, 3), Fraction(1, 3) + Fraction(1, 10**19)),
+    ],
+)
+def test_diagnostics_keep_distinct_rational_coordinates(lower, upper):
+    support, cdf = distribution.weighted_cdf([upper, lower])
+    width = float(Fraction(upper) - Fraction(lower))
+
+    assert support.tolist() == [lower, upper]
+    assert cdf.tolist() == [0.5, 1.0]
+    assert emd_1d([lower], [upper]) == width
+    assert cvm_1d([lower], [upper]) == width
+    assert ks_1d([lower], [upper]) == 1.0
+
+
+@pytest.mark.parametrize("number_type", [Decimal, Fraction])
+def test_distances_keep_small_differences_in_rational_weights(number_type):
+    lower = number_type("0.5")
+    upper = number_type("0.5000000000000000001")
+    sample = [0, 1]
+    baseline, weighted = [lower, lower], [lower, upper]
+    difference = Fraction(1, 2) - Fraction(lower) / (Fraction(lower) + Fraction(upper))
+
+    assert emd_1d(sample, sample, baseline, weighted) == float(difference)
+    assert cvm_1d(sample, sample, baseline, weighted) == float(difference**2)
+    assert ks_1d(sample, sample, baseline, weighted) == float(difference)
+
+
+def test_rational_coordinates_and_weights_can_have_coprime_denominators():
+    assert emd_1d([Fraction(1, 3)], [Fraction(1, 5)]) == 2 / 15
+
+    _, cdf = distribution.weighted_cdf([0, 1], [Fraction(1, 3), Fraction(1, 5)])
+    assert cdf.tolist() == [5 / 8, 1.0]
+
+
 @pytest.mark.parametrize("underflow", ["raise", "warn"])
 def test_normalization_handles_expected_underflow_with_strict_numpy(underflow):
     with np.errstate(under=underflow):
@@ -148,6 +307,113 @@ def test_normalization_handles_expected_underflow_with_strict_numpy(underflow):
     assert cdf.tolist() == [0.0, 1.0]
     assert distance == pytest.approx(1e-100, rel=1e-12, abs=0.0)
     assert ks == pytest.approx(5e-309, rel=1e-12, abs=0.0)
+
+
+def test_weighted_cdf_aggregates_duplicate_weights_before_rounding_tiny_mass():
+    weights = [2e-16, 2e-16, 1e308]
+    exact_weights = list(map(Fraction, weights))
+    expected = float(sum(exact_weights[:2]) / sum(exact_weights))
+
+    with np.errstate(under="raise"):
+        support, cdf = distribution.weighted_cdf([0.0, 0.0, 1.0], weights)
+
+    assert support.tolist() == [0.0, 1.0]
+    assert expected > 0.0
+    assert cdf.tolist() == [expected, 1.0]
+
+
+def test_weighted_cdf_keeps_tiny_weights_that_change_a_rounded_prefix():
+    weights = [1.0, 2.0**-54, 2.0**-54]
+    expected = float(Fraction(2**53, 2**53 + 1))
+
+    support, cdf = distribution.weighted_cdf([0, 1, 2], weights)
+
+    assert support.tolist() == [0, 1, 2]
+    assert cdf.tolist() == [expected, 1.0, 1.0]
+
+
+@pytest.mark.parametrize(
+    ("samples", "weights", "expected"),
+    [
+        ([0, 1], [1.0, 5.0], [1 / 6, 1.0]),
+        ([0, 0, 1, 2], [1.0, 1.0, 1.0, 2.0], [2 / 5, 3 / 5, 1.0]),
+        ([0, 1, 2], [0.25, 0.25 + 2.0**-54, 0.5 - 2.0**-54], [0.25, 0.5, 1.0]),
+        ([1, 0, 2], [0.6, 0.9, 7.0], [0.10588235294117647, 0.17647058823529413, 1.0]),
+        ([0, 1], [float(2**53), 1.0], [2**53 / (2**53 + 1), 1.0]),
+    ],
+    ids=[
+        "ordinary-counts",
+        "duplicate-coordinates",
+        "round-to-even",
+        "reordered-binary-weights",
+        "total-above-exact-float-integers",
+    ],
+)
+def test_weighted_cdf_rounds_exact_prefix_ratios_once(samples, weights, expected):
+    support, cdf = distribution.weighted_cdf(samples, weights)
+    reverse_support, reverse_cdf = distribution.weighted_cdf(
+        samples[::-1], weights[::-1]
+    )
+
+    assert support.tolist() == reverse_support.tolist() == sorted(set(samples))
+    assert cdf.tolist() == reverse_cdf.tolist() == expected
+
+
+def test_weighted_cdf_accumulates_many_small_weights_without_rounding_the_prefix():
+    tail = 3e-16
+    size = 1000
+    denominator = 1 + size * Fraction(tail)
+    expected = [float((1 + i * Fraction(tail)) / denominator) for i in range(size + 1)]
+
+    _, cdf = distribution.weighted_cdf(range(size + 1), [1.0] + [tail] * size)
+
+    assert cdf.tolist() == expected
+
+
+def test_weighted_cdf_divides_exact_prefixes_even_when_the_total_exceeds_float_range():
+    maximum = np.finfo(float).max
+    with np.errstate(all="raise"):
+        _, cdf = distribution.weighted_cdf([0, 1, 2], [maximum, maximum, maximum / 2])
+
+    assert cdf.tolist() == [0.4, 0.8, 1.0]
+
+
+@pytest.mark.parametrize(("dtype", "extra"), [(float, 0), (np.uint64, 1)])
+def test_weighted_cdf_groups_weights_beyond_uint64_capacity(dtype, extra):
+    samples = [0, 1, 0, 0, 2, 3]
+    weights = np.asarray([2**63 + extra, 2**62, 2**63, 1, 2**61, 0], dtype=dtype)
+    first = 2**64 + 1 + extra
+    total = first + 2**62 + 2**61
+
+    with np.errstate(all="raise"):
+        support, cdf = distribution.weighted_cdf(samples, weights)
+
+    assert support.tolist() == [0, 1, 2, 3]
+    assert cdf.tolist() == [first / total, (first + 2**62) / total, 1.0, 1.0]
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_weighted_cdf_rounds_the_ratio_of_large_duplicate_masses(extra):
+    weights = [
+        float(weight) for weight in (2**62, 2**62 - 1024, 2**63, 512, 512, extra)
+    ]
+    expected = (2**63 - 512) / (2**64 + extra)
+
+    _, cdf = distribution.weighted_cdf([0, 0, 1, 1, 0, 1], weights)
+
+    assert cdf.tolist() == [expected, 1.0]
+
+
+@pytest.mark.parametrize("tail", [1.0, 1.0 - 2.0**-53])
+def test_weighted_cdf_rounds_on_either_side_of_the_smallest_positive_midpoint(tail):
+    tiny = float(np.finfo(float).smallest_subnormal)
+    total = Fraction(tiny) + 1 + Fraction(tail)
+    expected = float(Fraction(tiny) / total)
+
+    with np.errstate(all="raise"):
+        _, cdf = distribution.weighted_cdf([0, 1, 1], [tiny, 1.0, tail])
+
+    assert cdf.tolist() == [expected, 1.0]
 
 
 @pytest.mark.parametrize(
@@ -166,6 +432,27 @@ def test_unweighted_distance_is_zero_for_replicated_samples(distance):
     sample = [0.0, 1e300, 2e300]
     assert distance(sample, sample * 13) == 0.0
     assert distance(sample, [0.0, 1e300, 3e300] * 13) > 0.0
+
+
+def test_unweighted_distances_preserve_nearly_equal_empirical_probabilities():
+    first = np.repeat([0.0, 1.0], [8192, 8193])
+    second = np.repeat([0.0, 1.0], [8191, 8192])
+    difference = abs(Fraction(8192, 16385) - Fraction(8191, 16383))
+
+    assert emd_1d(first, second) == float(difference)
+    assert ks_1d(first, second) == float(difference)
+    assert cvm_1d(first, second) == float(difference**2)
+
+
+def test_equal_unweighted_samples_keep_the_fast_zero_distance(monkeypatch):
+    def unexpected_fallback(*args):
+        pytest.fail("equal unweighted samples should have an exact zero distance")
+
+    monkeypatch.setattr(distribution, "_exact_distance", unexpected_fallback)
+    samples = np.arange(100, dtype=float)
+
+    assert emd_1d(samples, samples[::-1]) == 0.0
+    assert emd_1d(samples, np.tile(samples[::-1], 2)) == 0.0
 
 
 @pytest.mark.parametrize("weight", [1.0, 0.0, -1.0])

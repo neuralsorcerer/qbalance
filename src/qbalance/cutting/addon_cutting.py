@@ -9,8 +9,7 @@ from __future__ import annotations
 from collections import Counter, deque
 from copy import copy
 from dataclasses import dataclass, field
-from itertools import groupby
-from numbers import Integral
+from itertools import groupby, repeat
 from types import SimpleNamespace
 from typing import (
     Any,
@@ -31,12 +30,14 @@ from qbalance.errors import OptionalDependencyError, QBalanceError, error_messag
 from qbalance.logging import get_logger
 from qbalance.utils import (
     SCHEDULING_DIRECTIVES,
+    _circuit_schedule,
     _contains_measurement,
-    _is_zero_trip_loop,
+    _is_inactive_control_flow,
     bit_index,
     instruction_parts,
     is_terminal_measurement,
     measured_clbits,
+    restore_circuit_schedule,
     validate_integral,
 )
 
@@ -199,18 +200,62 @@ def _uses_classical_data(operation: Any, clbits: tuple[Any, ...]) -> bool:
     )
 
 
+def _cutting_name_pass() -> Any:
+    """Keep defined gates from being mistaken for cutting or scheduling directives."""
+    from qiskit.circuit import (
+        Barrier,
+        ForLoopOp,
+        IfElseOp,
+        Store,
+        SwitchCaseOp,
+        WhileLoopOp,
+    )
+    from qiskit_addon_cutting.instructions import CutWire
+
+    from qbalance.transpile._target_operations import ExpandConflictingDefinitions
+
+    return ExpandConflictingDefinitions(
+        reserved_operations={
+            "barrier": Barrier,
+            "cut_wire": CutWire,
+            "for_loop": ForLoopOp,
+            "if_else": IfElseOp,
+            "store": Store,
+            "switch_case": SwitchCaseOp,
+            "while_loop": WhileLoopOp,
+        },
+    )
+
+
 def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
     """Return ``circuit`` without its terminal measurements, plus the measured qubits.
 
     qiskit-addon-cutting rejects circuits with classical bits and gates on
     more than two qubits, so measurements are split off (they define the
-    observable instead). Scheduling directives, zero-trip loops and
+    observable instead). Scheduling directives, inactive control flow and
     independent classical stores are dropped, and wider gates are unrolled.
     """
     from qiskit import QuantumCircuit
+    from qiskit.circuit import ControlFlowOp
     from qiskit.transpiler import PassManager
     from qiskit.transpiler.passes import Unroll3qOrMore
 
+    active = [
+        entry
+        for entry in circuit.data
+        if not (
+            isinstance(entry.operation, ControlFlowOp)
+            and _is_inactive_control_flow(entry.operation)
+        )
+    ]
+    if len(active) != len(circuit.data):
+        # Dead blocks can contain opaque instructions. Drop them before
+        # trying to resolve any collisions in their definitions.
+        circuit = circuit.copy_empty_like()
+        for entry in active:
+            circuit.append(entry, copy=False)
+    resolve_names = _cutting_name_pass()
+    circuit = PassManager(resolve_names).run(circuit)
     data = [instruction_parts(entry) for entry in circuit.data]
     unitary = QuantumCircuit(
         circuit.num_qubits,
@@ -225,18 +270,22 @@ def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
                 raise ValueError("Circuit cutting supports only terminal measurements.")
             measured.append(bit_index(circuit, qargs[0]))
             continue
-        if name in SCHEDULING_DIRECTIVES or name == "store" or _is_zero_trip_loop(inst):
+        if (
+            name in SCHEDULING_DIRECTIVES
+            or name == "store"
+            or _is_inactive_control_flow(inst)
+        ):
             continue
         if _uses_classical_data(inst, cargs):
             raise ValueError(
                 f"Circuit cutting does not support {name!r}, which uses classical data."
             )
         unitary.append(inst, [bit_index(circuit, qubit) for qubit in qargs])
-    return PassManager([Unroll3qOrMore()]).run(unitary), measured
+    return PassManager([Unroll3qOrMore(), resolve_names]).run(unitary), measured
 
 
 def _cut_operations(
-    circuit: Any, wires: Sequence[int], width_limit: int
+    circuit: Any, wires: Sequence[int], width_limit: int, name_normalizer: Any
 ) -> Iterable[tuple[Any, list[int]]]:
     """Expose quantum operations from instructions too wide to keep intact."""
     from qiskit.circuit import Gate
@@ -255,7 +304,10 @@ def _cut_operations(
                         f"Circuit cutting does not support {inst.name!r}, "
                         "which uses classical data."
                     )
-                yield from _cut_operations(definition, indices, width_limit)
+                definition = name_normalizer.run(definition)
+                yield from _cut_operations(
+                    definition, indices, width_limit, name_normalizer
+                )
                 continue
         yield inst, indices
 
@@ -271,8 +323,10 @@ def _restrict_to_active_qubits(unitary: Any, width_limit: int) -> Tuple[Any, Lis
     wider instructions were unrolled.
     """
     from qiskit import QuantumCircuit
+    from qiskit.transpiler import PassManager
 
-    data = list(_cut_operations(unitary, range(unitary.num_qubits), width_limit))
+    names = PassManager(_cutting_name_pass())
+    data = list(_cut_operations(unitary, range(unitary.num_qubits), width_limit, names))
     active = sorted({index for _, indices in data for index in indices})
     position = {qubit: index for index, qubit in enumerate(active)}
     compact = QuantumCircuit(
@@ -393,8 +447,8 @@ def prepare_cutting_experiment(
         max_backjumps (default: 10000): Cut-finder search budget.
         max_gamma (default: 1e6): Cut-finder cutoff in gamma, the square root
             of sampling overhead. A greedy fallback may exceed it.
-        max_subexperiments (default: MAX_SUBEXPERIMENTS): Refuse cuts that
-            would need more subexperiments than this.
+        max_subexperiments (default: MAX_SUBEXPERIMENTS): Positive integer
+            limit on the number of subexperiments.
 
     Returns:
         The cutting experiment, or ``None`` when the circuit fits the width
@@ -406,15 +460,18 @@ def prepare_cutting_experiment(
     Raises:
         OptionalDependencyError: If the circuit exceeds the width limit and
             qiskit-addon-cutting is not installed.
-        ValueError: If the width is invalid, a circuit to be cut has
-            non-terminal measurements or classically controlled operations,
-            or no cut fits the width or subexperiment limit.
+        ValueError: If the width or subexperiment limit is invalid, a circuit
+            to be cut has non-terminal measurements or classically controlled
+            operations, or no cut fits the width or subexperiment limit.
     """
     width_limit = validate_integral(
         "max_subcircuit_qubits", max_subcircuit_qubits, positive=True
     )
     if circuit.num_qubits <= width_limit:
         return None
+    max_subexperiments = validate_integral(
+        "max_subexperiments", max_subexperiments, positive=True
+    )
 
     try:
         import qiskit_addon_cutting as addon
@@ -588,6 +645,10 @@ def _ordered_sampler_circuit(circuit: Any) -> Any:
             name += "_"
         ordered.add_register(ClassicalRegister(bits=loose, name=name))
     ordered.compose(circuit, qubits=circuit.qubits, clbits=circuit.clbits, inplace=True)
+    # Only the classical memory-slot order changed. The physical layout and
+    # timing still describe the same instructions in the same order.
+    ordered._layout = circuit.layout
+    restore_circuit_schedule(ordered, _circuit_schedule(circuit))
     return ordered
 
 
@@ -645,8 +706,9 @@ def _validate_sampler_outcomes(outcomes: Iterable[str], width: int) -> None:
 
 def _sampler_readout(result: Any, circuits: Sequence[Any], shots: int) -> Any:
     """Recover joint shot outcomes when a backend returns a histogram only."""
-    from qiskit.result import Counts
     from qiskit.result.models import ExperimentResultData
+
+    from qbalance.execution.runner import _count_outcomes
 
     if not getattr(result, "success", True):
         status = getattr(result, "status", None) or "no status reported"
@@ -665,6 +727,10 @@ def _sampler_readout(result: Any, circuits: Sequence[Any], shots: int) -> Any:
                 "Backend returned the wrong shot count for circuit cutting."
             )
         memory = getattr(entry.data, "memory", None)
+        if isinstance(memory, (str, bytes, bytearray)):
+            raise ValueError(
+                "Backend returned invalid shot memory for circuit cutting."
+            )
         if memory is not None and len(memory):
             if len(memory) != shots:
                 raise ValueError(
@@ -673,6 +739,10 @@ def _sampler_readout(result: Any, circuits: Sequence[Any], shots: int) -> Any:
             _validate_sampler_outcomes(memory, circuit.num_clbits)
             continue
         raw_counts = getattr(entry.data, "counts", None)
+        if raw_counts is not None and not isinstance(raw_counts, Mapping):
+            raise ValueError(
+                "Backend returned invalid joint counts for circuit cutting."
+            )
         if not raw_counts:
             if _contains_measurement(circuit.data):
                 raise ValueError(
@@ -680,21 +750,16 @@ def _sampler_readout(result: Any, circuits: Sequence[Any], shots: int) -> Any:
                     "cut subexperiment."
                 )
             continue
-        counts = Counts(raw_counts).hex_outcomes()
-        _validate_sampler_outcomes(counts, circuit.num_clbits)
-        if (
-            any(
-                not isinstance(count, Integral) or isinstance(count, bool) or count < 0
-                for count in counts.values()
-            )
-            or sum(int(count) for count in counts.values()) != shots
-        ):
+        counts = _count_outcomes(raw_counts, circuit.num_clbits)
+        if sum(counts.values()) != shots:
             raise ValueError(
                 "Backend returned invalid joint counts for circuit cutting."
             )
         # The reconstruction averages joint outcomes within each partition, so
         # expanding counts preserves the estimate without knowing shot order.
-        memory = [outcome for outcome, count in counts.items() for _ in range(count)]
+        memory = []
+        for outcome, count in counts.items():
+            memory.extend(repeat(hex(outcome), count))
         replacement = copy(entry)
         replacement.data = ExperimentResultData.from_dict(
             {**entry.data.to_dict(), "memory": memory}
@@ -743,12 +808,14 @@ def run_cutting_experiment(
         )
     _validate_compiled_subexperiments(experiment, compiled)
     from qiskit.primitives import BackendSamplerV2
+    from qiskit.providers import BackendV2, Options
     from qiskit_addon_cutting import reconstruct_expectation_values
 
     from qbalance.execution.runner import (
+        _backend_job_result,
         _ensure_backend,
         _offset_simulator_seed,
-        _prepare_aer_classical_circuits,
+        _prepare_aer_circuits,
         _prepare_run_kwargs,
     )
 
@@ -756,7 +823,7 @@ def run_cutting_experiment(
     prepared = {
         label: [
             _ordered_sampler_circuit(circuit)
-            for circuit in _prepare_aer_classical_circuits(runnable, compiled[label])
+            for circuit in _prepare_aer_circuits(runnable, compiled[label])
         ]
         for label in experiment.subexperiments
     }
@@ -770,18 +837,35 @@ def run_cutting_experiment(
     supported_kwargs = _prepare_run_kwargs(original_run, optional_kwargs)
     unsupported_kwargs = optional_kwargs.keys() - supported_kwargs.keys()
 
-    def run_for_sampler(circuits: Sequence[Any], **kwargs: Any) -> Any:
-        # BackendSamplerV2 always passes these options, even to counts-only
-        # backends or ones with no simulator seeding.
-        for key in unsupported_kwargs:
-            kwargs.pop(key, None)
-        job = original_run(circuits, **kwargs)
-        return SimpleNamespace(
-            result=lambda: _sampler_readout(job.result(), circuits, shots)
-        )
+    class SamplerBackend(BackendV2):
+        """Adapt the sampler's run options and readout around the live backend."""
 
-    sampler_backend = copy(runnable)
-    sampler_backend.run = run_for_sampler
+        @property
+        def target(self) -> Any:
+            return runnable.target
+
+        @property
+        def max_circuits(self) -> Any:
+            return runnable.max_circuits
+
+        @classmethod
+        def _default_options(cls) -> Any:
+            return Options()
+
+        def run(self, circuits: Sequence[Any], **kwargs: Any) -> Any:
+            # BackendSamplerV2 always requests memory and a simulator seed.
+            for key in unsupported_kwargs:
+                kwargs.pop(key, None)
+            job = original_run(circuits, **kwargs)
+            return SimpleNamespace(
+                result=lambda: _sampler_readout(
+                    _backend_job_result(job, original_run, circuits, kwargs),
+                    circuits,
+                    shots,
+                )
+            )
+
+    sampler_backend = SamplerBackend()
     results = {}
     for index, (lab, circuits) in enumerate(prepared.items()):
         if base_seed is not None and "seed_simulator" in supported_kwargs:

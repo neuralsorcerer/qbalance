@@ -16,7 +16,7 @@ import numpy as np
 
 from qbalance.utils import finite_float_or_none
 
-_MetricValue = int | float | Fraction
+_MetricValue = int | float | Fraction | Decimal
 
 
 def _metric_value(metrics: Mapping[str, object] | None, key: str) -> _MetricValue:
@@ -35,13 +35,24 @@ def _metric_value(metrics: Mapping[str, object] | None, key: str) -> _MetricValu
         raw = raw.item()
     if isinstance(raw, Integral):
         return int(raw)
-    if isinstance(raw, Fraction):
+    if isinstance(raw, (Fraction, Decimal)):
         return raw
-    if isinstance(raw, Decimal) and value and raw != value:
-        return Fraction(raw)
     if isinstance(raw, np.floating) and raw != value:
         return Fraction(*raw.as_integer_ratio())
     return value
+
+
+def _metric_column(
+    items: Sequence[Tuple[object, Mapping[str, object] | None]], key: str
+) -> list[_MetricValue]:
+    """Compare Decimals exactly without setting the Decimal FloatOperation flag."""
+    values = [_metric_value(metrics, key) for _, metrics in items]
+    if any(isinstance(value, Decimal) for value in values):
+        return [
+            Decimal.from_float(value) if isinstance(value, float) else value
+            for value in values
+        ]
+    return values
 
 
 def pareto_front(
@@ -75,16 +86,13 @@ def pareto_front(
     # Single-objective fast path: Pareto front equals all items that achieve
     # the minimum value on that key.
     if len(key_tuple) == 1:
-        key = key_tuple[0]
-        values = [_metric_value(metrics, key) for _, metrics in items]
+        values = _metric_column(items, key_tuple[0])
         best = min(values)
         return [idx for idx, value in enumerate(values) if value == best]
 
     # Precompute normalized metric values once to avoid repeated float casts
     # and dictionary lookups inside the quadratic dominance loop.
-    metric_vectors = [
-        tuple(_metric_value(metrics, key) for key in key_tuple) for _, metrics in items
-    ]
+    metric_vectors = list(zip(*(_metric_column(items, key) for key in key_tuple)))
 
     # Group duplicate vectors so we compare unique objective tuples only.
     # ``dict.fromkeys`` preserves first-seen order and avoids redundant

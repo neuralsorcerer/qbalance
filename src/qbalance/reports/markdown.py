@@ -11,12 +11,9 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from qbalance.reports.common import (
-    aggregate,
-    failed_trials,
+    _report_tables,
     load_matrix,
     matrix_results,
-    sort_value,
-    strategy_key,
     write_report,
 )
 
@@ -71,33 +68,15 @@ def render_markdown(matrix_json: Path, out_dir: Path) -> Path:
 
 def _render_markdown_content(results: List[Dict[str, Any]], matrix_name: str) -> str:
     """Render validated matrix rows without reading or writing files."""
-    # group by backend -> strategy
-    grouped: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
-    for r in results:
-        b = r["backend"]
-        sk = strategy_key(r["strategy"])
-        grouped.setdefault(b, {}).setdefault(sk, []).append(r)
-
     lines = []
     lines.append("# qbalance report\n")
     lines.append(f"Matrix: {_code_span(matrix_name)}\n")
-    for backend, strat_map in grouped.items():
+    for backend, items in _report_tables(results):
         lines.append(f"## Backend: {_code_span(backend)}\n")
         lines.append(
             "| Strategy | mean depth | mean 2q ops | mean est error | mean compile time (s) | failed trials |"
         )
         lines.append("|---|---:|---:|---:|---:|---:|")
-        # sort by depth then 2q
-        items = []
-        for sk, rows in strat_map.items():
-            agg = aggregate(rows)
-            items.append((sk, agg, f"{failed_trials(rows)}/{len(rows)}"))
-        items.sort(
-            key=lambda t: (
-                sort_value(t[1].get("depth")),
-                sort_value(t[1].get("two_qubit_ops")),
-            )
-        )
         for sk, agg, failed in items:
             lines.append(
                 f"| {_code_span(_table_cell(sk))} | {agg['depth']:.4g} | {agg['two_qubit_ops']:.4g} | {agg['estimated_error']:.4g} | {agg['compile_time_s']:.4g} | {failed} |"

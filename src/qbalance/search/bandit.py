@@ -12,7 +12,7 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from qbalance.strategies import StrategySpec
+from qbalance.strategies import StrategySpec, _validate_strategy_spec
 from qbalance.utils import finite_float_or_none
 
 
@@ -24,6 +24,9 @@ def _featurize(spec: StrategySpec) -> np.ndarray:
     measurement twirling, M3, ZNE and cutting, and ``num_twirls`` when the
     strategy twirls (0 otherwise).
     """
+    if not isinstance(spec, StrategySpec):
+        raise ValueError("spec must be a StrategySpec")
+    spec = _validate_strategy_spec(spec)
     return np.asarray(
         [
             1.0,
@@ -105,7 +108,7 @@ class BanditSearcher:
             score: Its score.
 
         Raises:
-            ValueError: If ``score`` is not finite.
+            ValueError: If ``spec`` is invalid or ``score`` is not finite.
         """
         score_value = finite_float_or_none(score)
         if score_value is None:
@@ -152,6 +155,10 @@ class BanditSearcher:
         if len(self._y) < 2:
             return 1.0 / math.sqrt(_PRIOR_NOISE_VARIANCE)
         scores = np.asarray(self._y)
+        if np.all(scores >= 0) or np.all(scores <= 0):
+            # Nearby large scores can lose their dispersion when normalized
+            # around zero. Shifting same-sign scores preserves it without overflow.
+            scores = scores - scores[0]
         scale = float(np.max(np.abs(scores))) or 1.0
         relative_std = float(np.std(scores / scale, ddof=1))
         max_precision_sqrt = 1.0 / math.sqrt(_MIN_NOISE_VARIANCE)
@@ -232,26 +239,34 @@ class BanditSearcher:
             One of ``candidates``; ties go to the first.
 
         Raises:
-            ValueError: If ``candidates`` is empty.
+            ValueError: If ``candidates`` is empty or contains an invalid strategy.
         """
         if not candidates:
             raise ValueError("candidates must contain at least one strategy")
 
+        features = np.vstack([_featurize(candidate) for candidate in candidates])
         z = rng.standard_normal(self._feature_dim)
         # Scaling a very small score or precision alongside a much larger one
         # can round it to zero without invalidating the posterior or its ranks.
         with np.errstate(under="ignore"):
             w = self._draw_weights(z)
-            features = np.vstack([_featurize(c) for c in candidates])
-            # Shared feature contributions, including the intercept, cancel
-            # when comparing candidates. Remove them before scaling so a
-            # large common term cannot round different scores to a tie.
-            differences = features - features[0]
-            varying = np.any(differences != 0.0, axis=0)
-            if not np.any(varying):
-                return candidates[0]
-            weights = w[varying]
-            scale = float(np.max(np.abs(weights))) or 1.0
-            scores = differences[:, varying] @ (weights / scale)
-        best_idx = int(np.argmin(scores))
+
+        # Identical feature columns contribute the same amount to every score.
+        varying = np.any(features != features[0], axis=0)
+        if not np.any(varying):
+            return candidates[0]
+
+        # The features are integer-valued and each sampled weight has a
+        # power-of-two denominator. Compare the scores as integers with a
+        # common denominator so neither rounding nor overflow can change ranks.
+        ratios = [float(weight).as_integer_ratio() for weight in w[varying]]
+        scale = max(denominator for _, denominator in ratios)
+        weights = [
+            numerator * (scale // denominator) for numerator, denominator in ratios
+        ]
+        scores = [
+            sum(int(feature) * weight for feature, weight in zip(row, weights))
+            for row in features[:, varying]
+        ]
+        best_idx = min(range(len(scores)), key=scores.__getitem__)
         return candidates[best_idx]

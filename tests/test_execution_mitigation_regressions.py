@@ -1,6 +1,7 @@
 import json
 import sys
 from math import prod
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -171,6 +172,32 @@ def test_static_indexed_store_overwrites_only_the_addressed_measurement():
         fold_global(circuit, 3)
 
 
+@pytest.mark.parametrize("final_measurement", [False, True])
+def test_parity_resolves_a_branch_controlled_by_initial_classical_memory(
+    final_measurement,
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(1, 3)
+    circuit.x(0)
+    with circuit.if_test((circuit.clbits[0], 0)) as otherwise:
+        circuit.store(circuit.clbits[1], True)
+    with otherwise:
+        circuit.measure(0, 1)
+    if final_measurement:
+        circuit.measure(0, 2)
+
+    result = run_ensemble(aer.AerSimulator(), [circuit], {}, shots=8, seed=0)
+
+    assert result.counts == ({"110": 8} if final_measurement else {"010": 8})
+    assert result.parity_error is None
+    assert result.parity_clbits == ((2,) if final_measurement else ())
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == (
+        -1.0 if final_measurement else 1.0
+    )
+
+
 @pytest.mark.parametrize(
     "expression, expected", [("literal", "111"), ("nested", "011")]
 )
@@ -283,6 +310,590 @@ def test_mthree_calibrates_on_a_native_basis_without_x(backend_kind):
     assert backend.options.noise_model is noise_model
 
 
+def test_mthree_calibrates_on_the_measured_qubits_native_basis():
+    pytest.importorskip("mthree")
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Gate, Measure, Parameter
+    from qiskit.circuit.library import RZGate, SXGate, XGate
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, ReadoutError
+
+    target = Target(num_qubits=2)
+    target.add_instruction(XGate(), {(0,): None})
+    target.add_instruction(SXGate(), {(1,): None})
+    target.add_instruction(RZGate(Parameter("angle")), {(0,): None, (1,): None})
+    target.add_instruction(Measure(), {(0,): None, (1,): None})
+
+    class SparseSimulator(aer.AerSimulator):
+        @property
+        def target(self):
+            return target
+
+        def run(self, circuits, **kwargs):
+            for circuit in circuits if isinstance(circuits, list) else [circuits]:
+                for entry in circuit.data:
+                    gate = entry.operation
+                    if isinstance(gate, Gate):
+                        qubits = tuple(
+                            circuit.find_bit(bit).index for bit in entry.qubits
+                        )
+                        if not target.instruction_supported(
+                            operation_name=gate.name,
+                            qargs=qubits,
+                            parameters=gate.params,
+                        ):
+                            raise ValueError(
+                                f"unsupported calibration {gate.name} on {qubits}"
+                            )
+            return super().run(circuits, **kwargs)
+
+    backend = SparseSimulator()
+    noise_model = NoiseModel(basis_gates=["x", "sx", "rz"])
+    noise_model.add_readout_error(ReadoutError([[0.7, 0.3], [0.3, 0.7]]), [1])
+    backend.set_options(noise_model=noise_model)
+    assert "x" in backend.configuration().basis_gates
+    circuit = QuantumCircuit(2, 1)
+    circuit.sx(1)
+    circuit.sx(1)
+    circuit.measure(1, 0)
+
+    result = run_ensemble(backend, [circuit], {}, shots=30_000, seed=2, mthree=True)
+
+    assert result.counts["1"] / 30_000 == pytest.approx(0.7, abs=0.03)
+    assert result.mthree_error is None
+    assert result.mthree_probs["1"] > 0.97
+
+
+@pytest.mark.parametrize(
+    ("native_name", "conflicting_x"),
+    [
+        pytest.param("drive_x", False, id="drive_x_only"),
+        pytest.param("drive_x", True, id="drive_x_with_conflict"),
+        pytest.param("rx_pi", False, id="rx_pi"),
+        pytest.param("rx_pi_2", False, id="rx_pi_2"),
+    ],
+)
+def test_mthree_calibrates_with_the_target_registration_for_x(
+    native_name, conflicting_x
+):
+    from math import pi
+
+    pytest.importorskip("mthree")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import HGate, RXGate, SXGate, XGate
+    from qiskit.providers.basic_provider import BasicSimulator
+    from qiskit.transpiler import Target
+
+    from qbalance import StrategySpec
+    from qbalance.transpile.pipeline import compile_ensemble
+
+    physical_qubit = 0 if native_name == "drive_x" else 1
+    qubits = (physical_qubit,)
+    target = Target(num_qubits=physical_qubit + 1)
+    target.add_instruction(HGate(), {qubits: None})
+    if native_name == "drive_x":
+        if conflicting_x:
+            target.add_instruction(SXGate(), {qubits: None}, name="x")
+        target.add_instruction(XGate(), {qubits: None}, name=native_name)
+    else:
+        target.add_instruction(XGate(), {(0,): None})
+        native_angle = pi if native_name == "rx_pi" else pi / 2
+        target.add_instruction(RXGate(native_angle), {qubits: None}, name=native_name)
+    target.add_instruction(Measure(), {(i,): None for i in range(target.num_qubits)})
+    simulator = BasicSimulator()
+    submitted_gates = []
+
+    class TargetDispatchSimulator(BasicSimulator):
+        def configuration(self):
+            return SimpleNamespace(
+                num_qubits=target.num_qubits, max_shots=10_000, simulator=True
+            )
+
+        def run(self, run_input, *, shots, seed_simulator=None, **options):
+            physical = []
+            for circuit in run_input if isinstance(run_input, list) else [run_input]:
+                dispatched = circuit.copy_empty_like()
+                for entry in circuit.data:
+                    name = entry.operation.name
+                    physical_qubits = tuple(
+                        circuit.find_bit(bit).index for bit in entry.qubits
+                    )
+                    if name == "barrier":
+                        operation = entry.operation
+                    else:
+                        if not self.target.instruction_supported(
+                            operation_name=name, qargs=physical_qubits
+                        ) or not self.target.instruction_supported(
+                            operation_name=name,
+                            qargs=physical_qubits,
+                            parameters=entry.operation.params,
+                        ):
+                            raise ValueError(
+                                f"Unsupported {name!r} on {physical_qubits}"
+                            )
+                        operation = self.target.operation_from_name(name)
+                    if name not in {"barrier", "measure"}:
+                        submitted_gates.append((name, physical_qubits))
+                    dispatched.append(operation, entry.qubits, entry.clbits)
+                physical.append(dispatched)
+            return simulator.run(physical, shots=shots, seed_simulator=seed_simulator)
+
+    backend = TargetDispatchSimulator(target=target)
+    circuit = QuantumCircuit(target.num_qubits, 1)
+    circuit.h(physical_qubit)
+    circuit.measure(physical_qubit, 0)
+    instances, metrics = compile_ensemble(
+        circuit, backend, StrategySpec(optimization_level=0, mthree=True)
+    )
+    shots = 256
+    result = run_ensemble(backend, instances, metrics, shots=shots, seed=7, mthree=True)
+
+    assert set(result.counts) == {"0", "1"}
+    assert sum(result.counts.values()) == shots
+    assert result.mthree_error is None
+    # On an ideal channel, a calibration using X leaves the observed distribution intact.
+    assert result.mthree_probs == pytest.approx(
+        {outcome: count / shots for outcome, count in result.counts.items()}
+    )
+    pulse_count = 2 if native_name == "rx_pi_2" else 1
+    assert submitted_gates == [("h", qubits)] + [(native_name, qubits)] * pulse_count
+
+
+def test_aer_executes_and_mthree_calibrates_a_fixed_rotation_alias(monkeypatch):
+    from math import pi
+
+    pytest.importorskip("mthree")
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import RXGate
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, ReadoutError
+
+    from qbalance.execution.runner import run_counts
+    from qbalance.transpile._target_operations import make_target_alias_gate
+
+    pulse = RXGate(pi)
+    target = Target(num_qubits=1)
+    target.add_instruction(pulse, {(0,): None}, name="rx_pi")
+    target.add_instruction(Measure(), {(0,): None})
+    noise = NoiseModel(basis_gates=["rx"])
+    noise.add_all_qubit_readout_error(ReadoutError([[0.93, 0.07], [0.2, 0.8]]))
+    backend = aer.AerSimulator(target=target, noise_model=noise, max_parallel_threads=1)
+    run = aer.AerSimulator.run
+    submitted_gates = []
+
+    def record_run(self, run_input, **kwargs):
+        if self is backend:
+            circuits = run_input if isinstance(run_input, list) else [run_input]
+            submitted_gates.extend(
+                entry.operation.name
+                for instance in circuits
+                for entry in instance.data
+                if entry.operation.name not in {"barrier", "measure"}
+            )
+        return run(self, run_input, **kwargs)
+
+    monkeypatch.setattr(aer.AerSimulator, "run", record_run)
+    circuit = QuantumCircuit(1, 1)
+    circuit.append(make_target_alias_gate("rx_pi", pulse), [0])
+    circuit.measure(0, 0)
+    original = circuit.copy()
+
+    shots, seed = 4_000, 21
+    counts = run_counts(backend, circuit, shots=shots, seed_simulator=seed)
+    result = run_ensemble(backend, [circuit], {}, shots=shots, seed=seed, mthree=True)
+
+    assert counts["1"] / shots == pytest.approx(0.8, abs=0.04)
+    assert result.counts == counts
+    assert result.mthree_error is None
+    assert result.mthree_probs["1"] > 0.98
+    assert submitted_gates == ["rx", "rx", "rx"]
+    assert circuit == original
+    assert circuit.count_ops() == {"rx_pi": 1, "measure": 1}
+    assert set(backend.target.operation_names) == {"rx_pi", "measure"}
+
+
+@pytest.mark.parametrize(("label", "outcome"), [(None, "0"), ("caller_label", "1")])
+@pytest.mark.parametrize("native_name", ["rx_pi", "drive_x", "precise_u"])
+def test_aer_readout_pulse_alias_retains_its_noise_binding(native_name, label, outcome):
+    from math import pi
+
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import RXGate, UGate, XGate
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, pauli_error
+
+    from qbalance.execution.runner import run_counts
+    from qbalance.transpile._target_operations import make_target_alias_gate
+
+    pulse = {
+        "rx_pi": RXGate(pi),
+        "drive_x": XGate(),
+        "precise_u": UGate(pi, -pi / 2, pi / 2),
+    }[native_name]
+    target = Target(num_qubits=2)
+    target.add_instruction(pulse, {(1,): None}, name=native_name)
+    target.add_instruction(Measure(), {(1,): None})
+    noise = NoiseModel(basis_gates=[pulse.name])
+    noise.add_quantum_error(pauli_error([("X", 1.0)]), native_name, [1])
+    backend = aer.AerSimulator(target=target, noise_model=noise, max_parallel_threads=1)
+    circuit = QuantumCircuit(2, 1)
+    alias = make_target_alias_gate(native_name, pulse)
+    alias.label = label
+    circuit.append(alias, [1])
+    circuit.measure(1, 0)
+    original = circuit.copy()
+
+    assert run_counts(backend, circuit, shots=8, seed_simulator=0) == {outcome: 8}
+    assert circuit == original
+    assert circuit.data[0].operation.name == native_name
+    assert circuit.data[0].operation.label == label
+
+
+def test_aer_dispatches_a_swap_alias_with_its_ordered_noise_binding():
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import SwapGate, XGate
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, pauli_error
+
+    from qbalance.execution.runner import run_counts
+    from qbalance.mitigation import fold_global_for_backend
+    from qbalance.transpile._target_operations import make_target_alias_gate
+
+    gate = SwapGate()
+    target = Target(num_qubits=2)
+    target.add_instruction(gate, {(1, 0): None}, name="routed_swap")
+    target.add_instruction(XGate(), {(0,): None})
+    target.add_instruction(Measure(), {(0,): None, (1,): None})
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.append(make_target_alias_gate("routed_swap", gate), [1, 0])
+    circuit.measure(range(2), range(2))
+    original = circuit.copy()
+
+    for noise_qubits, expected in [([1, 0], "00"), ([0, 1], "10")]:
+        noise = NoiseModel(basis_gates=["x", "swap"])
+        noise.add_quantum_error(pauli_error([("IX", 1.0)]), "routed_swap", noise_qubits)
+        backend = aer.AerSimulator(
+            target=target, noise_model=noise, max_parallel_threads=1
+        )
+        assert run_counts(backend, circuit, shots=8, seed_simulator=0) == {expected: 8}
+
+    assert circuit == original
+    assert circuit.data[1].operation.name == "routed_swap"
+
+    folded = fold_global_for_backend(circuit, SimpleNamespace(target=target), 3)
+    swaps = [
+        (
+            entry.operation.name,
+            tuple(folded.find_bit(bit).index for bit in entry.qubits),
+        )
+        for entry in folded.data
+        if entry.operation.num_qubits == 2
+    ]
+    assert swaps == [("routed_swap", (1, 0))] * 3
+
+
+@pytest.mark.parametrize(
+    ("control_state", "clean", "noisy"), [(0, "01", "00"), (1, "11", "10")]
+)
+def test_aer_dispatches_a_cx_alias_with_its_ordered_noise_binding(
+    control_state, clean, noisy
+):
+    from io import BytesIO
+
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit, qpy
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import CXGate, XGate
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, pauli_error
+
+    from qbalance.execution.runner import run_counts
+    from qbalance.mitigation import fold_global_for_backend
+    from qbalance.transpile._target_operations import make_target_alias_gate
+
+    gate = CXGate(ctrl_state=control_state)
+    target = Target(num_qubits=2)
+    target.add_instruction(gate, {(1, 0): None}, name="bridge_cx")
+    target.add_instruction(XGate(), {(1,): None})
+    target.add_instruction(Measure(), {(0,): None, (1,): None})
+    circuit = QuantumCircuit(2, 2)
+    if control_state:
+        circuit.x(1)
+    circuit.append(make_target_alias_gate("bridge_cx", gate), [1, 0])
+    circuit.measure(range(2), range(2))
+    original = circuit.copy()
+
+    for noise_qubits, expected in [([1, 0], noisy), ([0, 1], clean), (None, noisy)]:
+        noise = NoiseModel(basis_gates=["x", "cx"])
+        error = pauli_error([("XI", 1.0)])
+        if noise_qubits is None:
+            noise.add_all_qubit_quantum_error(error, "bridge_cx")
+        else:
+            noise.add_quantum_error(error, "bridge_cx", noise_qubits)
+        backend = aer.AerSimulator(
+            target=target,
+            noise_model=noise,
+            method="stabilizer",
+            max_parallel_threads=1,
+        )
+        assert run_counts(backend, circuit, shots=8, seed_simulator=0) == {expected: 8}
+
+    assert circuit == original
+    folded = fold_global_for_backend(circuit, SimpleNamespace(target=target), 3)
+    entanglers = [entry for entry in folded.data if entry.operation.num_qubits == 2]
+    assert [entry.operation.name for entry in entanglers] == ["bridge_cx"] * 3
+    assert all(
+        entry.qubits == (folded.qubits[1], folded.qubits[0]) for entry in entanglers
+    )
+
+    labelled = QuantumCircuit(2)
+    labelled.append(
+        make_target_alias_gate(
+            "bridge_cx", CXGate(label="author", ctrl_state=control_state)
+        ),
+        [1, 0],
+    )
+    with BytesIO() as stream:
+        qpy.dump(labelled, stream)
+        stream.seek(0)
+        (restored,) = qpy.load(stream)
+    (entry,) = restored.data
+    assert entry.operation.name == "bridge_cx"
+    assert entry.operation.label == "author"
+    assert entry.qubits == (restored.qubits[1], restored.qubits[0])
+    assert entry.operation.definition.data[0].operation.ctrl_state == control_state
+
+
+def test_aer_dispatches_a_native_u_alias_inside_a_loop_with_its_noise_binding():
+    from math import pi
+
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import ForLoopOp, Measure, Parameter
+    from qiskit.circuit.library import RZGate, UGate
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, pauli_error
+
+    from qbalance.execution.runner import run_counts
+    from qbalance.transpile._target_operations import make_target_alias_gate
+
+    target = Target(num_qubits=2)
+    pulse = UGate(pi, -pi / 2, pi / 2)
+    target.add_instruction(pulse, {(1,): None}, name="drive_u")
+    target.add_instruction(RZGate(Parameter("angle")), {(1,): None})
+    target.add_instruction(Measure(), {(1,): None})
+    target.add_instruction(ForLoopOp, name="for_loop")
+    iteration = Parameter("iteration")
+    body = QuantumCircuit(1, 1, global_phase=0.13)
+    body.append(make_target_alias_gate("drive_u", pulse), [0])
+    body.rz(iteration / 4, 0)
+    body.measure(0, 0)
+    circuit = QuantumCircuit(2, 2, global_phase=0.37)
+    circuit.append(
+        ForLoopOp(range(1, 2), iteration, body, label="calibrated_loop"), [1], [1]
+    )
+    original = circuit.copy()
+    clean = aer.AerSimulator(target=target, max_parallel_threads=1)
+    noise = NoiseModel(basis_gates=["u", "rz"])
+    noise.add_quantum_error(pauli_error([("X", 1.0)]), "drive_u", [1])
+    noisy = aer.AerSimulator(target=target, noise_model=noise, max_parallel_threads=1)
+
+    assert run_counts(clean, circuit, shots=8, seed_simulator=3) == {"10": 8}
+    assert run_counts(noisy, circuit, shots=8, seed_simulator=3) == {"00": 8}
+
+    assert circuit == original
+    (loop,) = circuit.data
+    assert loop.operation.params[:2] == [range(1, 2), iteration]
+    assert loop.qubits == (circuit.qubits[1],)
+    assert loop.clbits == (circuit.clbits[1],)
+    (original_body,) = loop.operation.blocks
+    assert list(original_body.parameters) == [iteration]
+    assert original_body.data[0].operation.name == "drive_u"
+    assert original_body.data[0].operation.label is None
+    assert original_body.data[-1].clbits == (original_body.clbits[0],)
+
+
+def test_aer_preserves_a_switch_label_when_dispatching_a_native_alias(monkeypatch):
+    from math import pi
+
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure, SwitchCaseOp
+    from qiskit.circuit.controlflow import CASE_DEFAULT
+    from qiskit.circuit.library import UGate
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, pauli_error
+
+    from qbalance.execution.runner import run_counts
+    from qbalance.transpile._target_operations import make_target_alias_gate
+
+    pulse = UGate(pi, -pi / 2, pi / 2)
+    target = Target(num_qubits=2)
+    target.add_instruction(pulse, {(1,): None}, name="drive_u")
+    target.add_instruction(Measure(), {(1,): None})
+    target.add_instruction(SwitchCaseOp, name="switch_case")
+    clean = aer.AerSimulator(target=target, max_parallel_threads=1)
+    noise = NoiseModel(basis_gates=["u"])
+    noise.add_quantum_error(pauli_error([("X", 1.0)]), "drive_u", [1])
+    noisy = aer.AerSimulator(target=target, noise_model=noise, max_parallel_threads=1)
+    submitted = []
+    run = aer.AerSimulator.run
+
+    def record_run(self, run_input, **kwargs):
+        if self is noisy:
+            submitted.extend(run_input if isinstance(run_input, list) else [run_input])
+        return run(self, run_input, **kwargs)
+
+    monkeypatch.setattr(aer.AerSimulator, "run", record_run)
+    measured = QuantumCircuit(1, 2, global_phase=0.13, metadata={"selected": True})
+    measured.append(make_target_alias_gate("drive_u", pulse), [0])
+    measured.measure(0, 1)
+    otherwise = QuantumCircuit(1, 2, global_phase=0.19, metadata={"selected": False})
+    otherwise.measure(0, 1)
+    circuit = QuantumCircuit(2, 3, global_phase=0.37, metadata={"source": "readout"})
+    circuit.append(
+        SwitchCaseOp(
+            circuit.clbits[1],
+            [((0, 1), measured), (CASE_DEFAULT, otherwise)],
+            label="readout_switch",
+        ),
+        [1],
+        [1, 2],
+    )
+    original = circuit.copy()
+
+    assert run_counts(clean, circuit, shots=8, seed_simulator=3) == {"100": 8}
+    assert run_counts(noisy, circuit, shots=8, seed_simulator=3) == {"000": 8}
+
+    (program,) = submitted
+    (entry,) = program.data
+    assert isinstance(entry.operation, SwitchCaseOp)
+    assert entry.operation.label == "readout_switch"
+    assert entry.operation.target == program.clbits[1]
+    assert entry.qubits == (program.qubits[1],)
+    assert entry.clbits == (program.clbits[1], program.clbits[2])
+    (values, body), (remaining, default) = entry.operation.cases_specifier()
+    assert values == (0, 1)
+    assert remaining == (CASE_DEFAULT,)
+    assert body.metadata == measured.metadata
+    assert body.global_phase == measured.global_phase
+    assert body.data[0].operation.name == "u"
+    assert body.data[0].operation.label == "drive_u"
+    assert body.data[-1].clbits == (body.clbits[1],)
+    assert default == otherwise
+    assert default.metadata == otherwise.metadata
+    assert program.metadata == circuit.metadata
+    assert program.global_phase == circuit.global_phase
+    assert circuit == original
+    assert circuit.data[0].operation.label == "readout_switch"
+    assert circuit.data[0].operation.blocks[0].data[0].operation.name == "drive_u"
+
+
+@pytest.mark.parametrize(
+    ("native_name", "pulses", "sign"),
+    [
+        pytest.param("rx_pi", 1, 1, id="alias-full"),
+        pytest.param("rx_pi_2", 2, 1, id="alias-half"),
+        pytest.param("rx", 1, 1, id="canonical-positive-full"),
+        pytest.param("rx", 1, -1, id="canonical-negative-full"),
+        pytest.param("rx", 2, 1, id="canonical-positive-half"),
+        pytest.param("rx", 2, -1, id="canonical-negative-half"),
+    ],
+)
+def test_aer_applies_the_logical_x_noise_label_once_after_fixed_rx_synthesis(
+    native_name, pulses, sign
+):
+    from math import pi
+
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import RXGate, XGate
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, pauli_error
+
+    from qbalance import StrategySpec
+    from qbalance.execution.runner import run_counts
+    from qbalance.transpile.pipeline import compile_ensemble
+
+    angle = sign * pi / pulses
+    target = Target(num_qubits=2)
+    target.add_instruction(XGate(), {(0,): None})
+    target.add_instruction(RXGate(angle), {(1,): None}, name=native_name)
+    target.add_instruction(Measure(), {(0,): None, (1,): None})
+    noise = NoiseModel(basis_gates=["x", "rx"])
+    noise.add_quantum_error(pauli_error([("X", 1.0)]), "caller_pulse", [1])
+    backend = aer.AerSimulator(target=target, noise_model=noise, max_parallel_threads=1)
+    circuit = QuantumCircuit(2, 1)
+    circuit.append(XGate(label="caller_pulse"), [1])
+    circuit.measure(1, 0)
+
+    (compiled,), _ = compile_ensemble(
+        circuit, backend, StrategySpec(optimization_level=0, layout_method="trivial")
+    )
+
+    expected = [(native_name, [angle], None)] * (pulses - 1) + [
+        (native_name, [angle], "caller_pulse"),
+        ("measure", [], None),
+    ]
+    submitted = [
+        (entry.operation.name, entry.operation.params, entry.operation.label)
+        for entry in compiled.data
+    ]
+    assert submitted == expected
+    assert run_counts(backend, compiled, shots=8, seed_simulator=0) == {"0": 8}
+
+
+@pytest.mark.parametrize(("labeled_pulse", "outcome"), [(0, "0"), (1, "1")])
+def test_aer_preserves_a_label_on_native_rx_halves_at_optimization_level_three(
+    labeled_pulse, outcome
+):
+    from math import pi
+
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import RXGate
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, pauli_error
+
+    from qbalance import StrategySpec
+    from qbalance.execution.runner import run_counts
+    from qbalance.transpile.pipeline import compile_ensemble
+
+    target = Target(num_qubits=1)
+    target.add_instruction(RXGate(pi / 2), {(0,): None})
+    target.add_instruction(Measure(), {(0,): None})
+    noise = NoiseModel(basis_gates=["rx"])
+    noise.add_quantum_error(pauli_error([("Z", 1.0)]), "caller_pulse", [0])
+    backend = aer.AerSimulator(target=target, noise_model=noise, max_parallel_threads=1)
+    circuit = QuantumCircuit(1, 1)
+    labels = [None, None]
+    labels[labeled_pulse] = "caller_pulse"
+    for label in labels:
+        circuit.append(RXGate(pi / 2, label=label), [0])
+    circuit.measure(0, 0)
+
+    (compiled,), _ = compile_ensemble(
+        circuit, backend, StrategySpec(optimization_level=3, layout_method="trivial")
+    )
+
+    assert [
+        (entry.operation.name, entry.operation.params, entry.operation.label)
+        for entry in compiled.data
+    ] == [("rx", [pi / 2], label) for label in labels] + [("measure", [], None)]
+    assert run_counts(backend, compiled, shots=8, seed_simulator=0) == {outcome: 8}
+
+
 def test_mthree_rejects_mixed_physical_readout_maps():
     aer = pytest.importorskip("qiskit_aer")
     from qiskit import QuantumCircuit
@@ -305,6 +916,84 @@ def test_mthree_rejects_mixed_physical_readout_maps():
     assert result.counts == {"1": 8}
     assert result.mthree_probs is None
     assert "same readout layout" in result.mthree_error
+
+
+@pytest.mark.parametrize(("second_width", "second_slot"), [(2, 1), (3, 0)])
+@pytest.mark.parametrize("shots", [1, 8])
+def test_ensemble_validates_the_classical_slots_of_sampled_instances(
+    second_width, second_slot, shots, monkeypatch
+):
+    from qiskit import QuantumCircuit
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    first = QuantumCircuit(1, 2)
+    first.x(0)
+    first.measure(0, 0)
+    second = QuantumCircuit(1, second_width)
+    second.x(0)
+    second.measure(0, second_slot)
+    metrics = {"measurement_flip_maps": [{}, {}]}
+
+    backend = BasicSimulator()
+    execute = backend.run
+    submitted = []
+
+    def track_run(circuit, **kwargs):
+        submitted.append(circuit)
+        return execute(circuit, **kwargs)
+
+    monkeypatch.setattr(backend, "run", track_run)
+    if shots == 1:
+        result = run_ensemble(backend, [first, second], metrics, shots=shots, seed=0)
+        assert submitted == [first]
+        assert result.counts == {"01": 1}
+        assert result.parity_clbits == (0,)
+    else:
+        with pytest.raises(ValueError, match="same classical measurement slots"):
+            run_ensemble(backend, [first, second], metrics, shots=shots, seed=0)
+        assert submitted == []
+
+
+@pytest.mark.parametrize("split_first", [False, True])
+@pytest.mark.parametrize("mthree", [False, True])
+def test_ensemble_keeps_one_count_key_for_different_register_formats(
+    split_first, mthree
+):
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    flat = QuantumCircuit(1, 2)
+    split = QuantumCircuit(
+        QuantumRegister(1), ClassicalRegister(1, "a"), ClassicalRegister(1, "b")
+    )
+    for circuit in (flat, split):
+        circuit.x(0)
+        circuit.measure(0, 0)
+    instances = [split, flat] if split_first else [flat, split]
+    key = "0 1" if split_first else "01"
+
+    if mthree:
+        pytest.importorskip("mthree")
+        aer = pytest.importorskip("qiskit_aer")
+        backend = aer.AerSimulator()
+    else:
+        backend = BasicSimulator()
+    result = run_ensemble(
+        backend,
+        instances,
+        {"measurement_flip_maps": [{}, {}]},
+        shots=16,
+        seed=0,
+        mthree=mthree,
+        zne_factors=(1, 3),
+    )
+
+    assert result.counts == {key: 16}
+    assert result.zne_error is None
+    assert result.zne_probs == {key: 1.0}
+    assert result.mthree_error is None
+    if mthree:
+        assert result.mthree_probs == {key: 1.0}
 
 
 def test_workload_parity_ignores_stored_nonmeasurement_bits(tmp_path):
@@ -352,6 +1041,7 @@ def test_measured_output_slots_follow_control_flow_bit_mapping():
     result = run_ensemble(aer.AerSimulator(), [circuit], {}, shots=8, seed=0)
     assert result.counts == {"101": 8}
     assert result.parity_clbits == (1, 2)
+    assert result.parity_error is None
     assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == -1.0
 
 
@@ -406,6 +1096,259 @@ def test_zero_trip_loop_cannot_measure_or_overwrite_readout_slots():
         run_counts(object(), unmeasured, shots=4)
 
 
+@pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
+def test_loop_jump_excludes_unreachable_measurement_from_parity_and_m3(jump):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    from qbalance.utils import measurement_mitigation_layout
+
+    circuit = QuantumCircuit(1, 2)
+    circuit.store(circuit.clbits[1], True)
+    with circuit.for_loop(range(2)):
+        getattr(circuit, jump)()
+        circuit.measure(0, 1)
+    circuit.measure(0, 0)
+
+    result = run_ensemble(aer.AerSimulator(), [circuit], {}, shots=8, seed=0)
+
+    assert result.counts == {"10": 8}
+    assert result.parity_clbits == (0,)
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == 1.0
+    assert measurement_mitigation_layout(circuit) == ([0], [0])
+
+
+@pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
+def test_loop_jump_keeps_reachable_measurement_before_an_unreachable_store(jump):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(1, 2)
+    circuit.x(0)
+    with circuit.for_loop(range(2)):
+        circuit.measure(0, 0)
+        getattr(circuit, jump)()
+        circuit.store(circuit.clbits[0], False)
+
+    result = run_ensemble(aer.AerSimulator(), [circuit], {}, shots=8, seed=0)
+
+    assert result.counts == {"01": 8}
+    assert result.parity_clbits == (0,)
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == -1.0
+
+
+@pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
+def test_loop_store_before_jump_removes_an_overwritten_readout(jump):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.measure(0, 0)
+    with circuit.for_loop(range(2)):
+        circuit.barrier(0)
+        circuit.store(circuit.clbits[0], True)
+        getattr(circuit, jump)()
+    circuit.measure(1, 1)
+
+    result = run_ensemble(aer.AerSimulator(), [circuit], {}, shots=8, seed=0)
+
+    assert result.counts == {"01": 8}
+    assert result.parity_clbits == (1,)
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == 1.0
+
+
+@pytest.mark.parametrize("store_before_break", [False, True])
+def test_parity_tracks_the_readout_on_each_loop_exit_path(store_before_break):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(2, 3)
+    overwritten, condition, measured = circuit.clbits
+    circuit.measure(0, overwritten)
+    with circuit.for_loop(range(2)):
+        circuit.barrier(0)
+        with circuit.if_test((condition, 0)):
+            if store_before_break:
+                circuit.store(overwritten, True)
+            circuit.break_loop()
+        circuit.store(overwritten, True)
+    circuit.measure(1, measured)
+
+    result = run_ensemble(aer.AerSimulator(), [circuit], {}, shots=8, seed=0)
+
+    assert result.counts == ({"001": 8} if store_before_break else {"000": 8})
+    assert result.parity_clbits == ((2,) if store_before_break else (0, 2))
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == 1.0
+
+
+def test_exhaustive_loop_jumps_skip_a_measurement_after_the_branches():
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    from qbalance.utils import measurement_mitigation_layout
+
+    circuit = QuantumCircuit(1, 2)
+    circuit.store(circuit.clbits[1], True)
+    with circuit.for_loop(range(2)):
+        with circuit.if_test((circuit.clbits[1], 0)) as otherwise:
+            circuit.break_loop()
+        with otherwise:
+            circuit.continue_loop()
+        circuit.measure(0, 1)
+    circuit.measure(0, 0)
+
+    result = run_ensemble(aer.AerSimulator(), [circuit], {}, shots=8, seed=0)
+
+    assert result.counts == {"10": 8}
+    assert result.parity_clbits == (0,)
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == 1.0
+    assert measurement_mitigation_layout(circuit) == ([0], [0])
+
+
+@pytest.mark.parametrize("control", ["if", "else", "while"])
+def test_literal_condition_excludes_an_overwritten_readout(control):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.measure(0, 0)
+    if control == "if":
+        with circuit.if_test(expr.lift(True)):
+            circuit.store(circuit.clbits[0], True)
+    elif control == "else":
+        with circuit.if_test(expr.lift(False)) as otherwise:
+            circuit.barrier(0)
+        with otherwise:
+            circuit.store(circuit.clbits[0], True)
+    else:
+        with circuit.while_loop(expr.lift(True)):
+            circuit.barrier(0)
+            circuit.store(circuit.clbits[0], True)
+            circuit.break_loop()
+    circuit.measure(1, 1)
+
+    result = run_ensemble(aer.AerSimulator(), [circuit], {}, shots=8, seed=0)
+
+    assert result.counts == {"01": 8}
+    assert result.parity_clbits == (1,)
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == 1.0
+
+
+@pytest.mark.parametrize("overwrite_before_break", [False, True])
+def test_literal_true_while_outputs_only_survive_through_break(overwrite_before_break):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    circuit = QuantumCircuit(2, 3)
+    loop_readout, condition, readout = circuit.clbits
+    with circuit.while_loop(expr.lift(True)):
+        with circuit.if_test((condition, 1)):
+            if overwrite_before_break:
+                circuit.store(loop_readout, True)
+            circuit.break_loop()
+        circuit.x(0)
+        circuit.measure(0, loop_readout)
+        circuit.store(condition, True)
+    circuit.measure(1, readout)
+
+    result = run_ensemble(aer.AerSimulator(), [circuit], {}, shots=8, seed=0)
+
+    assert result.counts == {"011": 8}
+    assert result.parity_clbits == ((2,) if overwrite_before_break else (0, 2))
+
+
+@pytest.mark.parametrize("control", ["if", "while"])
+def test_false_literal_condition_cannot_measure_a_readout_slot(control):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    from qbalance.utils import measurement_mitigation_layout
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.measure(0, 0)
+    circuit.store(circuit.clbits[1], True)
+    branch = circuit.if_test if control == "if" else circuit.while_loop
+    with branch(expr.lift(False)):
+        circuit.measure(1, 1)
+
+    result = run_ensemble(aer.AerSimulator(), [circuit], {}, shots=8, seed=0)
+
+    assert result.counts == {"10": 8}
+    assert result.parity_clbits == (0,)
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == 1.0
+    assert measurement_mitigation_layout(circuit) == ([0], [0])
+
+
+@pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
+@pytest.mark.parametrize("store", ["feedback", "overwrite"])
+def test_mthree_ignores_unreachable_store_after_loop_jump(jump, store):
+    from qiskit import QuantumCircuit
+
+    from qbalance.utils import measurement_mitigation_layout
+
+    circuit = QuantumCircuit(1, 2)
+    measured, extra = circuit.clbits
+    circuit.measure(0, measured)
+    with circuit.for_loop(range(2)):
+        getattr(circuit, jump)()
+        if store == "feedback":
+            circuit.store(extra, measured)
+        else:
+            circuit.store(measured, False)
+
+    assert measurement_mitigation_layout(circuit) == ([0], [0])
+
+
+@pytest.mark.parametrize("store", ["feedback", "overwrite"])
+def test_mthree_ignores_store_after_exhaustive_loop_jumps(store):
+    from qiskit import QuantumCircuit
+
+    from qbalance.utils import measurement_mitigation_layout
+
+    circuit = QuantumCircuit(1, 3)
+    measured, condition, extra = circuit.clbits
+    circuit.measure(0, measured)
+    with circuit.for_loop(range(2)):
+        with circuit.if_test((condition, 0)) as otherwise:
+            circuit.break_loop()
+        with otherwise:
+            circuit.continue_loop()
+        if store == "feedback":
+            circuit.store(extra, measured)
+        else:
+            circuit.store(measured, False)
+
+    assert measurement_mitigation_layout(circuit) == ([0], [0])
+
+
+def test_mthree_allows_read_after_a_definite_loop_store_and_fresh_measurement():
+    pytest.importorskip("mthree")
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(1, 2)
+    measured, extra = circuit.clbits
+    circuit.x(0)
+    circuit.measure(0, measured)
+    with circuit.for_loop(range(2)):
+        circuit.barrier(0)
+        circuit.store(measured, False)
+        circuit.store(extra, measured)
+        circuit.break_loop()
+    circuit.measure(0, measured)
+
+    result = run_ensemble(
+        aer.AerSimulator(), [circuit], {}, shots=8, seed=0, mthree=True
+    )
+
+    assert result.counts == {"01": 8}
+    assert result.mthree_error is None
+    assert result.mthree_probs == {"01": 1.0}
+
+
 @pytest.mark.parametrize("iterations", [0, 1])
 def test_loop_after_measurement_only_blocks_mitigation_if_reachable(iterations):
     aer = pytest.importorskip("qiskit_aer")
@@ -452,6 +1395,198 @@ def test_optional_control_flow_store_preserves_possible_readout():
     assert measured_output_clbits(circuit) == (0, 2)
 
 
+def _measurement_or_store_circuit(*, aer_store=False):
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.h(0)
+    circuit.measure(0, 0)
+    circuit.x(1)
+    with circuit.if_test((circuit.clbits[0], 1)) as otherwise:
+        circuit.measure(1, 1)
+    with otherwise:
+        if aer_store:
+            _append_aer_store(circuit, 1, 1, True)
+        else:
+            circuit.store(circuit.clbits[1], True)
+    # Both arms leave 1 in slot 1 and the final store hides the selector.
+    circuit.store(circuit.clbits[0], False)
+    return circuit
+
+
+def _append_aer_store(circuit, qubit, clbit, value):
+    from qiskit.circuit import Store
+    from qiskit.circuit.classical import expr
+    from qiskit_aer.library.control_flow_instructions import AerStore
+
+    bit = circuit.clbits[clbit]
+    operation = Store(expr.lift(bit), expr.lift(value))
+    if qubit is None:
+        circuit.append(AerStore(0, 0, operation), [], [])
+    else:
+        circuit.append(AerStore(1, 1, operation), [qubit], [bit])
+
+
+def test_aer_store_overwrite_removes_the_measurement_slot():
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    from qbalance.utils import measured_output_clbits
+
+    circuit = QuantumCircuit(1, 1)
+    circuit.measure(0, 0)
+    _append_aer_store(circuit, None, 0, True)
+
+    result = run_ensemble(
+        aer.AerSimulator(),
+        [circuit],
+        {},
+        shots=8,
+        seed=0,
+        mthree=True,
+        zne_factors=(1, 3),
+    )
+
+    assert result.counts == {"1": 8}
+    assert measured_output_clbits(circuit) == ()
+    assert result.parity_clbits == ()
+    assert result.parity_error is None
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == 1.0
+    assert "overwrite the last measurement" in result.mthree_error
+    assert "all measurements are terminal" in result.zne_error
+
+
+def test_aer_store_on_one_branch_can_obscure_measurement_parity():
+    aer = pytest.importorskip("qiskit_aer")
+
+    result = run_ensemble(
+        aer.AerSimulator(),
+        [_measurement_or_store_circuit(aer_store=True)],
+        {},
+        shots=128,
+        seed=3,
+        zne_factors=(1,),
+        zne_degree=0,
+    )
+
+    assert result.counts == {"10": 128}
+    assert "classical slots [1]" in result.parity_error
+    assert result.parity_clbits is None
+    assert result.parity_error in result.zne_error
+    assert result.zne_probs is None
+
+
+@pytest.mark.parametrize(("factors", "degree"), [((1,), 0), ((1, 3), 1)])
+def test_ambiguous_measurement_parity_preserves_counts_and_skips_zne(
+    factors, degree, monkeypatch
+):
+    aer = pytest.importorskip("qiskit_aer")
+
+    from qbalance.execution import ensemble
+
+    def reject_zne(*args, **kwargs):
+        pytest.fail(
+            "ambiguous measurement parity should prevent ZNE folding and fitting"
+        )
+
+    monkeypatch.setattr(ensemble, "fold_global_for_backend", reject_zne)
+    monkeypatch.setattr(ensemble, "zne_extrapolate_counts", reject_zne)
+    result = run_ensemble(
+        aer.AerSimulator(),
+        [_measurement_or_store_circuit()],
+        {},
+        shots=128,
+        seed=3,
+        mthree=True,
+        zne_factors=factors,
+        zne_degree=degree,
+    )
+
+    assert result.counts == {"10": 128}
+    assert result.parity_clbits is None
+    assert "classical slots [1]" in result.parity_error
+    assert "control-flow block" in result.mthree_error
+    assert result.mthree_probs is None
+    assert result.zne_probs is None
+    assert result.zne_realized_factors is None
+    assert result.parity_error in result.zne_error
+
+
+@pytest.mark.parametrize("shots", [1, 8])
+def test_ensemble_checks_parity_provenance_of_every_sampled_instance(shots):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    first = QuantumCircuit(2, 2)
+    first.x(1)
+    first.measure(1, 1)
+
+    result = run_ensemble(
+        aer.AerSimulator(),
+        [first, _measurement_or_store_circuit()],
+        {"measurement_flip_maps": [{}, {}]},
+        shots=shots,
+        seed=3,
+    )
+
+    assert result.counts == {"10": shots}
+    assert result.zne_error is None
+    if shots == 1:
+        assert result.parity_clbits == (1,)
+        assert result.parity_error is None
+    else:
+        assert result.parity_clbits is None
+        assert "classical slots [1]" in result.parity_error
+
+
+@pytest.mark.parametrize(
+    "destination", ["bit", "register", "literal_index", "aer_store"]
+)
+def test_identity_classical_store_keeps_measurement_parity_and_mitigation(destination):
+    pytest.importorskip("mthree")
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    from qbalance.transpile.suppression import apply_measurement_twirling
+    from qbalance.utils import measured_output_clbits
+
+    circuit = QuantumCircuit(1, 2)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    if destination == "register":
+        circuit.store(circuit.cregs[0], circuit.cregs[0])
+    elif destination == "literal_index":
+        circuit.store(expr.index(circuit.cregs[0], 0), circuit.clbits[0])
+    elif destination == "aer_store":
+        _append_aer_store(circuit, 0, 0, circuit.clbits[0])
+    else:
+        circuit.store(circuit.clbits[0], circuit.clbits[0])
+
+    assert measured_output_clbits(circuit) == (0,)
+    twirled, flips = apply_measurement_twirling(circuit, seed=0)
+    assert flips == {0: 1}
+    result = run_ensemble(
+        aer.AerSimulator(),
+        [twirled],
+        {"measurement_flip_map": flips},
+        shots=8,
+        seed=0,
+        mthree=True,
+        zne_factors=(1, 3),
+    )
+
+    assert result.counts == {"01": 8}
+    assert result.parity_clbits == (0,)
+    assert result.parity_error is None
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == -1.0
+    assert result.mthree_error is None
+    assert result.mthree_probs == {"01": 1.0}
+    assert result.zne_error is None
+    assert result.zne_realized_factors == [1.0, 3.0]
+    assert result.zne_probs == {"01": 1.0}
+
+
 def test_parity_ignores_a_measurement_slot_overwritten_in_every_shot():
     aer = pytest.importorskip("qiskit_aer")
     from qiskit import QuantumCircuit
@@ -459,10 +1594,21 @@ def test_parity_ignores_a_measurement_slot_overwritten_in_every_shot():
     circuit = QuantumCircuit(1, 1)
     circuit.measure(0, 0)
     circuit.store(circuit.clbits[0], True)
-    result = run_ensemble(aer.AerSimulator(), [circuit], {}, shots=8, seed=0)
+    result = run_ensemble(
+        aer.AerSimulator(),
+        [circuit],
+        {},
+        shots=8,
+        seed=0,
+        mthree=True,
+        zne_factors=(1, 3),
+    )
     assert result.counts == {"1": 8}
     assert result.parity_clbits == ()
+    assert result.parity_error is None
     assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == 1.0
+    assert "overwrite the last measurement" in result.mthree_error
+    assert "all measurements are terminal" in result.zne_error
 
 
 @pytest.mark.parametrize("reader", ["condition", "nested-condition", "store"])
@@ -541,20 +1687,43 @@ def test_mthree_rejects_overwritten_readouts_until_a_fresh_measurement(condition
     assert measured_qubits_by_clbit(circuit) == [0]
 
 
-def test_high_degree_zne_overhead_matches_interpolation_weights():
-    factors = list(range(1, 24, 2))
+@pytest.mark.parametrize("degree", [11, 49])
+def test_high_degree_zne_overhead_matches_interpolation_weights(degree):
+    factors = list(range(1, 2 * degree + 2, 2))
     # In a square fit the analytic Lagrange interpolation weights at zero
     # give a reference independent of the least-squares implementation.
     weights = [
         prod(-x / (point - x) for x in factors if x != point) for point in factors
     ]
     expected = len(factors) * sum(w**2 for w in weights)
-    assert zne_sampling_overhead(factors, degree=11) == pytest.approx(
+    assert zne_sampling_overhead(factors, degree=degree) == pytest.approx(
         expected, rel=1e-10
     )
-    assert zne_extrapolate_counts(factors, [{"00": 10}] * len(factors), degree=11) == {
-        "00": 1.0
-    }
+    assert zne_extrapolate_counts(
+        factors, [{"00": 10}] * len(factors), degree=degree
+    ) == {"00": 1.0}
+
+
+@pytest.mark.parametrize("repeat_factor", [False, True])
+@pytest.mark.parametrize("degree", [48, 49])
+def test_high_degree_zne_preserves_a_linear_intercept_through_cancellation(
+    repeat_factor,
+    degree,
+):
+    factors = list(range(1, 100, 2))
+    counts = [{"0": 640 + factor, "1": 384 - factor} for factor in factors]
+    if repeat_factor:
+        # Both observations at scale 49 contribute equally to the fit.
+        index = factors.index(49)
+        counts[index] = {"0": 690, "1": 334}
+        factors.append(49)
+        counts.append({"0": 1376, "1": 672})
+
+    expected = {"0": 0.625, "1": 0.375}
+    assert zne_extrapolate_counts(factors, counts, degree=degree) == expected
+    assert (
+        zne_extrapolate_counts(factors[::-1], counts[::-1], degree=degree) == expected
+    )
 
 
 def test_zne_overhead_counts_unfolded_run_even_when_it_is_outside_fit(monkeypatch):
@@ -582,6 +1751,44 @@ def test_zne_overhead_counts_unfolded_run_even_when_it_is_outside_fit(monkeypatc
     assert zne_sampling_overhead(factors) == pytest.approx(
         len(shot_budgets) * ((5 / 2) ** 2 + (-3 / 2) ** 2)
     )
+
+
+@pytest.mark.parametrize("proportional", [False, True])
+def test_zne_compares_member_shot_proportions_for_partial_histograms(proportional):
+    from qiskit import QuantumCircuit
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    class PartialSimulator(BasicSimulator):
+        def run(self, circuit, **options):
+            if "_fold" in circuit.name and (
+                proportional or circuit.name.startswith("odd")
+            ):
+                options["shots"] //= 2
+            return super().run(circuit, **options)
+
+    even = QuantumCircuit(1, 1, name="even")
+    even.z(0)
+    even.measure(0, 0)
+    odd = QuantumCircuit(1, 1, name="odd")
+    odd.x(0)
+    odd.measure(0, 0)
+
+    result = run_ensemble(
+        PartialSimulator(),
+        [even, odd],
+        {"measurement_flip_maps": [{}, {}]},
+        shots=16,
+        seed=0,
+        zne_factors=(1, 3),
+    )
+
+    assert result.counts == {"0": 8, "1": 8}
+    if proportional:
+        assert result.zne_error is None
+        assert result.zne_probs == {"0": 0.5, "1": 0.5}
+    else:
+        assert "same observed shot proportions" in result.zne_error
+        assert result.zne_probs is None
 
 
 def test_zne_clips_intercept_with_finite_weights_whose_sum_overflows():
@@ -804,10 +2011,13 @@ def test_zne_missing_parity_uses_observed_outcomes_and_preserves_fixed_bits(
 
 
 @pytest.mark.parametrize("count", [20, 30])
-def test_zne_rejects_an_unrepresentable_overhead_without_a_warning(count):
+@pytest.mark.parametrize("extra_factors", [0, 1])
+def test_zne_rejects_an_unrepresentable_overhead_without_a_warning(
+    count, extra_factors
+):
     factors = [10**12 + 2 * i + 1 for i in range(count)]
     with pytest.raises(ValueError, match="numerical range"):
-        zne_sampling_overhead(factors, degree=count - 1)
+        zne_sampling_overhead(factors, degree=count - 1 - extra_factors)
 
 
 @pytest.mark.parametrize(
@@ -892,6 +2102,127 @@ def test_zne_rebases_inverse_gates_on_basic_simulator(caplog):
     assert outcome.zne_error is None
     assert outcome.zne_probs == {"11": 1.0}
     assert "Could not rebase" not in caplog.text
+
+
+@pytest.mark.parametrize("gate_name", ["x", "rx"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_zne_folds_durable_native_aliases_with_conflicting_canonical_names(
+    gate_name, nested
+):
+    from io import BytesIO
+    from math import pi
+    from types import SimpleNamespace
+
+    from qiskit import QuantumCircuit, qpy
+    from qiskit.circuit import ForLoopOp, Gate, Measure
+    from qiskit.circuit.library import RXGate, XGate, YGate
+    from qiskit.quantum_info import Operator
+    from qiskit.transpiler import Target
+
+    from qbalance.mitigation import fold_global_for_backend
+
+    if gate_name == "x":
+        native, conflict = XGate(), YGate()
+    else:
+        native, conflict = RXGate(pi), RXGate(pi / 2)
+    alias = f"{gate_name}_native"
+    physical_qubit = 1 if nested else 0
+    target = Target(num_qubits=physical_qubit + 1)
+    placement = {(physical_qubit,): None}
+    target.add_instruction(conflict, placement, name=gate_name)
+    target.add_instruction(native, placement, name=alias)
+    target.add_instruction(Measure(), placement)
+    if nested:
+        target.add_instruction(ForLoopOp, name="for_loop")
+
+    named = Gate(alias, 1, native.params)
+    named.definition = QuantumCircuit(1)
+    named.definition.append(native, [0])
+    circuit = QuantumCircuit(target.num_qubits, 1, global_phase=0.3)
+    if nested:
+        with circuit.for_loop(range(3)):
+            circuit.append(named, [physical_qubit])
+    else:
+        circuit.append(named, [physical_qubit])
+    circuit.measure(physical_qubit, 0)
+    stream = BytesIO()
+    qpy.dump(circuit, stream)
+    stream.seek(0)
+    (restored,) = qpy.load(stream)
+
+    folded = fold_global_for_backend(restored, SimpleNamespace(target=target), 3)
+
+    if nested:
+        assert [entry.operation.name for entry in folded.data] == ["for_loop"] * 3 + [
+            "measure"
+        ]
+        for entry in folded.data[:-1]:
+            assert folded.find_bit(entry.qubits[0]).index == physical_qubit
+            assert [op.operation.name for op in entry.operation.blocks[0].data] == [
+                alias
+            ]
+    else:
+        assert [entry.operation.name for entry in folded.data] == [alias] * 3 + [
+            "measure"
+        ]
+        assert [entry.operation.name for entry in restored.data] == [alias, "measure"]
+
+    def unitary_part(program):
+        if not nested:
+            return program.remove_final_measurements(inplace=False)
+        # Compose the body phases explicitly, since Qiskit 2.0's loop
+        # unrolling pass does not preserve them.
+        unrolled = QuantumCircuit(program.num_qubits, global_phase=program.global_phase)
+        for entry in program.data[:-1]:
+            for _ in entry.operation.params[0]:
+                unrolled.compose(
+                    entry.operation.blocks[0], qubits=[physical_qubit], inplace=True
+                )
+        return unrolled
+
+    expected_operator = Operator(unitary_part(circuit))
+    actual_operator = Operator(unitary_part(folded))
+    assert actual_operator.data == pytest.approx(expected_operator.data, abs=1e-14)
+
+
+def test_zne_preserves_the_noise_label_of_a_fixed_rx_alias_inverse():
+    from math import pi
+
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import RXGate
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, pauli_error
+
+    from qbalance.execution.runner import run_counts
+    from qbalance.mitigation import fold_global_for_backend
+    from qbalance.transpile._target_operations import make_target_alias_gate
+
+    pulse = RXGate(pi)
+    target = Target(num_qubits=1)
+    target.add_instruction(pulse, {(0,): None}, name="rx_pi")
+    target.add_instruction(Measure(), {(0,): None})
+    noise = NoiseModel(basis_gates=["rx"])
+    noise.add_quantum_error(pauli_error([("X", 1.0)]), "caller_pulse", [0])
+    backend = aer.AerSimulator(target=target, noise_model=noise, max_parallel_threads=1)
+    alias = make_target_alias_gate("rx_pi", pulse)
+    alias.label = "caller_pulse"
+    circuit = QuantumCircuit(1, 1)
+    circuit.append(alias, [0])
+    circuit.measure(0, 0)
+
+    folded = fold_global_for_backend(circuit, backend, 3)
+
+    # Each RX(pi) would prepare 1 from 0, and the label-bound error flips it back.
+    assert run_counts(backend, circuit, shots=8, seed_simulator=0) == {"0": 8}
+    assert run_counts(backend, folded, shots=8, seed_simulator=0) == {"0": 8}
+    assert [(entry.operation.name, entry.operation.label) for entry in folded.data] == [
+        ("rx_pi", "caller_pulse"),
+        ("rx_pi", "caller_pulse"),
+        ("rx_pi", "caller_pulse"),
+        ("measure", None),
+    ]
 
 
 @pytest.mark.parametrize("invalid", [True, 1.5])

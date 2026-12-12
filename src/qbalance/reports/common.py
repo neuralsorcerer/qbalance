@@ -7,15 +7,20 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+from contextlib import suppress
+from fractions import Fraction
+from numbers import Integral
 from pathlib import Path
-from statistics import mean
 from tempfile import TemporaryDirectory
-from typing import Any, Dict, List, Mapping, cast
+from typing import Any, Dict, Iterator, List, Mapping, cast
 
 from qbalance.strategies import StrategySpec
 from qbalance.utils import (
-    _atomic_write_lock,
+    _directory_write_lock,
     _replace_with_retry,
+    _try_posix_rename_exchange,
     atomic_write_bytes,
     finite_float_or_none,
     load_json,
@@ -51,12 +56,13 @@ def load_matrix(path: Path) -> Dict[str, Any]:
 
 def check_report_output(matrix_json: Path, destination: Path) -> None:
     """Reject a report destination that is a directory or the input matrix."""
-    matrix_json = Path(matrix_json)
-    if not matrix_json.exists():
-        return
     if destination.is_dir():
         raise IsADirectoryError(f"Report output {destination} is a directory")
-    if destination.exists() and destination.samefile(matrix_json):
+    try:
+        is_matrix = destination.samefile(matrix_json)
+    except FileNotFoundError:
+        return
+    if is_matrix:
         raise ValueError(
             f"Report output {destination} would overwrite the input matrix"
         )
@@ -64,30 +70,93 @@ def check_report_output(matrix_json: Path, destination: Path) -> None:
 
 def write_report(matrix_json: Path, destination: Path, content: str) -> Path:
     """Publish a complete report and preserve the matrix it was rendered from."""
-    check_report_output(matrix_json, destination)
     # Filesystem names and legacy JSON labels can contain lone surrogates.
     # Show them as literal escapes while preserving valid Unicode in the report.
-    atomic_write_bytes(destination, content.encode("utf-8", errors="backslashreplace"))
+    payload = content.encode("utf-8", errors="backslashreplace")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with _directory_write_lock(destination.parent):
+        check_report_output(matrix_json, destination)
+        atomic_write_bytes(destination, payload)
     return destination
+
+
+def _backup_report(source: Path, backup: Path) -> None:
+    """Preserve a report for rollback while keeping it available to readers."""
+    if not source.is_symlink():
+        try:
+            os.link(source, backup)
+            return
+        except OSError:
+            # Some filesystems do not support hard links.
+            pass
+    shutil.copy2(source, backup, follow_symlinks=False)
+
+
+def _publish_report_pair(staging: Path, markdown: Path, html: Path) -> None:
+    """Restore the Markdown file if the HTML publication fails."""
+    # The staging directory is removed on exit, so keep this recovery copy
+    # beside it in case the filesystem also refuses to restore the old file.
+    backup = staging.with_name(f"{staging.name}.backup")
+    had_markdown = os.path.lexists(markdown)
+    markdown_published = False
+    preserve_backup = False
+    try:
+        if had_markdown:
+            try:
+                _backup_report(markdown, backup)
+            except PermissionError:
+                # An exchange can retain an unreadable original for rollback
+                # on a filesystem without hard links. Keep it outside staging.
+                _replace_with_retry(staging / markdown.name, backup)
+                if not _try_posix_rename_exchange(backup, markdown):
+                    raise
+                markdown_published = True
+        if not markdown_published:
+            _replace_with_retry(staging / markdown.name, markdown)
+            markdown_published = True
+        _replace_with_retry(staging / html.name, html)
+    except BaseException as error:
+        if markdown_published:
+            try:
+                if had_markdown:
+                    _replace_with_retry(backup, markdown)
+                else:
+                    markdown.unlink(missing_ok=True)
+            except OSError as restore_error:
+                detail = f"Restoring {markdown} failed ({restore_error})."
+                if had_markdown:
+                    preserve_backup = True
+                    detail += f" The previous Markdown report remains at {backup}."
+                error.add_note(detail)
+        raise
+    finally:
+        if not preserve_backup:
+            with suppress(OSError):
+                backup.unlink(missing_ok=True)
 
 
 def write_report_pair(
     matrix_json: Path, out_dir: Path, markdown: str, html: str
 ) -> list[Path]:
-    """Stage both report files before publishing either one."""
-    reports = ((out_dir / "report.md", markdown), (out_dir / "report.html", html))
+    """Stage both reports, then publish them together with rollback on failure."""
+    markdown_path = out_dir / "report.md"
+    html_path = out_dir / "report.html"
+    reports = ((markdown_path, markdown), (html_path, html))
     out_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".qbalance-report-", dir=out_dir) as temporary:
         staging = Path(temporary)
+        if os.name == "posix":
+            # A restrictive umask must not take write access from staging.
+            # The final report files still use that umask when they are created.
+            staging.chmod(0o700)
         for destination, content in reports:
             write_report(matrix_json, staging / destination.name, content)
-        # A destination could have changed while the files were staged.
-        for destination, _ in reports:
-            check_report_output(matrix_json, destination)
-        for destination, _ in reports:
-            with _atomic_write_lock(destination):
-                _replace_with_retry(staging / destination.name, destination)
-    return [destination for destination, _ in reports]
+        with _directory_write_lock(out_dir):
+            # A destination could have changed while the files were staged.
+            for destination, _ in reports:
+                check_report_output(matrix_json, destination)
+            _publish_report_pair(staging, markdown_path, html_path)
+    return [markdown_path, html_path]
 
 
 def matrix_results(data: Mapping[str, Any]) -> List[Dict[str, Any]]:
@@ -286,20 +355,73 @@ def aggregate(rows: List[Dict[str, Any]]) -> Dict[str, float]:
     Returns:
         The four means, keyed by metric name.
     """
+    return _display_means(_metric_means(rows))
+
+
+def _metric_means(rows: List[Dict[str, Any]]) -> Dict[str, Fraction | None]:
+    """Mean finite metrics exactly before converting them for display."""
     keys = ("depth", "two_qubit_ops", "estimated_error", "compile_time_s")
-    samples: Dict[str, List[float]] = {key: [] for key in keys}
+    terms: Dict[str, Dict[int, int]] = {key: {} for key in keys}
+    counts = dict.fromkeys(keys, 0)
 
     for row in rows:
         metrics = row.get("metrics", {})
         if not isinstance(metrics, Mapping):
             continue
         for key in keys:
-            number = finite_float_or_none(metrics.get(key))
-            if number is not None:
-                samples[key].append(number)
+            raw = metrics.get(key)
+            number = finite_float_or_none(raw)
+            if number is None:
+                continue
+            numerator, denominator = (
+                (int(raw), 1)
+                if isinstance(raw, Integral)
+                else number.as_integer_ratio()
+            )
+            grouped = terms[key]
+            grouped[denominator] = grouped.get(denominator, 0) + numerator
+            counts[key] += 1
 
-    # A finite mean may have a sum larger than any float. statistics.mean
-    # accumulates floats as exact ratios before converting the result.
+    means: Dict[str, Fraction | None] = dict.fromkeys(keys)
+    for key, grouped in terms.items():
+        if grouped:
+            # Binary64 denominators are powers of two. Their largest is
+            # a common denominator for the float values and integer counts.
+            scale = max(grouped)
+            total = sum(
+                value * (scale // denominator) for denominator, value in grouped.items()
+            )
+            means[key] = Fraction(total, scale * counts[key])
+    return means
+
+
+def _display_means(means: Mapping[str, Fraction | None]) -> Dict[str, float]:
     return {
-        key: mean(values) if values else float("nan") for key, values in samples.items()
+        key: float(value) if value is not None else float("nan")
+        for key, value in means.items()
     }
+
+
+def _report_tables(
+    results: List[Dict[str, Any]],
+) -> Iterator[tuple[str, list[tuple[str, Dict[str, float], str]]]]:
+    """Group validated trials and order strategy rows by their exact means."""
+    grouped: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+    for row in results:
+        label = strategy_key(row["strategy"])
+        grouped.setdefault(row["backend"], {}).setdefault(label, []).append(row)
+
+    for backend, strategies in grouped.items():
+        items = [
+            (label, _metric_means(rows), f"{failed_trials(rows)}/{len(rows)}")
+            for label, rows in strategies.items()
+        ]
+        items.sort(
+            key=lambda item: tuple(
+                value if value is not None else float("inf")
+                for value in (item[1]["depth"], item[1]["two_qubit_ops"])
+            )
+        )
+        yield backend, [
+            (label, _display_means(means), failures) for label, means, failures in items
+        ]

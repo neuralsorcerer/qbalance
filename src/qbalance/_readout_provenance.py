@@ -1,0 +1,440 @@
+# Copyright (c) Soumyadip Sarkar.
+# All rights reserved.
+#
+# This source code is licensed under the MIT license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""Find count slots that can safely stand for measurement parity."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from numbers import Integral
+from typing import Any
+
+from qiskit.circuit import ClassicalRegister, Clbit, ControlFlowOp, Measure
+from qiskit.circuit.classical import expr, types
+from qiskit.circuit.controlflow import (
+    CASE_DEFAULT,
+    BreakLoopOp,
+    ContinueLoopOp,
+    ForLoopOp,
+    IfElseOp,
+    SwitchCaseOp,
+    WhileLoopOp,
+)
+
+from qbalance.utils import (
+    _classical_store_operation,
+    _is_identity_store,
+    _measurement_blocks_cover_paths,
+    _stored_clbits,
+    bit_index,
+    instruction_parts,
+)
+
+_ZERO = 1
+_ONE = 2
+_MEASURED_ZERO = 4
+_MEASURED_ONE = 8
+_ZEROS = _ZERO | _MEASURED_ZERO
+_ONES = _ONE | _MEASURED_ONE
+_MEASURED = _MEASURED_ZERO | _MEASURED_ONE
+_COMPARISONS = frozenset({expr.Binary.Op.EQUAL, expr.Binary.Op.NOT_EQUAL})
+
+_State = dict[Any, int]
+_Paths = dict[str, _State]
+
+
+def _merge(left: _State, right: _State) -> _State:
+    return {bit: value | right[bit] for bit, value in left.items()}
+
+
+def _join(left: _State | None, right: _State | None) -> _State | None:
+    if left is None:
+        return right
+    if right is None:
+        return left
+    return _merge(left, right)
+
+
+def _merge_exits(paths: _Paths, following: _Paths) -> None:
+    for kind, state in following.items():
+        previous = paths.get(kind)
+        paths[kind] = state if previous is None else _merge(previous, state)
+
+
+def _known_bit(bit: Any, state: _State) -> int | None:
+    possible = state.get(bit, _ZERO | _ONE)
+    if not possible & _ONES:
+        return 0
+    if not possible & _ZEROS:
+        return 1
+    return None
+
+
+def _indexed_bit(node: Any, state: _State) -> Any | None:
+    if isinstance(node, expr.Index) and isinstance(node.target, expr.Var):
+        register = node.target.var
+        if isinstance(register, ClassicalRegister):
+            index = _known_value(node.index, state)
+            if index is not None and 0 <= index < len(register):
+                return register[index]
+    return None
+
+
+def _known_value(value: Any, state: _State) -> int | None:
+    """Evaluate direct reads and simple deterministic expressions when known."""
+    if isinstance(value, expr.Var):
+        value = value.var
+    if isinstance(value, expr.Value):
+        if not isinstance(value.value, Integral):
+            return None
+        literal = int(value.value)
+        if isinstance(value.type, types.Bool) and literal in (0, 1):
+            return literal
+        if (
+            isinstance(value.type, types.Uint)
+            and literal >= 0
+            and literal.bit_length() <= value.type.width
+        ):
+            return literal
+        return None
+    if isinstance(value, Clbit):
+        return _known_bit(value, state)
+    if isinstance(value, ClassicalRegister):
+        result = 0
+        for index, bit in enumerate(value):
+            known = _known_bit(bit, state)
+            if known is None:
+                return None
+            result |= known << index
+        return result
+    if isinstance(value, expr.Index):
+        bit = _indexed_bit(value, state)
+        return _known_bit(bit, state) if bit is not None else None
+    if isinstance(value, expr.Cast):
+        operand = _known_value(value.operand, state)
+        if operand is not None and isinstance(value.type, types.Bool):
+            return int(bool(operand))
+        if operand is not None and isinstance(value.type, types.Uint):
+            width = int(value.type.width)
+            return (
+                operand
+                if operand.bit_length() <= width
+                else operand & ((1 << width) - 1)
+            )
+    if isinstance(value, expr.Unary) and value.op == expr.Unary.Op.LOGIC_NOT:
+        operand = _known_value(value.operand, state)
+        return int(not operand) if operand is not None else None
+    if isinstance(value, expr.Binary) and value.op in _COMPARISONS:
+        left = _known_value(value.left, state)
+        right = _known_value(value.right, state)
+        if left is not None and right is not None:
+            return int((left == right) == (value.op == expr.Binary.Op.EQUAL))
+    return None
+
+
+def _one_bit_slot(value: Any, state: _State) -> Any | None:
+    """Find the underlying slot when an expression preserves a single bit."""
+    if isinstance(value, expr.Cast):
+        if isinstance(value.type, types.Bool) or (
+            isinstance(value.type, types.Uint) and value.type.width > 0
+        ):
+            return _one_bit_slot(value.operand, state)
+    if isinstance(value, expr.Var):
+        value = value.var
+    elif isinstance(value, expr.Index):
+        value = _indexed_bit(value, state)
+    if isinstance(value, ClassicalRegister) and len(value) == 1:
+        value = value[0]
+    return value if isinstance(value, Clbit) and value in state else None
+
+
+def _register_value_paths(
+    register: ClassicalRegister, expected: int, state: _State
+) -> tuple[_State | None, _State | None]:
+    """Refine matching and unequal paths using the register's bit order."""
+    expected = int(expected)
+    if expected < 0 or expected.bit_length() > len(register):
+        return None, state
+
+    matching: _State = {}
+    differing: _State = {}
+    for index, bit in enumerate(register):
+        possible = state.get(bit)
+        if possible is None:
+            return state, state
+        required = _ONES if (expected >> index) & 1 else _ZEROS
+        match = possible & required
+        if not match:
+            return None, state
+        matching[bit] = match
+        if other := possible & ~required:
+            differing[bit] = other
+
+    if not differing:
+        return state, None
+    # Several possible differences form a disjunction. Only a unique
+    # differing bit can be narrowed on the unequal path.
+    unequal = state | differing if len(differing) == 1 else state
+    return state | matching, unequal
+
+
+def _value_paths(
+    value: Any, expected: int, state: _State
+) -> tuple[_State | None, _State | None]:
+    """Refine matching and other paths for supported classical comparisons."""
+    known = _known_value(value, state)
+    if known is not None:
+        return (state, None) if known == expected else (None, state)
+
+    if isinstance(value, expr.Unary) and value.op == expr.Unary.Op.LOGIC_NOT:
+        if expected not in (0, 1):
+            return None, state
+        if isinstance(value.operand.type, types.Bool):
+            return _value_paths(value.operand, 1 - expected, state)
+    if isinstance(value, expr.Binary) and value.op in _COMPARISONS:
+        if expected not in (0, 1):
+            return None, state
+        operand, other = value.left, value.right
+        reference = _known_value(other, state)
+        if reference is None:
+            operand, reference = other, _known_value(operand, state)
+        if reference is not None:
+            equal, unequal = _value_paths(operand, reference, state)
+            requires_equal = (value.op == expr.Binary.Op.EQUAL) == bool(expected)
+            return (equal, unequal) if requires_equal else (unequal, equal)
+
+    if (
+        isinstance(value, expr.Cast)
+        and isinstance(value.type, types.Uint)
+        and isinstance(value.operand.type, types.Uint)
+        and value.type.width >= value.operand.type.width
+    ):
+        return _value_paths(value.operand, expected, state)
+    if isinstance(value, ClassicalRegister):
+        return _register_value_paths(value, expected, state)
+    if (
+        isinstance(value, expr.Var)
+        and isinstance(value.var, ClassicalRegister)
+        and isinstance(value.type, types.Uint)
+        and value.type.width == len(value.var)
+    ):
+        return _register_value_paths(value.var, expected, state)
+
+    bit = _one_bit_slot(value, state)
+    if bit is None:
+        return state, state
+    if expected not in (0, 1):
+        return None, state
+
+    one = state[bit] & _ONES
+    zero = state[bit] & _ZEROS
+    positive = (state | {bit: one}) if one else None
+    negative = (state | {bit: zero}) if zero else None
+    return (positive, negative) if expected else (negative, positive)
+
+
+def _condition_paths(
+    condition: Any, state: _State
+) -> tuple[_State | None, _State | None]:
+    value, expected = condition if isinstance(condition, tuple) else (condition, 1)
+    if isinstance(value, ClassicalRegister) and (
+        not isinstance(expected, Integral)
+        or expected < 0
+        or int(expected).bit_length() > len(value)
+    ):
+        # Some backends mask an out-of-range legacy tuple value to the
+        # register width. Keep both paths when its meaning can vary.
+        return state, state
+    return _value_paths(value, expected, state)
+
+
+def _after_store(operation: Any, state: _State) -> _State:
+    if _is_identity_store(operation):
+        return state
+    target = operation.lvalue
+    value = _known_value(operation.rvalue, state)
+    indexed_bit = _indexed_bit(target, state)
+    known_index = indexed_bit is not None
+    strong_write = isinstance(target, expr.Var) or known_index
+    bits = (indexed_bit,) if known_index else tuple(_stored_clbits(operation))
+    if isinstance(target, expr.Var) and isinstance(target.var, ClassicalRegister):
+        # Registers are little-endian. Use the lvalue's order, independent of
+        # the order in which the same bits appear in the enclosing circuit.
+        bits = tuple(target.var)
+    stored = {}
+    for index, bit in enumerate(bits):
+        possible = _ZERO | _ONE
+        if value is not None:
+            bit_value = (value >> index) & 1 if strong_write else value
+            possible = _ONE if bit_value else _ZERO
+        if bit in state:
+            stored[bit] = possible if strong_write else state[bit] | possible
+    return state | stored
+
+
+def _paths(data: Iterable[Any], state: _State) -> _Paths:
+    exits: _Paths = {}
+    for entry in data:
+        operation, _, cargs = instruction_parts(entry)
+        if isinstance(operation, (BreakLoopOp, ContinueLoopOp)):
+            _merge_exits(exits, {operation.name: state})
+            return exits
+        if isinstance(operation, Measure):
+            state = state | dict.fromkeys(cargs, _MEASURED)
+        elif (store := _classical_store_operation(operation)) is not None:
+            state = _after_store(store, state)
+
+        if not isinstance(operation, ControlFlowOp) or not operation.blocks:
+            continue
+        if isinstance(operation, (ForLoopOp, WhileLoopOp)):
+            following = _loop_paths(operation, operation.blocks[0], cargs, state)
+        else:
+            paths = _branch_paths(operation, operation.blocks, cargs, state)
+            following = paths.pop("fallthrough", None)
+            _merge_exits(exits, paths)
+        if following is None:
+            return exits
+        state = following
+    _merge_exits(exits, {"fallthrough": state})
+    return exits
+
+
+def _block_paths(block: Any, cargs: tuple[Any, ...], state: _State) -> _Paths:
+    outer_slots = dict(zip(block.clbits, cargs))
+    inputs = {bit: state[outer] for bit, outer in outer_slots.items()}
+    return {
+        kind: state | {outer_slots[bit]: value for bit, value in exit_state.items()}
+        for kind, exit_state in _paths(block.data, inputs).items()
+    }
+
+
+def _switch_block(operation: Any, selector: int) -> Any | None:
+    default = None
+    for labels, block in operation.cases_specifier():
+        if selector in labels:
+            return block
+        if CASE_DEFAULT in labels:
+            default = block
+    return default
+
+
+def _branch_paths(
+    operation: Any, blocks: tuple[Any, ...], cargs: tuple[Any, ...], state: _State
+) -> _Paths:
+    if isinstance(operation, IfElseOp):
+        true, false = _condition_paths(operation.condition, state)
+        paths = _block_paths(blocks[0], cargs, true) if true is not None else {}
+        if false is not None:
+            alternative = (
+                _block_paths(blocks[1], cargs, false)
+                if len(blocks) > 1
+                else {"fallthrough": false}
+            )
+            _merge_exits(paths, alternative)
+        return paths
+
+    if isinstance(operation, SwitchCaseOp):
+        target = operation.target
+        value = _known_value(target, state)
+        target_type = getattr(target, "type", None)
+        choices: tuple[tuple[int, _State | None], ...] = ()
+        if value is not None:
+            choices = ((value, state),)
+        elif (
+            isinstance(target_type, types.Bool)
+            or (isinstance(target_type, types.Uint) and target_type.width == 1)
+            or _one_bit_slot(target, state) is not None
+        ):
+            zero, one = _value_paths(target, 0, state)
+            choices = ((0, zero), (1, one))
+        if choices:
+            paths = {}
+            for selector, incoming in choices:
+                if incoming is None:
+                    continue
+                block = _switch_block(operation, selector)
+                branch = (
+                    _block_paths(block, cargs, incoming)
+                    if block is not None
+                    else {"fallthrough": incoming}
+                )
+                _merge_exits(paths, branch)
+            return paths
+
+    paths = (
+        {}
+        if _measurement_blocks_cover_paths(operation, blocks)
+        else {"fallthrough": state}
+    )
+    for block in blocks:
+        _merge_exits(paths, _block_paths(block, cargs, state))
+    return paths
+
+
+def _loop_paths(
+    operation: Any, block: Any, cargs: tuple[Any, ...], state: _State
+) -> _State | None:
+    remaining = len(operation.params[0]) if isinstance(operation, ForLoopOp) else None
+    if remaining == 0:
+        return state
+    exits: _State | None = None
+    later_entries: _State | None = None
+    while True:
+        if remaining is None:
+            entered, skipped = _condition_paths(operation.condition, state)
+            exits = _join(exits, skipped)
+            if entered is None:
+                return exits
+            state = entered
+        paths = _block_paths(block, cargs, state)
+        exits = _join(exits, paths.get("break_loop"))
+        following = _join(paths.get("fallthrough"), paths.get("continue_loop"))
+        if following is None:
+            return exits
+
+        if remaining is not None:
+            remaining -= 1
+            if remaining == 0:
+                return _join(exits, following)
+
+        # Leave the first iteration separate from the fixed point so a
+        # definite first write cannot be mistaken for a zero-trip path.
+        # Each subsequent widening adds at most four possibilities per bit.
+        widened = (
+            following if later_entries is None else _merge(later_entries, following)
+        )
+        if widened == later_entries:
+            return _join(exits, following) if remaining is not None else exits
+        later_entries = state = widened
+
+
+def measurement_parity_slots(
+    circuit: Any,
+) -> tuple[tuple[int, ...] | None, tuple[int, ...]]:
+    """Return measured slots and report any also filled by nonzero classical writes.
+
+    Untouched classical memory starts at zero and contributes neutral parity.
+    A slot with a possible nonzero classical write and a possible readout is
+    ambiguous in aggregate counts. Return both its measured status and the
+    conflict so consumers can preserve counts without misreporting parity.
+    """
+    if not hasattr(circuit, "clbits") or not hasattr(circuit, "data"):
+        return None, ()
+    state = _paths(circuit.data, dict.fromkeys(circuit.clbits, _ZERO)).get(
+        "fallthrough", {}
+    )
+    measured: list[int] = []
+    conflicts: list[int] = []
+    for bit, possible in state.items():
+        if possible & _MEASURED:
+            slot = bit_index(circuit, bit)
+            measured.append(slot)
+            if possible & _ONE:
+                conflicts.append(slot)
+    projection = (
+        None if len(measured) == len(circuit.clbits) else tuple(sorted(measured))
+    )
+    return projection, tuple(sorted(conflicts))

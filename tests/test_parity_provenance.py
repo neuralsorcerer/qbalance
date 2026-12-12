@@ -1,0 +1,255 @@
+# Copyright (c) Soumyadip Sarkar.
+# All rights reserved.
+#
+# This source code is licensed under the MIT license found in the
+# LICENSE file in the root directory of this source tree.
+
+import pytest
+from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+from qiskit.circuit import Gate
+from qiskit.circuit.classical import expr, types
+
+from qbalance._readout_provenance import measurement_parity_slots
+from qbalance.utils import measured_output_clbits
+
+
+@pytest.mark.parametrize("alternate", [None, False, True])
+def test_skipped_conditional_readout_can_contribute_zero(alternate):
+    circuit = QuantumCircuit(2, 2)
+    output, selector = circuit.clbits
+    circuit.h(1)
+    circuit.measure(1, selector)
+    with circuit.if_test((selector, 1)) as otherwise:
+        circuit.measure(0, output)
+    if alternate is not None:
+        with otherwise:
+            circuit.store(output, alternate)
+    circuit.store(selector, False)
+
+    assert measured_output_clbits(circuit) == (0,)
+    assert measurement_parity_slots(circuit) == ((0,), (0,) if alternate else ())
+
+
+def test_register_assignment_taints_only_its_nonzero_slots():
+    output = ClassicalRegister(2, "out")
+    selector = ClassicalRegister(1, "selector")
+    circuit = QuantumCircuit(QuantumRegister(3, "q"), output, selector)
+    circuit.measure(2, selector[0])
+    with circuit.if_test((selector[0], 1)) as otherwise:
+        circuit.measure([0, 1], output)
+    with otherwise:
+        circuit.store(output, 2)
+    circuit.store(selector[0], False)
+
+    assert measurement_parity_slots(circuit) == ((0, 1), (1,))
+
+
+@pytest.mark.parametrize("kind", ["equal", "not_equal", "negated", "widened"])
+def test_boolean_comparisons_refine_the_slot_read_by_the_selected_arm(kind):
+    circuit = QuantumCircuit(2, 2)
+    output, selector = circuit.clbits
+    circuit.measure(1, selector)
+    conditions = {
+        "equal": expr.equal(selector, False),
+        "not_equal": expr.not_equal(True, selector),
+        "negated": expr.logic_not(expr.equal(selector, True)),
+        "widened": expr.equal(expr.cast(selector, types.Uint(2)), 0),
+    }
+    with circuit.if_test(conditions[kind]) as otherwise:
+        circuit.store(output, selector)
+    with otherwise:
+        circuit.measure(0, output)
+    circuit.store(selector, False)
+
+    assert measurement_parity_slots(circuit) == ((0,), ())
+
+
+def test_comparison_does_not_treat_a_nonzero_classical_arm_as_neutral():
+    circuit = QuantumCircuit(2, 2)
+    output, selector = circuit.clbits
+    circuit.measure(1, selector)
+    with circuit.if_test(expr.not_equal(False, selector)) as otherwise:
+        circuit.store(output, selector)
+    with otherwise:
+        circuit.measure(0, output)
+    circuit.store(selector, False)
+
+    assert measurement_parity_slots(circuit) == ((0,), (0,))
+
+
+@pytest.mark.parametrize(
+    ("comparison", "measured_selector_bits", "value", "ambiguous", "has_zero"),
+    [
+        ("equal", 2, 0, False, True),
+        ("not_equal", 1, 1, False, True),
+        ("equal", 1, 2, False, False),
+        ("equal", 2, 2, True, False),
+        ("not_equal", 2, 1, True, True),
+    ],
+    ids=[
+        "equality",
+        "one-unequal-bit",
+        "impossible",
+        "nonzero",
+        "several-unequal-bits",
+    ],
+)
+def test_ensemble_recovers_parity_under_register_conditions(
+    comparison, measured_selector_bits, value, ambiguous, has_zero
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qbalance.execution.ensemble import run_ensemble
+    from qbalance.mitigation.zne import parity_expectation_value
+
+    output = ClassicalRegister(1, "output")
+    selector = ClassicalRegister(2, "selector")
+    circuit = QuantumCircuit(QuantumRegister(3, "q"), output, selector)
+    circuit.x(2)
+    for bit in range(measured_selector_bits):
+        circuit.h(bit)
+        circuit.measure(bit, selector[bit])
+    condition = (
+        (selector, value) if comparison == "equal" else expr.not_equal(selector, value)
+    )
+    with circuit.if_test(condition) as otherwise:
+        circuit.store(output[0], selector[measured_selector_bits - 1])
+    with otherwise:
+        circuit.measure(2, output[0])
+    for bit in selector:
+        circuit.store(bit, False)
+
+    shots = 128
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1), [circuit], {}, shots=shots, seed=73
+    )
+
+    assert sum(result.counts.values()) == shots
+    assert set(result.counts) == ({"00 0", "00 1"} if has_zero else {"00 1"})
+    if ambiguous:
+        assert result.parity_clbits is None
+        assert result.parity_error and "classical slots [0]" in result.parity_error
+    else:
+        assert result.parity_error is None
+        assert result.parity_clbits == (0,)
+        expected = (result.counts.get("00 0", 0) - result.counts["00 1"]) / shots
+        assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == (
+            expected
+        )
+
+
+@pytest.mark.parametrize(
+    ("predicate", "conflicts"),
+    [("widened", ()), ("narrowed", (0,)), ("oversized", (0,))],
+)
+def test_register_refinement_respects_cast_and_legacy_condition_width(
+    predicate, conflicts
+):
+    output = ClassicalRegister(1, "output")
+    selector = ClassicalRegister(2, "selector")
+    circuit = QuantumCircuit(QuantumRegister(3, "q"), output, selector)
+    if predicate == "oversized":
+        circuit.store(selector, 3)
+        condition = (selector, 7)
+    else:
+        circuit.measure([0, 1], selector)
+        width = 3 if predicate == "widened" else 1
+        condition = expr.equal(expr.cast(selector, types.Uint(width)), 0)
+    with circuit.if_test(condition) as otherwise:
+        circuit.store(output[0], selector[1])
+    with otherwise:
+        circuit.measure(2, output[0])
+    for bit in selector:
+        circuit.store(bit, False)
+
+    assert measurement_parity_slots(circuit) == ((0,), conflicts)
+
+
+def test_boolean_switch_target_refines_the_default_arm():
+    circuit = QuantumCircuit(2, 2)
+    output, selector = circuit.clbits
+    circuit.measure(1, selector)
+    with circuit.switch(expr.not_equal(False, selector)) as case:
+        with case(1):
+            circuit.measure(0, output)
+        with case(case.DEFAULT):
+            circuit.store(output, selector)
+    circuit.store(selector, False)
+
+    assert measurement_parity_slots(circuit) == ((0,), ())
+
+
+@pytest.mark.parametrize("value", [False, True])
+def test_unknown_index_preserves_both_possible_original_readouts(value):
+    output = ClassicalRegister(2, "out")
+    selector = ClassicalRegister(1, "selector")
+    circuit = QuantumCircuit(QuantumRegister(3, "q"), output, selector)
+    circuit.measure([0, 1], output)
+    circuit.measure(2, selector[0])
+    index = expr.cast(selector[0], types.Uint(1))
+    circuit.store(expr.index(output, index), value)
+    circuit.store(selector[0], False)
+
+    assert measurement_parity_slots(circuit) == ((0, 1), (0, 1) if value else ())
+
+
+def test_known_index_overwrites_only_the_selected_readout():
+    output = ClassicalRegister(2, "out")
+    selector = ClassicalRegister(1, "selector")
+    circuit = QuantumCircuit(QuantumRegister(2, "q"), output, selector)
+    circuit.measure([0, 1], output)
+    index = expr.cast(selector[0], types.Uint(1))
+    circuit.store(expr.index(output, index), True)
+
+    assert measurement_parity_slots(circuit) == ((1,), ())
+
+
+def test_provably_skipped_measurement_has_empty_parity_projection():
+    circuit = QuantumCircuit(1, 2)
+    with circuit.if_test((circuit.clbits[0], 1)):
+        circuit.measure(0, 0)
+    circuit.store(circuit.clbits[1], True)
+
+    assert measured_output_clbits(circuit) == (0,)
+    assert measurement_parity_slots(circuit) == ((), ())
+
+
+@pytest.mark.parametrize("alternate", [False, True])
+def test_provenance_survives_continue_then_break(alternate):
+    circuit = QuantumCircuit(2, 3)
+    output, selector, exit_loop = circuit.clbits
+    circuit.measure(1, selector)
+    with circuit.while_loop(expr.lift(True)):
+        with circuit.if_test((exit_loop, 1)):
+            circuit.break_loop()
+        with circuit.if_test((selector, 1)) as otherwise:
+            circuit.measure(0, output)
+        with otherwise:
+            circuit.store(output, alternate)
+        circuit.store(exit_loop, True)
+        circuit.continue_loop()
+    circuit.store(selector, False)
+
+    assert measurement_parity_slots(circuit) == ((0,), (0,) if alternate else ())
+
+
+def test_measurement_overwrites_unsafe_classical_history():
+    circuit = QuantumCircuit(1, 1)
+    output = circuit.clbits[0]
+    circuit.store(output, True)
+    circuit.measure(0, output)
+
+    assert measurement_parity_slots(circuit) == (None, ())
+
+
+def test_ordinary_gates_named_like_classical_operations_preserve_measurements():
+    circuit = QuantumCircuit(1, 2)
+    gate = Gate("user_gate", 1, [])
+    circuit.append(gate, [0])
+    # Current Qiskit reserves the spelling at append time, but a mutable
+    # ordinary gate already packed into a circuit can still acquire it.
+    gate.name = "store"
+    assert circuit.data[0].operation.name == "store"
+    circuit.append(Gate("break_loop", 1, []), [0])
+    circuit.measure(0, 1)
+
+    assert measurement_parity_slots(circuit) == ((1,), ())

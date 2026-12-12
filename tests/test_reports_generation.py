@@ -6,8 +6,13 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import math
+import multiprocessing
+import os
 import re
+import stat
 import sys
 import types
 
@@ -17,6 +22,126 @@ import pytest
 from qbalance.reports import common as report_common
 from qbalance.reports import html as report_html
 from qbalance.reports import markdown as report_md
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX publication locking")
+def test_lock_fallback_is_openable_during_initialization(tmp_path, monkeypatch):
+    from qbalance import utils
+
+    lock_path = tmp_path / utils._DIRECTORY_LOCK_NAME
+    open_fallback = utils._open_posix_lock_without_hard_links
+    peer_entered = False
+
+    def reject_links(*args, **kwargs):
+        raise OSError(errno.ENOTSUP, "Hard links are unavailable")
+
+    def open_with_peer(path, flags, mode):
+        nonlocal peer_entered
+        fd = open_fallback(path, flags, mode)
+        try:
+            # A peer can open the published inode before the owner writes its marker.
+            assert stat.S_IMODE(lock_path.stat().st_mode) & 0o600 == 0o600
+            with utils._directory_write_lock(tmp_path):
+                peer_entered = True
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    monkeypatch.setattr(utils.os, "link", reject_links)
+    monkeypatch.setattr(utils, "_try_posix_rename_noreplace", lambda *args: False)
+    monkeypatch.setattr(utils, "_open_posix_lock_without_hard_links", open_with_peer)
+
+    old_umask = os.umask(0o600)
+    try:
+        artifact = tmp_path / "report.md"
+        with utils._directory_write_lock(tmp_path):
+            utils.atomic_write_bytes(artifact, b"Report")
+    finally:
+        os.umask(old_umask)
+
+    assert peer_entered
+    assert stat.S_IMODE(artifact.stat().st_mode) == 0o066
+    assert set(tmp_path.iterdir()) == {artifact}
+
+
+@pytest.mark.skipif(
+    sys.platform not in {"darwin", "linux"}, reason="requires exclusive POSIX rename"
+)
+@pytest.mark.parametrize("collision", [False, True])
+def test_lock_publishes_initialized_inode_without_hard_links(
+    tmp_path, monkeypatch, collision
+):
+    from qbalance import utils
+
+    probe = tmp_path / "rename-source"
+    probe.touch()
+    renamed = tmp_path / "rename-destination"
+    if not utils._try_posix_rename_noreplace(probe, renamed):
+        pytest.skip("The filesystem does not support exclusive rename")
+    renamed.unlink()
+
+    lock_path = tmp_path / utils._DIRECTORY_LOCK_NAME
+    create_temporary_file = utils._create_temporary_file
+
+    def inherit_restrictive_acl(directory, prefix, suffix):
+        fd, temporary = create_temporary_file(directory, prefix, suffix)
+        os.fchmod(fd, 0)
+        return fd, temporary
+
+    def reject_links(source, destination):
+        if collision:
+            with destination.open("xb") as existing:
+                existing.write(b"unrelated file")
+        raise OSError(errno.ENOTSUP, "Hard links are unavailable")
+
+    def open_before_setting_permissions(*args, **kwargs):
+        pytest.fail("The prepared lock inode should be published atomically")
+
+    monkeypatch.setattr(utils, "_create_temporary_file", inherit_restrictive_acl)
+    monkeypatch.setattr(utils.os, "link", reject_links)
+    monkeypatch.setattr(utils.subprocess, "run", open_before_setting_permissions)
+
+    with utils._directory_write_lock(tmp_path):
+        assert stat.S_IMODE(lock_path.stat().st_mode) & 0o600 == 0o600
+        marker = lock_path.read_bytes()
+        if collision:
+            assert marker == b"unrelated file"
+        else:
+            assert marker == utils._directory_lock_marker(tmp_path, lock_path.stat())
+
+    assert set(tmp_path.iterdir()) == ({lock_path} if collision else set())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX publication locking")
+def test_lock_fallback_holds_flock_while_writing_marker(tmp_path, monkeypatch):
+    from fcntl import LOCK_EX, LOCK_NB, flock
+
+    from qbalance import utils
+
+    lock_path = tmp_path / utils._DIRECTORY_LOCK_NAME
+    initialize = utils._initialize_directory_lock
+
+    def reject_links(*args, **kwargs):
+        raise OSError(errno.ENOTSUP, "Hard links are unavailable")
+
+    def fail_published_marker(directory, fd):
+        if lock_path.exists() and os.path.samestat(lock_path.lstat(), os.fstat(fd)):
+            with lock_path.open("rb") as peer:
+                with pytest.raises(BlockingIOError):
+                    flock(peer.fileno(), LOCK_EX | LOCK_NB)
+            raise OSError(errno.ENOSPC, "Cannot write lock marker")
+        initialize(directory, fd)
+
+    monkeypatch.setattr(utils.os, "link", reject_links)
+    monkeypatch.setattr(utils, "_try_posix_rename_noreplace", lambda *args: False)
+    monkeypatch.setattr(utils, "_initialize_directory_lock", fail_published_marker)
+
+    with pytest.raises(OSError, match="Cannot write lock marker"):
+        with utils._directory_write_lock(tmp_path):
+            pytest.fail("Publication entered despite failing to write the lock marker")
+
+    assert not list(tmp_path.iterdir())
 
 
 def test_reports_generation(tmp_path, monkeypatch):
@@ -90,6 +215,80 @@ def test_aggregate_skips_non_finite_values():
     assert aggregated["two_qubit_ops"] == 4.0
     assert aggregated["estimated_error"] == 0.2
     assert aggregated["compile_time_s"] == 1.0
+
+
+def test_aggregate_rounds_large_integer_mean_after_averaging():
+    first, second = 1_000_499_999_999_999_829, 1_000_500_000_000_000_300
+    rows = [{"metrics": {"depth": depth}} for depth in (first, second)]
+
+    result = report_common.aggregate(rows)["depth"]
+
+    assert result == (first + second) / 2
+    assert f"{result:.4g}" == "1.001e+18"
+
+
+@pytest.fixture(params=[report_md.render_markdown, report_html.render_html])
+def render_report(request):
+    if request.param is report_html.render_html:
+        pytest.importorskip("jinja2")
+    return request.param
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ([(2**53 + 1, 0)], [(2**53, 1)]),
+        ([(8, 2**53 + 1)], [(8, 2**53)]),
+        ([(1.0, 0), (math.nextafter(1.0, math.inf), 0)], [(1.0, 1)]),
+        ([(2**53 + 1, 11), (2**53 + 5, 11)], [(2**53 + 3, 10)] * 3),
+    ],
+    ids=["large-depth", "large-two-qubit-count", "float-mean", "exact-depth-tie"],
+)
+def test_reports_order_strategy_rows_by_exact_means(
+    tmp_path, render_report, first, second
+):
+    rows = [
+        {
+            "backend": "backend",
+            "strategy": {"optimization_level": level},
+            "metrics": {"depth": depth, "two_qubit_ops": two_qubit_ops},
+        }
+        for level, trials in ((3, first), (1, second))
+        for depth, two_qubit_ops in trials
+    ]
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text(json.dumps({"results": rows}), encoding="utf-8")
+
+    report = render_report(matrix, tmp_path / "report").read_text(encoding="utf-8")
+
+    assert report.index("opt1") < report.index("opt3")
+
+
+def test_reports_keep_tie_order_and_sort_missing_means_last(tmp_path, render_report):
+    rows = [
+        {
+            "backend": "backend",
+            "strategy": {"optimization_level": level},
+            "metrics": metrics,
+        }
+        for level, metrics in (
+            (0, {}),
+            (3, {"depth": 4, "two_qubit_ops": 7}),
+            (2, {"two_qubit_ops": 1}),
+            (1, {"depth": 4, "two_qubit_ops": 7}),
+        )
+    ]
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text(json.dumps({"results": rows}), encoding="utf-8")
+
+    report = render_report(matrix, tmp_path / "report").read_text(encoding="utf-8")
+
+    assert (
+        report.index("opt3")
+        < report.index("opt1")
+        < report.index("opt2")
+        < report.index("opt0")
+    )
 
 
 @pytest.mark.parametrize(
@@ -445,3 +644,226 @@ def test_markdown_preserves_backslashes_in_strategy_labels(tmp_path):
     )
 
     assert r"`opt1,layout=vendor\\fast\,wide\|v2`" in markdown
+
+
+@pytest.mark.parametrize("previous_markdown", ["absent", "regular", "copy"])
+def test_report_pair_rolls_back_when_html_publication_fails(
+    tmp_path, monkeypatch, previous_markdown
+):
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    markdown = tmp_path / "report.md"
+    html = tmp_path / "report.html"
+    if previous_markdown != "absent":
+        markdown.write_text("old Markdown", encoding="utf-8")
+    html.write_text("old HTML", encoding="utf-8")
+    previous = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    original_replace = report_common._replace_with_retry
+
+    def fail_html_replace(source, destination):
+        if destination == html:
+            raise OSError(errno.EIO, "cannot replace HTML report")
+        if destination == markdown and source.name == markdown.name:
+            if previous_markdown == "absent":
+                assert not markdown.exists()
+            else:
+                assert markdown.read_text(encoding="utf-8") == "old Markdown"
+        original_replace(source, destination)
+
+    monkeypatch.setattr(report_common, "_replace_with_retry", fail_html_replace)
+    if previous_markdown == "copy":
+
+        def reject_hardlink(source, destination):
+            raise OSError(errno.EOPNOTSUPP, "hard links are unavailable")
+
+        monkeypatch.setattr(report_common.os, "link", reject_hardlink)
+
+    with pytest.raises(OSError, match="cannot replace HTML report"):
+        report_common.write_report_pair(matrix, tmp_path, "new Markdown", "new HTML")
+
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == previous
+
+
+def test_report_pair_rollback_restores_symlink(tmp_path, monkeypatch):
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    original = tmp_path / "previous.md"
+    original.write_text("old Markdown", encoding="utf-8")
+    markdown = tmp_path / "report.md"
+    try:
+        markdown.symlink_to(original.name)
+    except OSError:
+        pytest.skip("creating symbolic links is unavailable")
+    html = tmp_path / "report.html"
+    original_replace = report_common._replace_with_retry
+
+    def fail_html_replace(source, destination):
+        if destination == html:
+            raise OSError(errno.EIO, "cannot replace HTML report")
+        original_replace(source, destination)
+
+    monkeypatch.setattr(report_common, "_replace_with_retry", fail_html_replace)
+
+    with pytest.raises(OSError, match="cannot replace HTML report"):
+        report_common.write_report_pair(matrix, tmp_path, "new Markdown", "new HTML")
+
+    assert markdown.readlink().name == original.name
+    assert markdown.read_text(encoding="utf-8") == "old Markdown"
+    assert not html.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX report permissions")
+@pytest.mark.parametrize("outcome", ["success", "rollback", "unsupported"])
+def test_report_pair_replaces_unreadable_markdown_without_hard_links(
+    tmp_path, monkeypatch, outcome
+):
+    from qbalance import utils
+
+    probe = tmp_path / "swap-source"
+    other = tmp_path / "swap-destination"
+    probe.touch()
+    other.touch()
+    if outcome == "unsupported":
+        monkeypatch.setattr(
+            report_common, "_try_posix_rename_exchange", lambda *args: False
+        )
+    elif not utils._try_posix_rename_exchange(probe, other):
+        pytest.skip("The filesystem does not support atomic exchange")
+    probe.unlink()
+    other.unlink()
+
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    markdown = tmp_path / "report.md"
+    html = tmp_path / "report.html"
+    markdown.write_bytes(b"old Markdown")
+    html.write_bytes(b"old HTML")
+    markdown.chmod(0)
+    previous = markdown.stat()
+    replace = report_common._replace_with_retry
+
+    def reject_links(*args, **kwargs):
+        raise OSError(errno.ENOTSUP, "Hard links are unavailable")
+
+    def reject_copy(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "The old Markdown cannot be read")
+
+    def publish(source, destination):
+        if outcome == "rollback" and destination == html:
+            assert markdown.read_bytes() == b"new Markdown"
+            raise OSError(errno.EIO, "HTML publication failed")
+        replace(source, destination)
+
+    monkeypatch.setattr(report_common.os, "link", reject_links)
+    monkeypatch.setattr(report_common.shutil, "copy2", reject_copy)
+    monkeypatch.setattr(report_common, "_replace_with_retry", publish)
+
+    if outcome == "success":
+        report_common.write_report_pair(matrix, tmp_path, "new Markdown", "new HTML")
+        assert markdown.read_bytes() == b"new Markdown"
+        assert html.read_bytes() == b"new HTML"
+    else:
+        message = (
+            "HTML publication failed"
+            if outcome == "rollback"
+            else "The old Markdown cannot be read"
+        )
+        with pytest.raises(OSError, match=message):
+            report_common.write_report_pair(
+                matrix, tmp_path, "new Markdown", "new HTML"
+            )
+        assert os.path.samestat(markdown.stat(), previous)
+        assert stat.S_IMODE(markdown.stat().st_mode) == 0
+        markdown.chmod(0o600)
+        assert markdown.read_bytes() == b"old Markdown"
+        assert html.read_bytes() == b"old HTML"
+    assert set(tmp_path.iterdir()) == {matrix, markdown, html}
+
+
+def test_report_pair_keeps_a_recovery_copy_if_rollback_fails(tmp_path, monkeypatch):
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    markdown = tmp_path / "report.md"
+    markdown.write_text("old Markdown", encoding="utf-8")
+    html = tmp_path / "report.html"
+    original_replace = report_common._replace_with_retry
+
+    def fail_publication_and_rollback(source, destination):
+        if destination == html:
+            raise OSError(errno.EIO, "cannot replace HTML report")
+        if source.suffix == ".backup":
+            raise OSError(errno.EACCES, "cannot restore Markdown report")
+        original_replace(source, destination)
+
+    monkeypatch.setattr(
+        report_common, "_replace_with_retry", fail_publication_and_rollback
+    )
+
+    with pytest.raises(OSError, match="cannot replace HTML report") as error:
+        report_common.write_report_pair(matrix, tmp_path, "new Markdown", "new HTML")
+
+    (backup,) = tmp_path.glob(".qbalance-report-*.backup")
+    assert backup.read_text(encoding="utf-8") == "old Markdown"
+    assert str(backup) in error.value.__notes__[0]
+
+
+def _publish_report_pair(matrix, out_dir, value, staged, finish):
+    original_replace = report_common._replace_with_retry
+    original_write = report_common.write_report
+
+    def wait_before_html(source, destination):
+        if destination == out_dir / "report.html":
+            staged.set()
+            if not finish.wait(timeout=20):
+                raise TimeoutError("test did not release the report publication")
+        original_replace(source, destination)
+
+    def signal_both_staged(source, destination, content):
+        result = original_write(source, destination, content)
+        if destination.name == "report.html":
+            staged.set()
+        return result
+
+    if finish is not None:
+        report_common._replace_with_retry = wait_before_html
+    else:
+        report_common.write_report = signal_both_staged
+    report_common.write_report_pair(matrix, out_dir, value, value)
+
+
+def test_concurrent_processes_publish_consistent_report_pairs(tmp_path):
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    out_dir = tmp_path / "out"
+    context = multiprocessing.get_context("spawn")
+    first_markdown_published = context.Event()
+    second_pair_staged = context.Event()
+    finish_first = context.Event()
+    first = context.Process(
+        target=_publish_report_pair,
+        args=(matrix, out_dir, "first", first_markdown_published, finish_first),
+    )
+    second = context.Process(
+        target=_publish_report_pair,
+        args=(matrix, out_dir, "second", second_pair_staged, None),
+    )
+    first.start()
+    try:
+        assert first_markdown_published.wait(timeout=15)
+        second.start()
+        assert second_pair_staged.wait(timeout=15)
+        second.join(timeout=1)
+        assert second.is_alive(), "the second pair published while the first was open"
+        finish_first.set()
+        for process in (first, second):
+            process.join(timeout=15)
+            assert process.exitcode == 0
+    finally:
+        finish_first.set()
+        for process in (first, second):
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+
+    assert (out_dir / "report.md").read_text(encoding="utf-8") == "second"
+    assert (out_dir / "report.html").read_text(encoding="utf-8") == "second"

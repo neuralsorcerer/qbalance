@@ -1263,6 +1263,51 @@ def test_load_balanced_workload_accepts_legacy_payload_without_history(
 
 
 @pytest.mark.parametrize(
+    "error_key, message, failed_spec",
+    [
+        ("exec_error", "backend unavailable", {"optimization_level": 3}),
+        ("exec_error", "", {"optimization_level": 3}),
+        ("mthree_error", "calibration failed", {"mthree": True}),
+        ("zne_error", "folding failed", {"zne": True}),
+    ],
+)
+def test_legacy_stage_failures_are_infeasible_after_reload(
+    tmp_path, error_key, message, failed_spec
+):
+    failed = {
+        "spec": failed_spec,
+        "metrics": {"depth": 1, "objective_score": 1, error_key: message},
+    }
+    succeeded = {
+        "spec": {"optimization_level": 2},
+        "metrics": {"depth": 3, "objective_score": 3},
+    }
+    out = _write_saved_balanced_payload(
+        tmp_path,
+        {
+            "backend_spec": "fake:generic:2",
+            "objective": {"depth": 1.0},
+            "selections": {"c0": failed},
+            "baseline_metrics": {"c0": {"depth": 2}},
+            "evaluation_history": {"c0": [failed, succeeded]},
+        },
+    )
+
+    loaded = wl.load_balanced_workload(out)
+    diagnostics = loaded.selection_diagnostics()["c0"]
+    successful_row, failed_row = loaded.candidate_rankings()["c0"]
+
+    assert loaded.selections["c0"].metrics == failed["metrics"]
+    assert diagnostics["baseline_objective_score"] == 2
+    assert diagnostics["selected_objective_score"] is None
+    assert diagnostics["objective_improved"] is None
+    assert successful_row["selection_score"] == 3
+    assert successful_row["original_index"] == 1
+    assert failed_row["selected"] is True
+    assert failed_row["selection_score"] is None
+
+
+@pytest.mark.parametrize(
     ("payload", "message"),
     [
         (

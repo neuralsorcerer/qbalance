@@ -24,26 +24,14 @@ class _CalibrationSimulator:
     mitigated result -- changed from one run to the next.  Everything mthree
     reads besides ``run`` (``configuration()``, ``name``, ``version``,
     ``properties()``) is forwarded to the wrapped backend, which is never
-    modified: its own options stay as the caller set them. If the simulator
-    has no native X gate, translate M3's calibration prep on the same wires.
+    modified: its own options stay as the caller set them. Calibration prep
+    that falls outside the target basis is translated on its physical wires.
     """
 
-    def __init__(self, backend: Any, seed: Optional[int], *, translate: bool):
+    def __init__(self, backend: Any, seed: Optional[int], *, target: Any):
         self._backend = backend
         self._seed = None if seed is None else int(seed)
-        self._pass_manager = None
-        if translate:
-            from qiskit.circuit.equivalence_library import SessionEquivalenceLibrary
-            from qiskit.transpiler import PassManager
-            from qiskit.transpiler.passes import BasisTranslator
-
-            self._pass_manager = PassManager(
-                BasisTranslator(
-                    SessionEquivalenceLibrary,
-                    list(backend.target.operation_names),
-                    target=backend.target,
-                )
-            )
+        self._target = target
 
     def __getattr__(self, name: str) -> Any:
         # Read the wrapped backend from __dict__: before __init__ has set it
@@ -57,8 +45,17 @@ class _CalibrationSimulator:
 
     def run(self, run_input: Any, **options: Any) -> Any:
         """Run the calibration on its original physical qubits."""
-        if self._pass_manager is not None:
-            run_input = self._pass_manager.run(run_input, num_processes=1)
+        if self._target is not None:
+            from qbalance.execution.runner import _prepare_aer_pulse_aliases
+            from qbalance.transpile.suppression import translate_twirled_instances
+
+            batch = isinstance(run_input, list)
+            circuits = list(run_input) if batch else [run_input]
+            translated = translate_twirled_instances(
+                circuits, self._target, transform="M3 calibration"
+            )
+            translated = _prepare_aer_pulse_aliases(self._backend, translated)
+            run_input = translated if batch else translated[0]
         if self._seed is not None:
             options.setdefault("seed_simulator", self._seed)
         return self._backend.run(run_input, **options)
@@ -88,17 +85,27 @@ def _accepts_seed(backend: Any) -> bool:
 
 
 def _local_calibration_system(backend: Any, seed: Optional[int]) -> Any:
-    """Seed locally and translate prep when X is outside the simulator basis."""
-    basis = getattr(backend.configuration(), "basis_gates", None) or ()
-    translate = (
-        bool(basis)
-        and "x" not in basis
-        and getattr(backend, "target", None) is not None
-    )
+    """Seed locally and check calibration prep on the simulator's physical wires."""
+    from qiskit.circuit.library import XGate
+
+    from qbalance.transpile.noise_aware_layout import _gate_registration_supported
+
+    target = getattr(backend, "target", None)
+    supports = getattr(target, "instruction_supported", None)
+    width = getattr(target, "num_qubits", None)
+    preparation = XGate()
+    if not callable(supports) or (
+        isinstance(width, int)
+        and all(
+            _gate_registration_supported(target, "x", preparation, (qubit,))
+            for qubit in range(width)
+        )
+    ):
+        target = None
     seed = seed if seed is not None and _accepts_seed(backend) else None
-    if seed is None and not translate:
+    if seed is None and target is None:
         return backend
-    return _CalibrationSimulator(backend, seed, translate=translate)
+    return _CalibrationSimulator(backend, seed, target=target)
 
 
 def _calibration_system(backend: Any, seed: Optional[int] = None) -> Any:
@@ -293,7 +300,9 @@ def apply_mthree_mitigation(
     layout = _KeyLayout(raw_counts, clbits)
     projected = layout.project(raw_counts)
     mit = mthree.M3Mitigation(_calibration_system(backend))
-    mit.cals_from_system(measured_qubits, calibration_shots)
+    # Calibration prepares each physical wire once. Correction still needs
+    # a calibration matrix for every position in the measured bitstring.
+    mit.cals_from_system(list(dict.fromkeys(measured_qubits)), calibration_shots)
     quasi = mit.apply_correction(projected, measured_qubits)
     probs = quasi.nearest_probability_distribution()  # best-effort true probs
     # Convert to python dict, keyed like the counts that came in.
@@ -359,8 +368,8 @@ def mitigate_twirled_counts(
         raise ValueError("raw_counts must contain at least one shot")
 
     mit = mthree.M3Mitigation(_calibration_system(backend, seed))
-    mit.cals_from_system(measured_qubits, calibration_shots)
-    combined: Dict[str, float] = {}
+    mit.cals_from_system(list(dict.fromkeys(measured_qubits)), calibration_shots)
+    contributions: Dict[str, list[float]] = {}
     for counts, flip_map in zip(raw_counts, flip_maps):
         instance_shots = sum(counts.values())
         if instance_shots <= 0:
@@ -373,6 +382,9 @@ def mitigate_twirled_counts(
         )
         weight = instance_shots / total
         for key, value in untwirled.items():
-            combined[key] = combined.get(key, 0.0) + weight * value
+            contributions.setdefault(key, []).append(weight * value)
+    # Positive and negative quasi weights can cancel. Sum each outcome
+    # accurately before projecting so smaller terms survive that cancellation.
+    combined = {key: math.fsum(terms) for key, terms in contributions.items()}
     probs = QuasiDistribution(combined, shots=total).nearest_probability_distribution()
     return _normalize_probabilities({key: float(value) for key, value in probs.items()})

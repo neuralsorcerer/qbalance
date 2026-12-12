@@ -8,15 +8,30 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from dataclasses import asdict, dataclass, field, replace
+from decimal import Decimal
+from fractions import Fraction
 from io import BufferedRandom, BytesIO
+from numbers import Rational
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, cast
+from typing import (
+    Any,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    SupportsFloat,
+    Tuple,
+    cast,
+)
 from unicodedata import normalize
 
 import numpy as np
 
+from qbalance._qpy import dump_qpy, load_qpy
 from qbalance.errors import OptionalDependencyError
 from qbalance.logging import get_logger
 from qbalance.utils import (
@@ -36,6 +51,31 @@ log = get_logger(__name__)
 _SCHEDULED_INDEX_VERSION = 2
 
 
+def _directory_identity(path: Path, index_name: str) -> tuple[int, ...] | None:
+    """Identify a directory generation even when the directory inode is reused."""
+    try:
+        directory = path.stat()
+        index = (path / index_name).stat()
+    except OSError:
+        return None
+    return (
+        directory.st_dev,
+        directory.st_ino,
+        index.st_dev,
+        index.st_ino,
+        index.st_size,
+        index.st_mtime_ns,
+    )
+
+
+def _verify_directory_identity(
+    path: Path, index_name: str, expected: tuple[int, ...] | None, label: str
+) -> None:
+    """Reject a read that may straddle the publication of a replacement."""
+    if expected is None or _directory_identity(path, index_name) != expected:
+        raise ValueError(f"{label} directory {path} changed. Reload it and try again.")
+
+
 @dataclass
 class CircuitRecord:
     """A single circuit artifact and metadata entry.
@@ -46,6 +86,8 @@ class CircuitRecord:
         format: Serialization format, currently ``"qpy"`` or ``"qasm"``.
         metadata: Free-form JSON-serializable metadata for this record.
         schedule: Optional timing information recorded separately from QPY.
+        artifact_sha256: Optional digest of the QPY bytes for an unscheduled
+            circuit. Scheduled circuits can record it alongside their timing.
 
     Returns:
         A populated dataclass instance.
@@ -64,6 +106,20 @@ class CircuitRecord:
     format: str  # "qpy" | "qasm"
     metadata: Dict[str, Any] = field(default_factory=dict)
     schedule: dict[str, Any] | None = field(default=None, repr=False)
+    artifact_sha256: str | None = field(default=None, repr=False)
+
+    def _has_qpy_digest(self) -> bool:
+        return (
+            self.artifact_sha256 is not None
+            or (self.schedule or {}).get("qpy_sha256") is not None
+        )
+
+    def _verify_qpy_digest(self, digest: str) -> None:
+        schedule_digest = (self.schedule or {}).get("qpy_sha256")
+        if schedule_digest is not None and digest != schedule_digest:
+            raise ValueError("QPY file does not match its schedule")
+        if self.artifact_sha256 is not None and digest != self.artifact_sha256:
+            raise ValueError("QPY file does not match its dataset digest")
 
 
 def _index_payload(records: Iterable[CircuitRecord]) -> dict[str, Any]:
@@ -76,6 +132,8 @@ def _index_payload(records: Iterable[CircuitRecord]) -> dict[str, Any]:
             entry.pop("schedule")
         else:
             version = _SCHEDULED_INDEX_VERSION
+        if record.artifact_sha256 is None:
+            entry.pop("artifact_sha256")
         entries.append(entry)
     return {"version": version, "records": entries}
 
@@ -102,6 +160,9 @@ class CircuitDataset:
 
     root: Path
     records: List[CircuitRecord]
+    _root_identity: tuple[int, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __len__(self) -> int:
         """Return the number of records."""
@@ -114,6 +175,17 @@ class CircuitDataset:
     def iter_records(self) -> Iterable[CircuitRecord]:
         """Yield the records in dataset order."""
         yield from self.records
+
+    def _verify_root(self) -> None:
+        if self._root_identity is not None:
+            _verify_directory_identity(
+                self.root, DATASET_INDEX, self._root_identity, "Dataset"
+            )
+
+    def _view(self, records: list[CircuitRecord]) -> "CircuitDataset":
+        view = CircuitDataset(self.root, records)
+        view._root_identity = self._root_identity
+        return view
 
     def load_circuits(self) -> List[Any]:
         """Deserialize every record's circuit, in dataset order.
@@ -128,7 +200,9 @@ class CircuitDataset:
             OptionalDependencyError: If qiskit is not installed.
             ValueError: If a record has an unknown format, or its artifact is
                 missing, unreadable, or empty.  The message names the record.
+                Also raised when the loaded dataset's directory was replaced.
         """
+        self._verify_root()
         try:
             # ``from`` imports the submodule: ``qiskit.qpy`` is only an
             # attribute once something has imported it, which qiskit 2.0
@@ -149,22 +223,21 @@ class CircuitDataset:
             # loader can hit names the offending record.
             try:
                 if rec.format == "qpy":
-                    expected_digest = (rec.schedule or {}).get("qpy_sha256")
-                    if expected_digest is None:
+                    if not rec._has_qpy_digest():
                         with path.open("rb") as f:
-                            loaded = qpy.load(f)
+                            loaded = load_qpy(qpy, f)
                     else:
                         # Check and load one snapshot. An in-place rewrite can
                         # change an open file between hashing and decoding.
                         payload = path.read_bytes()
-                        if stable_hash_bytes(payload) != expected_digest:
-                            raise ValueError("QPY file does not match its schedule")
-                        loaded = qpy.load(BytesIO(payload))
+                        rec._verify_qpy_digest(stable_hash_bytes(payload))
+                        loaded = load_qpy(qpy, BytesIO(payload))
                 else:
                     loaded = [QuantumCircuit.from_qasm_file(str(path))]
                 if loaded and rec.schedule is not None:
                     restore_circuit_schedule(loaded[0], rec.schedule)
             except Exception as e:
+                self._verify_root()
                 raise ValueError(
                     f"Record at index {index} ({rec.name!r}) has an unreadable "
                     f"{rec.format} artifact {rec.artifact!r}: {e}"
@@ -175,10 +248,11 @@ class CircuitDataset:
                     f"no circuit in {rec.artifact!r}"
                 )
             circuits.append(loaded[0])
+        self._verify_root()
         return circuits
 
     def split(
-        self, seed: int = 0, frac_train: float = 0.8
+        self, seed: int = 0, frac_train: SupportsFloat = 0.8
     ) -> Tuple["CircuitDataset", "CircuitDataset"]:
         """Split the records at random into a train and a test dataset.
 
@@ -186,7 +260,8 @@ class CircuitDataset:
         first ``round(frac_train * len(self))`` of them (Python's ``round``,
         halves to even) form the train half.  ``frac_train`` of 0 or 1 puts
         every record, unshuffled, in one half.  Both halves share this
-        dataset's root.
+        dataset's root. Decimal, rational, and extended-precision NumPy
+        fractions retain their precision when the cutoff is computed.
 
         Args:
             seed (default: 0): Seed of the shuffle.
@@ -199,43 +274,75 @@ class CircuitDataset:
             ValueError: If ``frac_train`` is not a finite, non-boolean number
                 in ``[0, 1]``.
         """
-        fraction_error = "frac_train must be a finite numeric non-boolean scalar in the inclusive range [0, 1]."
-        if isinstance(
-            frac_train,
-            (bool, np.bool_, complex, np.complexfloating, str, bytes, bytearray),
-        ) or not np.isscalar(frac_train):
-            raise ValueError(fraction_error)
-
-        try:
-            frac = float(cast(float, frac_train))
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(fraction_error) from exc
-        if not np.isfinite(frac):
-            raise ValueError(fraction_error)
-        if frac < 0.0 or frac > 1.0:
-            raise ValueError("frac_train must be in the inclusive range [0, 1].")
-
+        frac = _split_fraction(frac_train)
         n_records = len(self.records)
         # Fast paths avoid allocation and RNG work for deterministic outputs.
-        if n_records == 0:
-            return CircuitDataset(self.root, []), CircuitDataset(self.root, [])
-        if frac == 0.0:
-            return CircuitDataset(self.root, []), CircuitDataset(
-                self.root, list(self.records)
-            )
-        if frac == 1.0:
-            return CircuitDataset(self.root, list(self.records)), CircuitDataset(
-                self.root, []
-            )
+        if n_records == 0 or frac == 0:
+            return self._view([]), self._view(list(self.records))
+        if frac == 1:
+            return self._view(list(self.records)), self._view([])
 
         rng = np.random.default_rng(seed)
         idx = np.arange(n_records)
         rng.shuffle(idx)
-        cut = int(round(frac * n_records))
+        if isinstance(frac, Decimal):
+            # Below this bound the product is less than half a record.
+            # Avoid building a huge power of ten for tiny decimal fractions.
+            cut = (
+                0
+                if frac.adjusted() < -len(str(2 * n_records))
+                else round(Fraction(frac) * n_records)
+            )
+        else:
+            cut = round(frac * n_records)
         cut = min(max(cut, 0), n_records)
         train = [self.records[i] for i in idx[:cut]]
         test = [self.records[i] for i in idx[cut:]]
-        return CircuitDataset(self.root, train), CircuitDataset(self.root, test)
+        return self._view(train), self._view(test)
+
+
+def _split_fraction(value: SupportsFloat) -> float | Decimal | Fraction:
+    """Validate the split fraction without rounding an exact input."""
+    invalid = "frac_train must be a finite numeric non-boolean scalar in the inclusive range [0, 1]."
+    if isinstance(
+        value,
+        (
+            bool,
+            np.bool_,
+            complex,
+            np.complexfloating,
+            np.datetime64,
+            np.timedelta64,
+            str,
+            bytes,
+            bytearray,
+        ),
+    ) or not np.isscalar(value):
+        raise ValueError(invalid)
+
+    try:
+        if isinstance(value, Decimal):
+            fraction: float | Decimal | Fraction = value
+            finite = value.is_finite()
+        elif isinstance(value, Rational):
+            fraction = Fraction(int(value.numerator), int(value.denominator))
+            finite = True
+        elif isinstance(value, np.floating) and (
+            np.finfo(value.dtype).nmant > np.finfo(float).nmant
+            or np.finfo(value.dtype).minexp < np.finfo(float).minexp
+        ):
+            fraction = Fraction(*value.as_integer_ratio())
+            finite = True
+        else:
+            fraction = float(value)
+            finite = math.isfinite(fraction)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(invalid) from exc
+    if not finite:
+        raise ValueError(invalid)
+    if fraction < 0 or fraction > 1:
+        raise ValueError("frac_train must be in the inclusive range [0, 1].")
+    return fraction
 
 
 DATASET_INDEX = "qbalance_dataset.json"
@@ -505,15 +612,16 @@ def _save_dataset(
             used_artifacts.add(artifact.casefold())
             out = tmp_dir / artifact
             schedule = _circuit_schedule(qc)
-            with out.open("w+b" if schedule is not None else "wb") as f:
+            with out.open("w+b") as f:
                 # A record represents exactly one circuit. Let QPY reject an
                 # accidental nested collection instead of writing an ensemble.
-                qpy.dump([qc], f)
-                if schedule is not None:
-                    f.seek(0)
-                    schedule["qpy_sha256"] = hashlib.file_digest(
-                        cast(BufferedRandom, f), "sha256"
-                    ).hexdigest()
+                dump_qpy(qpy, [qc], f)
+                f.seek(0)
+                digest = hashlib.file_digest(
+                    cast(BufferedRandom, f), "sha256"
+                ).hexdigest()
+            if schedule is not None:
+                schedule["qpy_sha256"] = digest
             records.append(
                 CircuitRecord(
                     name=name,
@@ -521,12 +629,16 @@ def _save_dataset(
                     format="qpy",
                     metadata=record_metadata,
                     schedule=schedule,
+                    artifact_sha256=digest if schedule is None else None,
                 )
             )
 
         dump_json(tmp_dir / DATASET_INDEX, _index_payload(records))
+        identity = _directory_identity(tmp_dir, DATASET_INDEX)
 
-    return CircuitDataset(dataset_dir, records)
+    dataset = CircuitDataset(dataset_dir, records)
+    dataset._root_identity = identity
+    return dataset
 
 
 def load_dataset(dataset_dir: Path) -> CircuitDataset:
@@ -549,9 +661,10 @@ def load_dataset(dataset_dir: Path) -> CircuitDataset:
         OSError: If the index cannot be read (``FileNotFoundError`` when
             ``dataset_dir`` holds none).
         ValueError: If the index is not valid JSON or violates the rules
-            above.
+            above, or if the directory was replaced during the read.
     """
     dataset_dir = Path(dataset_dir)
+    identity = _directory_identity(dataset_dir, DATASET_INDEX)
     idx = load_json(dataset_dir / DATASET_INDEX)
     if not isinstance(idx, dict):
         raise ValueError("Dataset index must be a JSON object.")
@@ -614,12 +727,25 @@ def load_dataset(dataset_dir: Path) -> CircuitDataset:
         if schedule is not None and not isinstance(schedule, dict):
             raise ValueError(f"Record at index {i} has non-object schedule.")
 
+        digest = raw_record.get("artifact_sha256") if fmt == "qpy" else None
+        if digest is not None:
+            if (
+                not isinstance(digest, str)
+                or re.fullmatch("[0-9a-fA-F]{64}", digest) is None
+            ):
+                raise ValueError(
+                    f"Record at index {i} has an invalid artifact SHA-256 digest."
+                )
+            digest = digest.lower()
+
         artifact_path = dataset_dir / artifact
         if not artifact_path.exists():
+            _verify_directory_identity(dataset_dir, DATASET_INDEX, identity, "Dataset")
             raise ValueError(
                 f"Record at index {i} points to missing artifact: {artifact!r}."
             )
         if not artifact_path.is_file():
+            _verify_directory_identity(dataset_dir, DATASET_INDEX, identity, "Dataset")
             raise ValueError(
                 f"Record at index {i} points to non-file artifact: {artifact!r}."
             )
@@ -631,10 +757,14 @@ def load_dataset(dataset_dir: Path) -> CircuitDataset:
                 format=fmt,
                 metadata=metadata,
                 schedule=schedule,
+                artifact_sha256=digest,
             )
         )
 
-    return CircuitDataset(dataset_dir, records)
+    _verify_directory_identity(dataset_dir, DATASET_INDEX, identity, "Dataset")
+    dataset = CircuitDataset(dataset_dir, records)
+    dataset._root_identity = identity
+    return dataset
 
 
 def _dataset_files(dataset: CircuitDataset) -> Iterable[Path]:

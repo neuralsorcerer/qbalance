@@ -6,6 +6,7 @@
 
 import math
 from decimal import Decimal
+from fractions import Fraction
 from sys import float_info
 from types import SimpleNamespace
 
@@ -231,6 +232,38 @@ def test_summary_counts_comparable_out_of_range_deltas(
     assert f"objective deltas: {expected} unchanged=0/{len(names)}" in result.summary()
 
 
+def test_summary_averages_objective_deltas_before_rounding(tmp_path):
+    dataset = save_dataset(
+        tmp_path / "dataset",
+        [QuantumCircuit(1, name=name) for name in ("increased", "decreased")],
+    )
+    spec = StrategySpec()
+    result = workload.BalancedWorkload(
+        dataset,
+        "fake:generic:2",
+        {
+            "increased": Strategy(spec, {"depth": 2, "compile_time_s": 1}),
+            "decreased": Strategy(spec, {"depth": 1, "compile_time_s": 0}),
+        },
+        baseline_metrics={
+            "increased": {"depth": 1, "compile_time_s": 0},
+            "decreased": {"depth": 2, "compile_time_s": 0},
+        },
+        objective=Objective({"depth": 1.0, "compile_time_s": 1e-16}),
+    )
+
+    diagnostics = result.selection_diagnostics()
+    assert diagnostics["increased"]["objective_delta"] == 1.0
+    assert diagnostics["decreased"]["objective_delta"] == -1.0
+    expected = "objective deltas: mean=5e-17 improved=1/2 unchanged=0/2"
+    assert expected in result.summary()
+
+    output = tmp_path / "balanced"
+    result.save(output)
+    assert expected in (output / "summary.txt").read_text(encoding="utf-8")
+    assert expected in workload.load_balanced_workload(output).summary()
+
+
 def test_summary_keeps_comparison_when_delta_underflows(measured_workload):
     base = 1.0
     result = workload.BalancedWorkload(
@@ -390,6 +423,83 @@ def test_workload_reports_keep_distinct_large_integer_metrics(measured_workload)
         "delta": -1.0,
         "relative_delta": -1 / (base + 1),
     }
+
+
+@pytest.mark.parametrize("scalar_type", [Decimal, Fraction, np.longdouble])
+def test_workload_distribution_reports_keep_exact_metric_values(
+    measured_workload, scalar_type
+):
+    if scalar_type is np.longdouble:
+        if np.finfo(np.longdouble).nmant == np.finfo(float).nmant:
+            pytest.skip("longdouble has the same precision as float")
+        upper = np.nextafter(np.longdouble("0.5"), np.longdouble("1.0"))
+        gap = float(upper - np.longdouble("0.5"))
+    else:
+        upper = scalar_type("0.5000000000000000001")
+        gap = 1e-19
+    boxed = np.empty((), dtype=object)
+    boxed[()] = upper
+    result = workload.BalancedWorkload(
+        measured_workload.dataset,
+        "fake:generic:2",
+        {
+            "trial": Strategy(
+                StrategySpec(), {"depth": Decimal(2**53 + 1), "estimated_error": boxed}
+            )
+        },
+        baseline_metrics={"trial": {"depth": float(2**53), "estimated_error": 0.5}},
+    )
+
+    assert result.covars()["estimated_error"] == {"emd": gap, "cvm": gap, "ks": 1.0}
+    assert result.covars()["depth"] == {"emd": 1.0, "cvm": 1.0, "ks": 1.0}
+    assert "dist[depth]: EMD=1  CVM=1  KS=1" in result.summary()
+
+
+def test_distribution_reports_skip_unsupported_samples_without_losing_the_rest(
+    measured_workload,
+):
+    nested = np.empty((), dtype=object)
+    nested[()] = np.array([2])
+    candidate = StrategySpec()
+    result = workload.BalancedWorkload(
+        measured_workload.dataset,
+        "fake:generic:2",
+        {
+            "trial": Strategy(candidate, {"depth": 3}),
+            "invalid": Strategy(candidate, {"depth": nested}),
+        },
+        baseline_metrics={
+            "trial": {"depth": 2},
+            "invalid": {"depth": Decimal("1e-400")},
+        },
+    )
+
+    assert result.covars()["depth"] == {"emd": 1.0, "cvm": 1.0, "ks": 1.0}
+    assert "dist[depth]: EMD=1  CVM=1  KS=1" in result.summary()
+
+
+def test_saved_summary_matches_the_persisted_metric_precision(
+    measured_workload, tmp_path
+):
+    if np.finfo(np.longdouble).nmant == np.finfo(float).nmant:
+        pytest.skip("longdouble has the same precision as float")
+    lower = np.longdouble("0.5")
+    upper = np.nextafter(lower, np.longdouble("1.0"))
+    result = workload.BalancedWorkload(
+        measured_workload.dataset,
+        "fake:generic:2",
+        {"trial": Strategy(StrategySpec(), {"depth": upper})},
+        baseline_metrics={"trial": {"depth": lower}},
+    )
+
+    assert result.covars()["depth"]["ks"] == 1.0
+    export = tmp_path / "exact-workload"
+    result.save(export)
+    restored = workload.load_balanced_workload(export)
+    assert (export / "summary.txt").read_text(
+        encoding="utf-8"
+    ) == restored.summary() + "\n"
+    assert restored.covars()["depth"] == {"emd": 0.0, "cvm": 0.0, "ks": 0.0}
 
 
 def test_workload_reports_treat_masked_scalar_metrics_as_missing(

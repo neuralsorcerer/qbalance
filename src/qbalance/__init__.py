@@ -7,6 +7,7 @@
 from importlib.metadata import PackageNotFoundError as _PackageNotFoundError
 from importlib.metadata import version as _installed_version
 
+from qbalance._qpy import load_qpy_circuits
 from qbalance._version import __version__ as _fallback_version
 from qbalance.dataset import CircuitDataset, load_data, load_dataset, save_dataset
 from qbalance.objectives import Objective, default_objective, load_objective
@@ -34,6 +35,7 @@ __all__ = [
     "__version__",
     "CircuitDataset",
     "load_dataset",
+    "load_qpy_circuits",
     "save_dataset",
     "load_data",
     "Objective",

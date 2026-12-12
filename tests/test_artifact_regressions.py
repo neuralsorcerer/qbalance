@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import errno
 import json
+import multiprocessing
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from io import BytesIO
+from pathlib import Path
 from threading import Barrier
 from unicodedata import normalize
 from zipfile import ZipFile
@@ -14,6 +17,7 @@ import pytest
 from qiskit import QuantumCircuit, qpy, transpile
 from qiskit.providers.fake_provider import GenericBackendV2
 
+from qbalance._qpy import _uses_rust_qpy
 from qbalance.cache import (
     get_entry,
     load_compiled,
@@ -265,6 +269,87 @@ def test_failed_cache_update_keeps_previous_circuit_and_metadata(tmp_path):
     assert circuit.name == meta["source"] == "old"
 
 
+@pytest.mark.parametrize("previous", ["missing", "same-circuit", "different-circuit"])
+def test_cache_circuit_write_failure_rolls_back_metadata(
+    tmp_path, monkeypatch, previous
+):
+    from qbalance import cache
+
+    entry = get_entry("cache-publication", tmp_path)
+    original = QuantumCircuit(1, name="original")
+    original.x(0)
+    if previous != "missing":
+        save_compiled(entry, original, {"source": "original"})
+    replacement = original.copy() if previous == "same-circuit" else QuantumCircuit(2)
+    original_write = cache.atomic_write_bytes
+
+    def fail_qpy_write(path, payload):
+        if path.name == "compiled.qpy":
+            raise OSError(errno.ENOSPC, "compiled circuit write failed")
+        original_write(path, payload)
+
+    monkeypatch.setattr(cache, "atomic_write_bytes", fail_qpy_write)
+    with pytest.raises(OSError, match="compiled circuit write failed"):
+        save_compiled(entry, replacement, {"source": "replacement"})
+
+    if previous == "missing":
+        assert load_compiled(entry) is None
+        assert list(entry.dir.iterdir()) == []
+    else:
+        restored, metadata = load_compiled(entry)
+        assert restored == original
+        assert metadata == {"source": "original"}
+        assert {path.name for path in entry.dir.iterdir()} == {
+            "compiled.qpy",
+            "meta.json",
+        }
+
+
+@pytest.mark.parametrize("rollback_fails", [False, True])
+def test_cache_metadata_recovery_without_hard_links(
+    tmp_path, monkeypatch, rollback_fails
+):
+    from qbalance import cache
+
+    entry = get_entry("cache-recovery", tmp_path)
+    old = QuantumCircuit(1, name="original")
+    save_compiled(entry, old, {"source": "original"})
+    meta_path = entry.dir / "meta.json"
+    old_metadata = meta_path.read_bytes()
+    original_write = cache.atomic_write_bytes
+    original_link = cache.os.link
+
+    def cannot_link_metadata(source, destination):
+        if source == meta_path:
+            raise OSError(errno.EOPNOTSUPP, "hard links are unavailable")
+        original_link(source, destination)
+
+    def fail_qpy_write(path, payload):
+        if path.name == "compiled.qpy":
+            raise OSError(errno.ENOSPC, "compiled circuit write failed")
+        original_write(path, payload)
+
+    def fail_restore(source, destination):
+        raise PermissionError(errno.EACCES, "cannot restore previous cache metadata")
+
+    monkeypatch.setattr(cache.os, "link", cannot_link_metadata)
+    monkeypatch.setattr(cache, "atomic_write_bytes", fail_qpy_write)
+    if rollback_fails:
+        monkeypatch.setattr(cache, "_replace_with_retry", fail_restore)
+
+    with pytest.raises(OSError, match="compiled circuit write failed") as error:
+        save_compiled(entry, QuantumCircuit(2), {"source": "replacement"})
+
+    if rollback_fails:
+        (recovery,) = entry.dir.glob(".qbalance-cache-*/meta.json")
+        assert recovery.read_bytes() == old_metadata
+        assert str(recovery) in error.value.__notes__[0]
+    else:
+        assert meta_path.read_bytes() == old_metadata
+        assert load_compiled(entry) == (old, {"source": "original"})
+        assert list(entry.dir.glob(".qbalance-cache-*")) == []
+
+
 def _numeric_metrics():
     return {
         "depth": np.int64(3),
@@ -346,7 +431,7 @@ def test_compiled_cache_rejects_schedule_for_a_different_instruction_count(tmp_p
 
 
 @pytest.mark.parametrize(
-    "damaged_maps", [[], [None], [{"0": "invalid"}], [{"wrong": 1}], [{"5": 1}]]
+    "damaged_maps", [[], [None], [{}], [{"0": "invalid"}], [{"wrong": 1}], [{"5": 1}]]
 )
 def test_workload_recompiles_when_cached_measurement_flip_maps_are_damaged(
     tmp_path, damaged_maps
@@ -382,17 +467,26 @@ def test_workload_recompiles_when_cached_measurement_flip_maps_are_damaged(
     ]
 
 
-def test_cache_does_not_replace_a_valid_entry_with_damaged_flip_maps(tmp_path):
+@pytest.mark.parametrize(
+    "damaged", [{"measurement_flip_maps": [None]}, {"measurement_flip_maps": [{}]}]
+)
+def test_cache_does_not_replace_a_valid_entry_with_damaged_flip_maps(tmp_path, damaged):
     original = QuantumCircuit(1, 1, name="original")
     original.measure(0, 0)
     entry = get_entry("flip-map", tmp_path)
-    save_compiled(entry, original, {"measurement_flip_maps": [{0: 1}]})
+    # The two fields can use different JSON spellings of the same correction.
+    save_compiled(
+        entry,
+        original,
+        {"measurement_flip_map": {0: 3}, "measurement_flip_maps": [{"0": True}]},
+    )
 
     with pytest.raises(ValueError, match="cache measurement flip map"):
-        save_compiled(entry, original, {"measurement_flip_maps": [None]})
+        save_compiled(entry, original, {"measurement_flip_map": {0: 1}, **damaged})
 
     restored, metrics = load_compiled(entry)
     assert restored == original
+    assert metrics["measurement_flip_map"] == {0: 1}
     assert metrics["measurement_flip_maps"] == [{0: 1}]
 
 
@@ -416,6 +510,1643 @@ def _scheduled_bell():
     circuit.cx(0, 1)
     circuit.measure([0, 1], [0, 1])
     return transpile(circuit, GenericBackendV2(2, seed=0), scheduling_method="alap")
+
+
+@pytest.fixture(params=["append", "delete"])
+def edited_scheduled_bell(request):
+    scheduled = _scheduled_bell()
+    edited = scheduled.copy()
+    if request.param == "append":
+        edited.x(0)
+    else:
+        del edited.data[-1]
+    return scheduled, edited
+
+
+def test_saved_dataset_omits_stale_schedule(tmp_path, edited_scheduled_bell):
+    scheduled, edited = edited_scheduled_bell
+    source = save_dataset(tmp_path / "dataset", [scheduled, edited])
+
+    kept, restored = load_dataset(source.root).load_circuits()
+
+    assert kept.op_start_times == scheduled.op_start_times
+    assert restored.data == edited.data
+    assert getattr(restored, "op_start_times", None) is None
+
+
+def test_compiled_cache_omits_stale_schedule(tmp_path, edited_scheduled_bell):
+    scheduled, edited = edited_scheduled_bell
+    entry = get_entry("edited-schedule", tmp_path)
+    save_compiled(entry, [scheduled, edited], {})
+
+    (kept, restored), _ = load_compiled_ensemble(entry)
+
+    assert kept.op_start_times == scheduled.op_start_times
+    assert restored.data == edited.data
+    assert getattr(restored, "op_start_times", None) is None
+
+
+@pytest.fixture(params=["dataset", "cache"])
+def circuit_round_trip(tmp_path, request):
+    def round_trip(circuit):
+        if request.param == "dataset":
+            source = save_dataset(tmp_path / "dataset", [circuit], overwrite=True)
+            return load_dataset(source.root).load_circuits()[0]
+        entry = get_entry("schedule-round-trip", tmp_path)
+        save_compiled(entry, circuit, {})
+        return load_compiled(entry)[0]
+
+    return round_trip
+
+
+@pytest.mark.parametrize("magnitude, unit", [(0.125, "ns"), (6000, "ps"), (0.25, "s")])
+def test_artifact_round_trip_preserves_physical_delay_and_metadata(
+    circuit_round_trip, magnitude, unit
+):
+    from qiskit.circuit import Delay
+
+    circuit = QuantumCircuit(1, name="timed")
+    delay = Delay(magnitude, unit)
+    delay.label = "clock label"
+    circuit.append(delay, [0])
+    circuit.x(0)
+    metadata_key = "_qbalance_qpy_delays"
+    circuit.metadata = {
+        metadata_key: {"format": "qbalance.delay.v1", "instructions": {}},
+        "owner": "fixture",
+    }
+    circuit._op_start_times = [0, magnitude]
+    circuit._duration = magnitude
+    circuit._unit = unit
+
+    restored = circuit_round_trip(circuit)
+
+    assert restored.data == circuit.data
+    assert restored.data[0].operation.label == "clock label"
+    assert restored.metadata == circuit.metadata
+    assert restored.op_start_times == circuit.op_start_times
+    assert circuit.data[0].operation.unit == unit
+    assert circuit.data[0].operation.duration == magnitude
+    assert circuit.data[0].operation.label == "clock label"
+    assert circuit.metadata[metadata_key]["instructions"] == {}
+
+
+def test_artifact_round_trip_preserves_a_switch_label_with_a_physical_delay(
+    circuit_round_trip,
+):
+    from qiskit.circuit import ClassicalRegister, Delay, SwitchCaseOp
+    from qiskit.circuit.controlflow import CASE_DEFAULT
+
+    circuit = QuantumCircuit(2, 1, global_phase=0.37, metadata={"source": "timing"})
+    selector = ClassicalRegister(2, "selector")
+    circuit.add_register(selector)
+    selected = QuantumCircuit(1, 2, global_phase=0.13, metadata={"arm": "selected"})
+    wait = Delay(3.25, "ns")
+    wait.label = "physical wait"
+    selected.append(wait, [0])
+    otherwise = QuantumCircuit(1, 2, global_phase=0.19, metadata={"arm": "default"})
+    otherwise.z(0)
+    circuit.append(
+        SwitchCaseOp(
+            selector,
+            [((0, 2), selected), (CASE_DEFAULT, otherwise)],
+            label="timing_switch",
+        ),
+        [1],
+        selector[:],
+    )
+
+    restored = circuit_round_trip(circuit)
+
+    (entry,) = restored.data
+    assert isinstance(entry.operation, SwitchCaseOp)
+    assert entry.operation.label == "timing_switch"
+    assert entry.operation.target == restored.cregs[1]
+    assert entry.qubits == (restored.qubits[1],)
+    assert entry.clbits == tuple(restored.cregs[1])
+    (values, body), (remaining, default) = entry.operation.cases_specifier()
+    assert values == (0, 2)
+    assert remaining == (CASE_DEFAULT,)
+    assert body == selected
+    assert body.metadata == selected.metadata
+    assert body.data[0].operation.duration == 3.25
+    assert body.data[0].operation.unit == "ns"
+    assert body.data[0].operation.label == "physical wait"
+    assert default == otherwise
+    assert default.metadata == otherwise.metadata
+    assert restored.global_phase == circuit.global_phase
+    assert restored.metadata == circuit.metadata
+    assert circuit.data[0].operation.label == "timing_switch"
+
+
+def test_artifact_round_trip_preserves_native_open_cx_labels(circuit_round_trip):
+    from qiskit.circuit import SwitchCaseOp
+    from qiskit.circuit.controlflow import CASE_DEFAULT
+    from qiskit.circuit.library import CXGate
+    from qiskit.quantum_info import Operator
+
+    from qbalance.cache import fingerprint_circuit
+
+    caller_metadata = {
+        "scope": "caller",
+        "_qbalance_qpy_delays": {"format": "qbalance.delay.v1", "instructions": {}},
+    }
+    source = QuantumCircuit(3, 2, global_phase=0.37, metadata={**caller_metadata})
+    source.append(CXGate(ctrl_state=0, label="root_open"), [2, 0])
+    selected = QuantumCircuit(2, 2, global_phase=0.13, metadata={"scope": "branch"})
+    selected.append(CXGate(ctrl_state=0, label="branch_open"), [1, 0])
+    selected.append(CXGate(label="branch_closed"), [0, 1])
+    selected.append(CXGate(ctrl_state=0), [1, 0])
+    otherwise = QuantumCircuit(2, 2, global_phase=0.25)
+    otherwise.z(0)
+    source.append(
+        SwitchCaseOp(
+            source.cregs[0],
+            [((0, 2), selected), (CASE_DEFAULT, otherwise)],
+            label="selection",
+        ),
+        [0, 2],
+        [0, 1],
+    )
+
+    restored = circuit_round_trip(source)
+
+    different_label = source.copy_empty_like()
+    different_label.append(CXGate(ctrl_state=0, label="different_open"), [2, 0])
+    different_label.append(source.data[1])
+    assert fingerprint_circuit(source) != fingerprint_circuit(different_label)
+    assert restored.global_phase == source.global_phase
+    assert restored.metadata == source.metadata == caller_metadata
+    root, switch = restored.data
+    assert root.qubits == (restored.qubits[2], restored.qubits[0])
+    assert isinstance(root.operation, CXGate)
+    assert root.operation.base_class is CXGate
+    assert (root.operation.ctrl_state, root.operation.label) == (0, "root_open")
+    assert Operator(root.operation).data == pytest.approx(
+        Operator(source.data[0].operation).data, abs=1e-14
+    )
+    assert isinstance(switch.operation, SwitchCaseOp)
+    assert switch.operation.label == "selection"
+    assert switch.operation.target == restored.cregs[0]
+    assert switch.qubits == (restored.qubits[0], restored.qubits[2])
+    assert switch.clbits == tuple(restored.clbits)
+    (group, body), (fallback, default) = switch.operation.cases_specifier()
+    assert (group, fallback) == ((0, 2), (CASE_DEFAULT,))
+    assert default == otherwise
+    assert body.global_phase == selected.global_phase
+    assert body.metadata == selected.metadata
+    expected = [
+        (0, "branch_open", (1, 0)),
+        (1, "branch_closed", (0, 1)),
+        (0, None, (1, 0)),
+    ]
+    actual = []
+    for entry in body.data:
+        assert isinstance(entry.operation, CXGate)
+        assert entry.operation.base_class is CXGate
+        qargs = tuple(body.find_bit(bit).index for bit in entry.qubits)
+        actual.append((entry.operation.ctrl_state, entry.operation.label, qargs))
+    assert actual == expected
+    assert Operator(body).data == pytest.approx(Operator(selected).data, abs=1e-14)
+    assert source.data[0].operation.label == "root_open"
+    assert selected.data[0].operation.label == "branch_open"
+
+
+@pytest.mark.parametrize(
+    "version",
+    [qpy.QPY_COMPATIBILITY_VERSION, qpy.QPY_VERSION],
+    ids=["compatibility-version", "native-version"],
+)
+def test_load_qpy_circuits_reads_stock_open_cx_labels(tmp_path, version):
+    from qiskit.circuit import SwitchCaseOp
+    from qiskit.circuit.library import CXGate
+    from qiskit.quantum_info import Operator
+
+    from qbalance import load_qpy_circuits
+
+    source = QuantumCircuit(3, 1, global_phase=0.37, metadata={"label": "L"})
+    body = QuantumCircuit(2, 1, global_phase=0.13)
+    body.append(CXGate(ctrl_state=0, label="L"), [1, 0])
+    body.append(CXGate(label="L"), [0, 1])
+    source.append(SwitchCaseOp(source.clbits[0], [(0, body)], label="L"), [0, 2], [0])
+    path = tmp_path / "stock.qpy"
+    with path.open("wb") as handle:
+        qpy.dump(source, handle, version=version)
+
+    (restored,) = load_qpy_circuits(path)
+
+    (switch,) = restored.data
+    assert restored.global_phase == source.global_phase
+    assert restored.metadata == {"label": "L"}
+    assert switch.qubits == (restored.qubits[0], restored.qubits[2])
+    assert switch.clbits == tuple(restored.clbits)
+    assert switch.operation.label == "L"
+    assert switch.operation.target == restored.clbits[0]
+    ((values, block),) = switch.operation.cases_specifier()
+    assert values == (0,)
+    assert block.global_phase == body.global_phase
+    opened, closed = block.data
+    assert opened.qubits == (block.qubits[1], block.qubits[0])
+    assert closed.qubits == tuple(block.qubits)
+    for entry, state in [(opened, 0), (closed, 1)]:
+        assert isinstance(entry.operation, CXGate)
+        assert entry.operation.base_class is CXGate
+        assert (entry.operation.ctrl_state, entry.operation.label) == (state, "L")
+    assert Operator(block).data == pytest.approx(Operator(body).data, abs=1e-14)
+
+
+@pytest.fixture
+def native_open_control_program():
+    from qiskit.circuit import SwitchCaseOp
+    from qiskit.circuit.library import (
+        C3SXGate,
+        C3XGate,
+        C4XGate,
+        CCXGate,
+        CCZGate,
+        CHGate,
+        CSdgGate,
+        CSGate,
+        CSwapGate,
+        CSXGate,
+        CYGate,
+        CZGate,
+        MCXGate,
+        XGate,
+    )
+
+    source = QuantumCircuit(6, 1, global_phase=0.37, metadata={"label": "L"})
+    body = QuantumCircuit(5, 1, global_phase=0.13)
+    for gate in (
+        CYGate,
+        CZGate,
+        CHGate,
+        CSGate,
+        CSdgGate,
+        CSXGate,
+        CCXGate,
+        C3XGate,
+        CSwapGate,
+        CCZGate,
+        C3SXGate,
+    ):
+        closed = gate()
+        partial = closed.ctrl_state >> 1
+        qargs = list(reversed(range(closed.num_qubits)))
+        body.append(gate(ctrl_state=partial, label="L"), qargs)
+    body.append(CCXGate(ctrl_state=2, label="L"), [2, 0, 1])
+    body.append(C3XGate(ctrl_state=5, label="L"), [1, 3, 0, 2])
+    for state in (7, 13, 15):
+        body.append(C4XGate(ctrl_state=state, label="L"), [1, 4, 3, 0, 2])
+    if _uses_rust_qpy(qpy):
+        body.append(MCXGate(4, ctrl_state=15, label="L"), [1, 4, 3, 0, 2])
+    body.append(CCXGate(label="L"), [1, 2, 0])
+    body.append(XGate(label="L"), [3])
+    wrapped = QuantumCircuit(3, name="wrapped_control", global_phase=0.19)
+    wrapped.append(CSwapGate(ctrl_state=0, label="L"), [2, 0, 1])
+    body.append(wrapped.to_gate(label="L"), [2, 3, 1])
+    source.append(
+        SwitchCaseOp(source.clbits[0], [(0, body)], label="L"), [4, 1, 3, 0, 5], [0]
+    )
+    return source
+
+
+def _assert_native_open_controls_restored(restored, source):
+    from qiskit.quantum_info import Operator
+
+    (switch,) = restored.data
+    assert restored.metadata == source.metadata
+    assert restored.global_phase == source.global_phase
+    assert switch.operation.label == "L"
+    assert switch.operation.target == restored.clbits[0]
+    assert switch.clbits == tuple(restored.clbits)
+    assert switch.qubits == tuple(restored.qubits[index] for index in (4, 1, 3, 0, 5))
+    ((cases, actual),) = switch.operation.cases_specifier()
+    assert cases == (0,)
+    (expected,) = source.data[0].operation.blocks
+    assert actual.global_phase == expected.global_phase
+    for entry, original in zip(actual.data, expected.data, strict=True):
+        assert entry.operation.base_class is original.operation.base_class
+        assert entry.operation.name == original.operation.name
+        assert entry.operation.label == original.operation.label
+        assert getattr(entry.operation, "ctrl_state", None) == getattr(
+            original.operation, "ctrl_state", None
+        )
+        assert tuple(actual.find_bit(bit).index for bit in entry.qubits) == tuple(
+            expected.find_bit(bit).index for bit in original.qubits
+        )
+    wrapped = actual.data[-1].operation.definition
+    (entry,) = wrapped.data
+    original = expected.data[-1].operation.definition.data[0].operation
+    assert entry.operation.base_class is original.base_class
+    assert (entry.operation.ctrl_state, entry.operation.label) == (0, "L")
+    assert entry.qubits == (wrapped.qubits[2], wrapped.qubits[0], wrapped.qubits[1])
+    assert Operator(actual).data == pytest.approx(Operator(expected).data, abs=1e-14)
+
+
+def test_artifact_round_trip_preserves_other_native_open_control_labels(
+    circuit_round_trip, native_open_control_program
+):
+    restored = circuit_round_trip(native_open_control_program)
+    _assert_native_open_controls_restored(restored, native_open_control_program)
+
+
+@pytest.fixture
+def native_mcx_program():
+    from warnings import catch_warnings, filterwarnings
+
+    from qiskit.circuit.library import MCXGate
+
+    circuit = QuantumCircuit(6, global_phase=0.17)
+    with catch_warnings():
+        filterwarnings(
+            "ignore",
+            message=r"The method .*MCXGate\.get_num_ancilla_qubits.* is pending deprecation",
+            category=PendingDeprecationWarning,
+            module=r"qiskit\.circuit\.library\.standard_gates\.x",
+        )
+        for controls, state, label, wires in (
+            (3, 0, "open", (4, 1, 5, 2)),
+            (4, 6, None, (1, 0, 3, 4, 2)),
+            (5, 31, "closed", (5, 1, 0, 3, 2, 4)),
+        ):
+            circuit.append(MCXGate(controls, ctrl_state=state, label=label), wires)
+    return circuit
+
+
+def _assert_native_mcx_restored(restored, circuit):
+    from qiskit.circuit.library import MCXGate
+    from qiskit.quantum_info import Operator
+
+    for actual, original in zip(restored.data, circuit.data, strict=True):
+        assert type(actual.operation) is MCXGate
+        assert actual.operation.ctrl_state == original.operation.ctrl_state
+        assert actual.operation.num_ctrl_qubits == original.operation.num_ctrl_qubits
+        assert actual.operation.label == original.operation.label
+        assert actual.qubits == original.qubits
+    assert Operator(restored).data == pytest.approx(Operator(circuit).data, abs=1e-14)
+
+
+def test_artifact_round_trip_preserves_native_mcx_control_masks(
+    circuit_round_trip, native_mcx_program
+):
+    restored = circuit_round_trip(native_mcx_program)
+    _assert_native_mcx_restored(restored, native_mcx_program)
+
+
+def test_load_qpy_preserves_native_mcx_control_masks_from_stock_writer(
+    tmp_path, native_mcx_program
+):
+    from qbalance import load_qpy_circuits
+
+    path = tmp_path / "stock-mcx.qpy"
+    with path.open("wb") as handle:
+        qpy.dump(native_mcx_program, handle, version=qpy.QPY_COMPATIBILITY_VERSION)
+
+    (restored,) = load_qpy_circuits(path)
+    _assert_native_mcx_restored(restored, native_mcx_program)
+
+
+@pytest.mark.parametrize(
+    "version",
+    [qpy.QPY_COMPATIBILITY_VERSION, qpy.QPY_VERSION],
+    ids=["compatibility-version", "native-version"],
+)
+def test_load_qpy_circuits_reads_other_stock_open_control_labels(
+    tmp_path, version, native_open_control_program
+):
+    from qbalance import load_qpy_circuits
+
+    path = tmp_path / "stock-controls.qpy"
+    with path.open("wb") as handle:
+        qpy.dump(native_open_control_program, handle, version=version)
+
+    (restored,) = load_qpy_circuits(path)
+
+    _assert_native_open_controls_restored(restored, native_open_control_program)
+
+
+def test_load_qpy_preserves_native_labels_on_historical_c_if_gates():
+    from qiskit.circuit import IfElseOp
+    from qiskit.circuit.library import CXGate
+    from qiskit.quantum_info import Operator
+
+    from qbalance import load_qpy_circuits
+
+    # Stock Qiskit 1.4.5 qpy.dump(..., version=13), generated with QuantumRegister
+    # (3, "wire"), ClassicalRegister(1, "spare"), ClassicalRegister(2, "flags"),
+    # name "direct_conditions", phase .37 and metadata {"label": "L"}.
+    # Append open CX[L] on (2,0), open CX[L] on (2,0).c_if(flags[1], False),
+    # open CX[L] on (1,2).c_if(flags, 2), and closed CX[L] on (2,1).
+    # Then append open CX[M] on (1,2) inside if_test((flags[0], True), label="L").
+    path = Path(__file__).with_name("fixtures") / "legacy_direct_c_if_v13.qpy"
+    (restored,) = load_qpy_circuits(path)
+
+    assert restored.name == "direct_conditions"
+    assert restored.global_phase == 0.37
+    assert restored.metadata == {"label": "L"}
+    flags = restored.cregs[1]
+    assert flags.name == "flags"
+    opened, on_bit, on_register, closed, explicit = restored.data
+    assert on_bit.clbits == on_register.clbits == ()
+    assert explicit.clbits == (flags[0],)
+    for entry, state, wires in [(opened, 0, (2, 0)), (closed, 1, (2, 1))]:
+        assert entry.operation.base_class is CXGate
+        assert (entry.operation.ctrl_state, entry.operation.label) == (state, "L")
+        assert entry.qubits == tuple(restored.qubits[index] for index in wires)
+
+    expected = Operator(CXGate(ctrl_state=0)).data
+    for entry, condition, wires, wrapper_label, gate_label in (
+        (on_bit, (flags[1], False), (2, 0), None, "L"),
+        (on_register, (flags, 2), (1, 2), None, "L"),
+        (explicit, (flags[0], True), (1, 2), "L", "M"),
+    ):
+        option = entry.operation
+        assert isinstance(option, IfElseOp)
+        assert option.condition == condition
+        assert option.label == wrapper_label
+        assert entry.qubits == tuple(restored.qubits[index] for index in wires)
+        (body,) = option.blocks
+        if wrapper_label is None:
+            assert body.num_clbits == 0
+        (pulse,) = body.data
+        assert pulse.operation.base_class is CXGate
+        assert (pulse.operation.ctrl_state, pulse.operation.label) == (0, gate_label)
+        assert pulse.qubits == tuple(body.qubits)
+        assert Operator(body).data == pytest.approx(expected, abs=1e-14)
+    if _uses_rust_qpy(qpy):
+        from qbalance.cache import fingerprint_circuit
+
+        (repeated_load,) = load_qpy_circuits(path)
+        assert fingerprint_circuit(repeated_load) == fingerprint_circuit(restored)
+
+
+def test_load_qpy_keeps_operand_order_on_unlabeled_historical_c_if_gates():
+    from qiskit.circuit import IfElseOp
+    from qiskit.circuit.library import C4XGate, CCXGate, CXGate
+    from qiskit.quantum_info import Operator
+
+    from qbalance import load_qpy_circuits
+
+    # Stock Qiskit 1.4.5, qpy.dump(..., version=13), with QuantumRegister(5, "wire"),
+    # ClassicalRegister(1, "spare"), ClassicalRegister(2, "flags"), global phase
+    # .29 and metadata {"archive": "unlabeled"}. The five records below are
+    # unlabeled CX/CCX/C4X appended on the listed operands with direct .c_if
+    # conditions, followed by unconditional CX[ordinary] on (0,1).
+    path = Path(__file__).with_name("fixtures") / "legacy_unlabeled_c_if_v13.qpy"
+    (restored,) = load_qpy_circuits(path)
+
+    assert restored.name == "unlabeled_direct_conditions"
+    assert restored.global_phase == 0.29
+    assert restored.metadata == {"archive": "unlabeled"}
+    flags = restored.cregs[1]
+    assert flags.name == "flags"
+    *conditioned, ordinary = restored.data
+    expected = [
+        ((flags[1], False), (1, 0), CXGate, 0),
+        ((flags, 2), (2, 0), CXGate, 1),
+        ((flags[0], True), (2, 0, 1), CCXGate, 1),
+        ((flags, 1), (1, 2, 0), CCXGate, 2),
+        ((flags, 3), (4, 1, 3, 0, 2), C4XGate, 11),
+    ]
+    for entry, (condition, wires, gate, state) in zip(
+        conditioned, expected, strict=True
+    ):
+        option = entry.operation
+        assert isinstance(option, IfElseOp)
+        assert option.condition == condition
+        assert option.label is None
+        assert entry.qubits == tuple(restored.qubits[index] for index in wires)
+        assert entry.clbits == ()
+        (body,) = option.blocks
+        assert body.num_clbits == 0
+        (pulse,) = body.data
+        assert pulse.operation.base_class is gate
+        assert pulse.operation.ctrl_state == state
+        assert pulse.operation.label is None
+        assert pulse.qubits == tuple(body.qubits)
+        assert Operator(body).data == pytest.approx(
+            Operator(gate(ctrl_state=state)).data, abs=1e-14
+        )
+    assert ordinary.operation.base_class is CXGate
+    assert ordinary.operation.ctrl_state == 1
+    assert ordinary.operation.label == "ordinary"
+    assert ordinary.qubits == (restored.qubits[0], restored.qubits[1])
+
+
+def test_load_qpy_restores_parameterized_historical_c_if_gates():
+    from uuid import UUID
+
+    from qiskit.circuit import IfElseOp
+    from qiskit.circuit.library import (
+        CPhaseGate,
+        CRXGate,
+        CRYGate,
+        CRZGate,
+        CU1Gate,
+        CU3Gate,
+        CUGate,
+    )
+    from qiskit.quantum_info import Operator
+
+    from qbalance import load_qpy_circuits
+
+    # Stock Qiskit 1.4.5, qpy.dump(..., version=13), with QuantumRegister(4, "wire"),
+    # ClassicalRegister(1, "spare"), ClassicalRegister(2, "flags"), global phase
+    # .31 and metadata {"archive": "parameterized"}. The gates below were appended
+    # with direct .c_if conditions. CRX uses legacy_angle * .25 + .125, followed by
+    # the other conditions and then an unconditional RZ(legacy_angle) on wire 1.
+    path = Path(__file__).with_name("fixtures") / "legacy_parameterized_c_if_v13.qpy"
+    (restored,) = load_qpy_circuits(path)
+
+    assert restored.name == "parameterized_direct_conditions"
+    assert restored.global_phase == 0.31
+    assert restored.metadata == {"archive": "parameterized"}
+    (angle,) = restored.parameters
+    assert angle.name == "legacy_angle"
+    assert angle.uuid == UUID("f8a2ccdb-2f2f-4d47-b788-07cd91cfde95")
+    symbolic = restored.data[0].operation.blocks[0].data[0].operation.params[0]
+    assert symbolic.parameters == {angle}
+    assert restored.data[-1].operation.params == [angle]
+
+    bound = restored.assign_parameters({angle: 0.8})
+    assert not bound.parameters
+    flags = bound.cregs[1]
+    assert flags.name == "flags"
+    *conditioned, ordinary = bound.data
+    expected = [
+        ((flags[1], False), (3, 0), CRXGate(0.325, ctrl_state=0, label="rotation")),
+        ((flags, 2), (2, 1), CRYGate(0.41)),
+        ((flags, 1), (1, 3), CRZGate(-0.27, ctrl_state=0)),
+        ((flags[0], True), (0, 2), CPhaseGate(0.23, label="phase")),
+        (
+            (flags, 3),
+            (3, 1),
+            CUGate(0.31, -0.4, 0.52, 0.17, ctrl_state=0, label="general"),
+        ),
+        ((flags[0], False), (2, 3), CU1Gate(0.62, ctrl_state=0, label="u1")),
+        ((flags, 0), (3, 2), CU3Gate(0.35, -0.21, 0.72)),
+    ]
+    for entry, (condition, wires, gate) in zip(conditioned, expected, strict=True):
+        option = entry.operation
+        assert isinstance(option, IfElseOp)
+        assert option.condition == condition
+        assert option.label is None
+        assert entry.qubits == tuple(bound.qubits[index] for index in wires)
+        assert entry.clbits == ()
+        (body,) = option.blocks
+        assert body.num_clbits == 0
+        (pulse,) = body.data
+        assert pulse.operation.base_class is gate.base_class
+        assert pulse.operation.ctrl_state == gate.ctrl_state
+        assert pulse.operation.label == gate.label
+        assert pulse.operation.params == pytest.approx(gate.params)
+        assert pulse.qubits == tuple(body.qubits)
+        assert Operator(body).data == pytest.approx(Operator(gate).data, abs=1e-14)
+    assert ordinary.operation.name == "rz"
+    assert ordinary.operation.label == "ordinary"
+    assert ordinary.operation.params == [0.8]
+    assert ordinary.qubits == (bound.qubits[1],)
+
+
+def test_load_qpy_restores_variable_control_masks_on_historical_c_if_gates(tmp_path):
+    from uuid import UUID
+
+    from qiskit.circuit import IfElseOp
+    from qiskit.circuit.library import MCPhaseGate, MCU1Gate
+    from qiskit.quantum_info import Operator
+
+    from qbalance import load_qpy_circuits
+
+    # Stock Qiskit 1.4.5, qpy.dump(..., version=13), with QuantumRegister(5, "wire"),
+    # ClassicalRegister(1, "spare"), ClassicalRegister(2, "flags"), global phase
+    # .27 and metadata {"archive": "multi-phase"}. The first five operations
+    # used direct .c_if conditions. The first MCPhase angle was legacy_phase *
+    # .25 + .125. Repeat that MCPhase and the partial-mask MCU1 unconditionally,
+    # then append RZ(legacy_phase, label="ordinary") on wire 1.
+    path = (
+        Path(__file__).with_name("fixtures") / "legacy_variable_controls_c_if_v13.qpy"
+    )
+    (historical,) = load_qpy_circuits(path)
+    saved = save_dataset(tmp_path / "dataset", [historical])
+    (resaved,) = load_dataset(saved.root).load_circuits()
+
+    for restored in (historical, resaved):
+        assert restored.name == "variable_control_conditions"
+        assert restored.global_phase == 0.27
+        assert restored.metadata == {"archive": "multi-phase"}
+        (angle,) = restored.parameters
+        assert angle.name == "legacy_phase"
+        assert angle.uuid == UUID("73b781e6-fa57-4cf4-98a1-cb01cf3116f7")
+        symbolic = restored.data[0].operation.blocks[0].data[0].operation.params[0]
+        assert symbolic.parameters == {angle}
+        assert restored.data[-3].operation.params[0].parameters == {angle}
+        assert restored.data[-1].operation.params == [angle]
+
+        bound = restored.assign_parameters({angle: 0.8})
+        assert not bound.parameters
+        flags = bound.cregs[1]
+        assert flags.name == "flags"
+        *controlled, rotation = bound.data
+        phase = MCPhaseGate(0.325, 2, ctrl_state=1, label="P")
+        unit = MCU1Gate(0.23, 3, ctrl_state=5, label="P")
+        expected = [
+            ((flags[1], False), (4, 0, 2), phase),
+            ((flags, 2), (2, 0, 4, 1), MCPhaseGate(0.41, 3, ctrl_state=0)),
+            ((flags, 1), (0, 3, 1), MCU1Gate(-0.27, 2, ctrl_state=0)),
+            ((flags[0], True), (4, 2, 1, 3), unit),
+            ((flags, 3), (3, 4, 2), MCPhaseGate(0.58, 2, label="P")),
+            (None, (4, 0, 2), phase),
+            (None, (4, 2, 1, 3), unit),
+        ]
+        for entry, (condition, wires, gate) in zip(controlled, expected, strict=True):
+            assert entry.qubits == tuple(bound.qubits[index] for index in wires)
+            assert entry.clbits == ()
+            actual = entry.operation
+            if condition is not None:
+                assert isinstance(actual, IfElseOp)
+                assert actual.condition == condition
+                assert actual.label is None
+                (body,) = actual.blocks
+                assert body.num_clbits == 0
+                assert body.global_phase == 0
+                (pulse,) = body.data
+                assert pulse.qubits == tuple(body.qubits)
+                actual = pulse.operation
+            assert actual.base_class is gate.base_class
+            assert actual.num_ctrl_qubits == gate.num_ctrl_qubits
+            assert actual.ctrl_state == gate.ctrl_state
+            assert actual.label == gate.label
+            assert actual.params == pytest.approx(gate.params)
+            assert Operator(actual).data == pytest.approx(
+                Operator(gate).data, abs=1e-14
+            )
+        assert rotation.operation.name == "rz"
+        assert rotation.operation.label == "ordinary"
+        assert rotation.operation.params == [0.8]
+        assert rotation.qubits == (bound.qubits[1],)
+
+
+def test_load_qpy_migrates_historical_single_qubit_c_if_gates(tmp_path):
+    from uuid import UUID
+
+    from qiskit.circuit import IfElseOp
+    from qiskit.circuit.library import HGate, MCPhaseGate, RGate, RZGate, UGate, XGate
+    from qiskit.quantum_info import Operator
+
+    from qbalance import load_qpy_circuits
+
+    # Stock Qiskit 1.4.5, qpy.dump(..., version=13), with QuantumRegister(5, "wire"),
+    # ClassicalRegister(1, "spare"), ClassicalRegister(2, "flags"), global phase
+    # .33 and metadata {"archive": "single-qubit"}. The six gates below used
+    # direct .c_if. RZ uses legacy_angle * .25 + .125 and U uses legacy_angle
+    # * .5 + .25 for lambda. The final RX(legacy_angle) is unconditional.
+    path = Path(__file__).with_name("fixtures") / "legacy_single_qubit_c_if_v13.qpy"
+    (historical,) = load_qpy_circuits(path)
+    saved = save_dataset(tmp_path / "dataset", [historical])
+    (resaved,) = load_dataset(saved.root).load_circuits()
+
+    for restored in (historical, resaved):
+        assert restored.name == "single_qubit_direct_conditions"
+        assert restored.global_phase == 0.33
+        assert restored.metadata == {"archive": "single-qubit"}
+        (angle,) = restored.parameters
+        assert angle.name == "legacy_angle"
+        assert angle.uuid == UUID("d024ac94-149b-4938-be73-8173511ed940")
+        for index, parameter in ((2, 0), (3, 2)):
+            (body,) = restored.data[index].operation.blocks
+            assert body.data[0].operation.params[parameter].parameters == {angle}
+        assert restored.data[-1].operation.params == [angle]
+
+        bound = restored.assign_parameters({angle: 0.8})
+        assert not bound.parameters
+        flags = bound.cregs[1]
+        assert flags.name == "flags"
+        *conditioned, rotation = bound.data
+        expected = [
+            ((flags[1], False), (3,), XGate(label="L")),
+            ((flags, 2), (2,), HGate()),
+            ((flags, 1), (4,), RZGate(0.325, label="L")),
+            ((flags[0], True), (1,), UGate(0.41, -0.23, 0.65)),
+            ((flags[0], False), (2,), RGate(0.31, -0.45, label="L")),
+            ((flags, 3), (3, 0, 2), MCPhaseGate(0.27, 2, ctrl_state=1, label="P")),
+        ]
+        for entry, (condition, wires, gate) in zip(conditioned, expected, strict=True):
+            option = entry.operation
+            assert isinstance(option, IfElseOp)
+            assert option.condition == condition
+            assert option.label is None
+            assert entry.qubits == tuple(bound.qubits[index] for index in wires)
+            assert entry.clbits == ()
+            (body,) = option.blocks
+            assert body.num_clbits == 0
+            (pulse,) = body.data
+            assert pulse.operation.base_class is gate.base_class
+            assert getattr(pulse.operation, "ctrl_state", None) == getattr(
+                gate, "ctrl_state", None
+            )
+            assert pulse.operation.label == gate.label
+            assert pulse.operation.params == pytest.approx(gate.params)
+            assert pulse.qubits == tuple(body.qubits)
+            assert Operator(body).data == pytest.approx(Operator(gate).data, abs=1e-14)
+        assert rotation.operation.name == "rx"
+        assert rotation.operation.label == "ordinary"
+        assert rotation.operation.params == [0.8]
+        assert rotation.qubits == (bound.qubits[4],)
+
+
+@pytest.mark.parametrize(
+    ("magnitude", "unit"),
+    [(40_500, "ps"), (40.5, "ns"), (0.0405, "us"), (0.0000405, "ms"), (4.05e-8, "s")],
+)
+def test_plain_qpy_schedules_equivalent_physical_delays_exactly(magnitude, unit):
+    from io import BytesIO
+
+    from qiskit.circuit import Delay, Parameter
+    from qiskit.circuit.library import XGate
+    from qiskit.transpiler import InstructionProperties, Target
+
+    from qbalance._qpy import dump_qpy
+
+    target = Target(num_qubits=1, dt=0.5e-9)
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    target.add_instruction(
+        XGate(), {(0,): InstructionProperties(duration=4 * target.dt)}
+    )
+    circuit = QuantumCircuit(1)
+    circuit.delay(magnitude, 0, unit)
+    circuit.x(0)
+    payload = BytesIO()
+    dump_qpy(qpy, circuit, payload)
+    payload.seek(0)
+
+    raw = qpy.load(payload)[0]
+    scheduled = transpile(
+        raw, target=target, optimization_level=0, scheduling_method="asap"
+    )
+
+    assert scheduled.op_start_times == [0, 81]
+    assert scheduled.data[0].operation == Delay(81, "dt")
+
+
+@pytest.mark.parametrize("unit", ["dt", "ns"])
+def test_artifact_round_trip_keeps_symbolic_delay_bindable(circuit_round_trip, unit):
+    from qiskit.circuit import Delay, Parameter
+
+    from qbalance.cache import fingerprint_circuit
+
+    duration = Parameter("duration")
+    circuit = QuantumCircuit(1)
+    delay = Delay(2 * duration + 1, unit)
+    delay.label = "symbolic delay"
+    circuit.append(delay, [0])
+
+    fingerprint = fingerprint_circuit(circuit)
+    assert fingerprint == fingerprint_circuit(circuit)
+    different_unit = circuit.copy()
+    different_unit.data[0] = different_unit.data[0].replace(
+        operation=Delay(2 * duration + 1, "dt" if unit == "ns" else "ns")
+    )
+    assert fingerprint != fingerprint_circuit(different_unit)
+    restored = circuit_round_trip(circuit)
+    bound = restored.assign_parameters({duration: 3})
+
+    assert restored.data[0].operation.label == "symbolic delay"
+    assert bound.data[0].operation.duration == 7
+    assert bound.data[0].operation.unit == unit
+
+
+def test_artifact_round_trip_preserves_delays_in_blocks_and_definitions(
+    circuit_round_trip,
+):
+    from qiskit.circuit import Delay, Gate
+
+    custom = QuantumCircuit(1, name="pause")
+    custom.metadata = {"nested": "instruction"}
+    custom.delay(0.25, 0, "ns")
+    inner = QuantumCircuit(1)
+    inner.metadata = {"nested": "branch"}
+    inner.delay(0.125, 0, "us")
+    circuit = QuantumCircuit(1, 1)
+    circuit.if_else((circuit.clbits[0], 0), inner, None, [0], [])
+    circuit.append(custom.to_instruction(), [0])
+    custom_gate = Gate("custom_delay_definition", 1, [])
+    custom_gate.definition = custom.copy()
+    circuit.append(custom_gate, [0])
+
+    restored = circuit_round_trip(circuit)
+
+    branch = restored.data[0].operation.blocks[0]
+    definition = restored.data[1].operation.definition
+    assert branch.metadata == inner.metadata
+    assert branch.data[0].operation == Delay(0.125, "us")
+    assert definition.data[0].operation == Delay(0.25, "ns")
+    assert restored.data[2].operation.definition.data[0].operation == Delay(0.25, "ns")
+
+
+def test_cache_transport_accepts_native_and_plain_composite_circuits():
+    from qiskit.circuit import AnnotatedOperation, InverseModifier
+    from qiskit.circuit.library import XGate
+
+    from qbalance._qpy_cache_safety import cache_safe_circuit
+
+    sub = QuantumCircuit(1, name="pause")
+    sub.delay(0.125, 0, "ns")
+    circuit = QuantumCircuit(2, 2)
+    circuit.append(sub.to_instruction(), [0])
+    circuit.append(AnnotatedOperation(XGate(), [InverseModifier()]), [1])
+    circuit.cx(0, 1)
+    with circuit.if_test((circuit.clbits[0], True)):
+        circuit.x(0)
+    circuit.measure([0, 1], [0, 1])
+
+    assert cache_safe_circuit(circuit)
+    assert cache_safe_circuit(object())
+
+
+def test_cache_transport_checks_ancilla_register_ownership():
+    from qiskit.circuit import AncillaQubit, AncillaRegister, QuantumRegister
+
+    from qbalance._qpy import dump_qpy, load_qpy
+    from qbalance._qpy_cache_safety import cache_safe_circuit
+    from qbalance.cache import fingerprint_circuit
+
+    register = AncillaRegister(2, "q")
+    attached = QuantumCircuit(register, name="registered")
+    ordinary = QuantumCircuit(QuantumRegister(2, "q"), name="registered")
+    external = QuantumCircuit()
+    external.add_bits([register[0]])
+
+    assert cache_safe_circuit(ordinary)
+    assert cache_safe_circuit(ordinary, for_storage=True)
+    assert fingerprint_circuit(attached) != fingerprint_circuit(ordinary)
+    empty = QuantumCircuit(AncillaRegister(0, "empty"), name="q")
+    ordinary_empty = QuantumCircuit(QuantumRegister(0, "empty"), name="q")
+    alias_empty = QuantumCircuit(AncillaRegister(bits=[], name="empty"), name="q")
+    assert (
+        len(
+            {
+                fingerprint_circuit(value)
+                for value in (empty, ordinary_empty, alias_empty)
+            }
+        )
+        == 3
+    )
+    for circuit in (attached, external):
+        assert cache_safe_circuit(circuit)
+        assert cache_safe_circuit(circuit, for_storage=True)
+        buffer = BytesIO()
+        dump_qpy(qpy, circuit, buffer)
+        buffer.seek(0)
+        (restored,) = load_qpy(qpy, buffer)
+        assert restored.num_ancillas == circuit.num_ancillas
+        assert type(restored.qubits[0]) is AncillaQubit
+        assert tuple(map(type, restored.qregs)) == tuple(map(type, circuit.qregs))
+
+    alias = AncillaRegister(bits=[AncillaQubit()], name="alias")
+    ordinary_alias = QuantumRegister(bits=[register[0]], name="alias")
+    assert cache_safe_circuit(QuantumCircuit(alias), for_storage=True)
+    assert cache_safe_circuit(QuantumCircuit(ordinary_alias), for_storage=True)
+
+
+def test_cache_distinguishes_ancilla_membership_from_register_membership():
+    from qiskit.circuit import AncillaRegister, QuantumRegister
+
+    from qbalance.cache import fingerprint_circuit
+
+    owner = AncillaRegister(2, "work")
+    alias = QuantumRegister(bits=list(owner), name="alias")
+    explicit = QuantumCircuit(name="mixed")
+    explicit.add_bits(list(owner))
+    explicit.add_register(alias, owner)
+    via_registers = QuantumCircuit(alias, owner, name="mixed")
+
+    assert explicit.qubits == via_registers.qubits
+    assert explicit.qregs == via_registers.qregs
+    assert explicit.ancillas != via_registers.ancillas
+    assert fingerprint_circuit(explicit) != fingerprint_circuit(via_registers)
+
+
+@pytest.mark.parametrize(
+    ("container", "control_state"),
+    [
+        ("annotation", None),
+        ("controlled_definition", 0),
+        ("controlled_definition", 1),
+        ("controlled_base", 0),
+        ("controlled_base", 1),
+    ],
+)
+def test_cache_transport_preserves_ancillas_in_wrapped_definitions(
+    container, control_state
+):
+    from qiskit.circuit import (
+        AncillaQubit,
+        AncillaRegister,
+        AnnotatedOperation,
+        ControlledGate,
+        Gate,
+        Instruction,
+        InverseModifier,
+        QuantumRegister,
+    )
+    from qiskit.circuit.library import XGate
+
+    from qbalance._qpy import dump_qpy, load_qpy
+    from qbalance._qpy_cache_safety import cache_safe_circuit
+    from qbalance.cache import fingerprint_circuit
+
+    def program(register):
+        width = 2 if container == "controlled_definition" else 1
+        body = QuantumCircuit(register(width, "work"), name="body")
+        body.x(0)
+        if container == "annotation":
+            wrapped = Instruction("wrapped", 1, 0, [])
+            wrapped.definition = body
+            operation = AnnotatedOperation(wrapped, InverseModifier())
+        else:
+            if container == "controlled_base":
+                base = Gate("base", 1, [])
+                base.definition = body
+                definition = QuantumCircuit(2, name="closed")
+                definition.cx(0, 1)
+            else:
+                base = XGate()
+                definition = body
+            operation = ControlledGate(
+                "wrapped",
+                2,
+                [],
+                num_ctrl_qubits=1,
+                ctrl_state=control_state,
+                base_gate=base,
+                definition=definition,
+            )
+        circuit = QuantumCircuit(operation.num_qubits, name="program")
+        circuit.append(operation, circuit.qubits)
+        return circuit
+
+    circuit = program(AncillaRegister)
+    assert cache_safe_circuit(circuit)
+    assert cache_safe_circuit(circuit, for_storage=True)
+    fingerprint = fingerprint_circuit(circuit)
+    assert fingerprint == fingerprint_circuit(circuit)
+    assert fingerprint != fingerprint_circuit(program(QuantumRegister))
+
+    buffer = BytesIO()
+    dump_qpy(qpy, circuit, buffer)
+    buffer.seek(0)
+    (loaded,) = load_qpy(qpy, buffer)
+    operation = loaded.data[0].operation
+    if container == "annotation":
+        assert operation.modifiers == [InverseModifier()]
+        body = operation.base_op.definition
+    else:
+        assert operation.ctrl_state == control_state
+        body = (
+            operation.base_gate.definition
+            if container == "controlled_base"
+            else operation._definition
+        )
+    assert type(body.qregs[0]) is AncillaRegister
+    assert type(body.qubits[0]) is AncillaQubit
+    assert body.ancillas == body.qubits
+
+
+def test_cache_does_not_reuse_ordinary_qubit_compilation_for_a_loose_ancilla(
+    tmp_path, monkeypatch
+):
+    from qiskit.circuit import AncillaQubit, Qubit
+
+    from qbalance.strategies import StrategySpec
+    from qbalance.workflow import workload
+
+    ordinary = QuantumCircuit(name="loose")
+    ordinary.add_bits([Qubit()])
+    ancillary = QuantumCircuit(name="loose")
+    ancillary.add_bits([AncillaQubit()])
+    calls = []
+
+    def compile_ensemble(circuit, **kwargs):
+        calls.append(circuit.num_ancillas)
+        return [circuit], {"ancillas": circuit.num_ancillas}
+
+    monkeypatch.setattr(workload, "compile_ensemble", compile_ensemble)
+    backend = GenericBackendV2(2, seed=0)
+    spec = StrategySpec()
+
+    def compile_count(circuit):
+        (restored,), metrics = workload._compile_cached(
+            circuit, backend, spec, False, tmp_path
+        )
+        assert type(restored.qubits[0]) is type(circuit.qubits[0])
+        return metrics["ancillas"]
+
+    assert compile_count(ordinary) == 0
+    assert compile_count(ancillary) == 1
+    assert compile_count(ordinary) == 0
+    assert compile_count(ancillary) == 1
+    assert calls == [0, 1]
+
+
+@pytest.mark.parametrize("vector_index", [False, True])
+def test_compile_cache_preserves_a_loop_index_parameter(
+    tmp_path, monkeypatch, vector_index
+):
+    from qiskit.circuit import Parameter, ParameterVector
+
+    from qbalance.strategies import StrategySpec
+    from qbalance.workflow import workload
+
+    index = ParameterVector("index", 1)[0] if vector_index else Parameter("index")
+    circuit = QuantumCircuit(1, name="loop")
+    with circuit.for_loop(range(3), index):
+        circuit.rx(index, 0)
+
+    calls = []
+
+    def compile_ensemble(circuit, **kwargs):
+        calls.append(circuit)
+        return [circuit], {}
+
+    monkeypatch.setattr(workload, "compile_ensemble", compile_ensemble)
+    backend = GenericBackendV2(2, seed=0)
+    spec = StrategySpec()
+
+    for _ in range(2):
+        (compiled,), _ = workload._compile_cached(
+            circuit, backend, spec, False, tmp_path
+        )
+        assert compiled.parameters == circuit.parameters
+        assert compiled.data[0].operation.params[1] == index
+        assert isinstance(compiled.data[0].operation.params[1], type(index))
+
+    assert len(calls) == (2 if vector_index and _uses_rust_qpy(qpy) else 1)
+
+
+def test_cache_transport_checks_unrestored_annotation_bindings_only_for_storage():
+    from qiskit.circuit import AnnotatedOperation, InverseModifier, Parameter
+    from qiskit.circuit.library import RXGate
+
+    from qbalance._qpy_cache_safety import cache_safe_circuit
+
+    theta = Parameter("theta")
+    annotation = AnnotatedOperation(RXGate(theta), InverseModifier())
+    circuit = QuantumCircuit(1)
+    circuit.append(annotation, [0])
+    assert cache_safe_circuit(circuit)
+    assert cache_safe_circuit(circuit, for_storage=True)
+
+    nested = QuantumCircuit(1)
+    nested.append(AnnotatedOperation(annotation, InverseModifier()), [0])
+    assert cache_safe_circuit(nested)
+    assert cache_safe_circuit(nested, for_storage=True) is not _uses_rust_qpy(qpy)
+
+
+def test_cache_transport_checks_direct_annotated_control_flow():
+    from qiskit.circuit import AnnotatedOperation, ForLoopOp, InverseModifier
+
+    from qbalance._qpy import dump_qpy, load_qpy
+    from qbalance._qpy_cache_safety import cache_safe_circuit
+
+    body = QuantumCircuit(1)
+    body.x(0)
+    operation = AnnotatedOperation(ForLoopOp(range(3), None, body), InverseModifier())
+    circuit = QuantumCircuit(1)
+    circuit.append(operation, [0])
+
+    supports_base = not _uses_rust_qpy(qpy)
+    assert cache_safe_circuit(circuit) is supports_base
+    assert cache_safe_circuit(circuit, for_storage=True) is supports_base
+    buffer = BytesIO()
+    if supports_base:
+        dump_qpy(qpy, circuit, buffer)
+        buffer.seek(0)
+        (loaded,) = load_qpy(qpy, buffer)
+        assert type(loaded.data[0].operation.base_op) is ForLoopOp
+    else:
+        with pytest.raises(ValueError, match="control.flow"):
+            dump_qpy(qpy, circuit, buffer)
+
+
+@pytest.mark.parametrize(
+    "placement", ["gate", "phase", "delay", "evolution", "definition"]
+)
+def test_cache_transport_checks_legacy_parameter_expression_locations(placement):
+    from qiskit.circuit import Parameter, ParameterVector
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import SparsePauliOp
+
+    from qbalance._qpy import dump_qpy, load_qpy
+    from qbalance._qpy_cache_safety import cache_safe_circuit
+
+    a = Parameter("a")
+    b = ParameterVector("b", 1)[0]
+    expression = a - 0.25 * b
+    circuit = QuantumCircuit(1)
+    if placement == "gate":
+        circuit.rx(expression, 0)
+    elif placement == "phase":
+        circuit.global_phase = expression
+    elif placement == "delay":
+        circuit.delay(expression, 0, "ns")
+    elif placement == "evolution":
+        circuit.append(PauliEvolutionGate(SparsePauliOp("X"), time=expression), [0])
+    else:
+        definition = QuantumCircuit(1, name="wrapped")
+        definition.rx(expression, 0)
+        circuit.append(definition.to_gate(), [0])
+
+    buffer = BytesIO()
+    dump_qpy(qpy, circuit, buffer)
+    buffer.seek(0)
+    (loaded,) = load_qpy(qpy, buffer)
+    if placement == "phase":
+        restored = loaded.global_phase
+    elif placement == "definition":
+        restored = loaded.data[0].operation.definition.data[0].operation.params[0]
+    else:
+        restored = loaded.data[0].operation.params[0]
+    values = {a: 0.8, b: 0.5}
+    assert float(restored.bind(values)) == pytest.approx(float(expression.bind(values)))
+    assert cache_safe_circuit(circuit)
+    assert cache_safe_circuit(circuit, for_storage=True)
+
+
+@pytest.mark.parametrize(
+    "operator", ["sub", "truediv", "pow", "rsub", "rtruediv", "rpow"]
+)
+def test_cache_transport_checks_legacy_noncommutative_rhs(operator):
+    from qiskit.circuit import Parameter, ParameterVector
+
+    from qbalance._qpy import dump_qpy
+    from qbalance._qpy_cache_safety import cache_safe_circuit
+
+    a = Parameter("a")
+    b = ParameterVector("b", 1)[0]
+    expression = getattr(a, f"__{operator}__")(0.25 * b)
+    circuit = QuantumCircuit(1)
+    circuit.rx(expression, 0)
+    buffer = BytesIO()
+    dump_qpy(qpy, circuit, buffer)
+    buffer.seek(0)
+    (loaded,) = qpy.load(buffer)
+    values = {a: 0.8, b: 0.5}
+    expected = circuit.assign_parameters(values).data[0].operation.params[0]
+    observed = loaded.assign_parameters(values).data[0].operation.params[0]
+
+    assert observed == pytest.approx(expected)
+    assert cache_safe_circuit(circuit)
+
+
+def test_cache_transport_keeps_unaffected_parameter_expression_replays():
+    from qiskit.circuit import Parameter, ParameterVector
+
+    from qbalance._qpy_cache_safety import cache_safe_circuit
+
+    a = Parameter("a")
+    b = ParameterVector("b", 1)[0]
+    circuit = QuantumCircuit(1)
+    for expression in (a - b, a + 0.25 * b, 0.25 * a - b, 1 - 0.25 * b):
+        circuit.rx(expression, 0)
+
+    assert cache_safe_circuit(circuit)
+    assert cache_safe_circuit(circuit, for_storage=True)
+
+
+@pytest.mark.parametrize(
+    "operation", ["cancel", "cancel_with_symbol", "gradient", "partial_bind"]
+)
+def test_cache_transport_preserves_declared_expression_parameters(operation):
+    from qiskit.circuit import Parameter, ParameterVector
+
+    from qbalance._qpy import dump_qpy, load_qpy
+    from qbalance._qpy_cache_safety import cache_safe_circuit
+
+    p = Parameter("p")
+    q = ParameterVector("q", 1)[0]
+    if operation == "cancel":
+        expression = p - p
+    elif operation == "cancel_with_symbol":
+        expression = p * 0 + q
+    elif operation == "gradient":
+        expression = (p * p + q).gradient(p)
+    else:
+        expression = (p + q).bind({p: 0.5})
+    circuit = QuantumCircuit(1)
+    circuit.rx(expression, 0)
+    buffer = BytesIO()
+    try:
+        dump_qpy(qpy, circuit, buffer)
+        buffer.seek(0)
+        (loaded,) = load_qpy(qpy, buffer)
+    except (IndexError, KeyError, AttributeError):
+        preserved = False
+    else:
+        preserved = loaded.parameters == circuit.parameters
+
+    assert cache_safe_circuit(circuit) is preserved
+    assert cache_safe_circuit(circuit, for_storage=True) is preserved
+    if operation == "partial_bind":
+        assert preserved
+        values = {q: 0.4}
+        original = circuit.assign_parameters(values).data[0].operation.params[0]
+        restored = loaded.assign_parameters(values).data[0].operation.params[0]
+        assert restored == pytest.approx(original)
+
+
+@pytest.mark.parametrize(
+    "placement", ["direct", "block", "definition", "base-op", "base-gate"]
+)
+def test_cache_transport_rejects_lost_custom_operation_class(placement):
+    from qiskit.circuit import AnnotatedOperation, ControlledGate, Gate, InverseModifier
+
+    from qbalance._qpy_cache_safety import cache_safe_circuit
+
+    class CustomGate(Gate):
+        def __init__(self):
+            super().__init__("custom", 1, [])
+            self.definition = QuantumCircuit(1)
+            self.definition.h(0)
+
+    custom = CustomGate()
+    circuit = QuantumCircuit(2, 2)
+    if placement == "direct":
+        circuit.append(custom, [0])
+    elif placement == "block":
+        with circuit.if_test((circuit.clbits[0], True)):
+            circuit.append(custom, [0])
+    elif placement == "definition":
+        sub = QuantumCircuit(1, name="container")
+        sub.append(custom, [0])
+        circuit.append(sub.to_gate(), [0])
+    elif placement == "base-op":
+        circuit.append(AnnotatedOperation(custom, [InverseModifier()]), [0])
+    else:
+        controlled = ControlledGate(
+            "container", 2, [], num_ctrl_qubits=1, base_gate=custom
+        )
+        circuit.append(controlled, [0, 1])
+
+    assert not cache_safe_circuit(circuit)
+
+
+def test_cache_transport_rejects_circuit_subclasses_and_mcmt_gate():
+    from qiskit.circuit import Instruction
+    from qiskit.circuit.library import MCMTGate, XGate
+
+    from qbalance._qpy_cache_safety import cache_safe_circuit
+
+    class CustomCircuit(QuantumCircuit):
+        pass
+
+    custom = CustomCircuit(1)
+    custom.x(0)
+    assert not cache_safe_circuit(custom)
+
+    wrapper = Instruction("wrapped", 1, 0, [])
+    wrapper.definition = custom
+    parent = QuantumCircuit(1)
+    parent.append(wrapper, [0])
+    assert not cache_safe_circuit(parent)
+
+    mcmt = MCMTGate(XGate(), 2, 3)
+    parent = QuantumCircuit(mcmt.num_qubits)
+    parent.append(mcmt, list(range(mcmt.num_qubits)))
+    assert not cache_safe_circuit(parent)
+
+
+@pytest.mark.parametrize(
+    "kind", ["ticks", "physical", "symbolic", "labeled", "expression"]
+)
+def test_cache_transport_preserves_delays_behind_annotations(kind):
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        Delay,
+        Duration,
+        Instruction,
+        InverseModifier,
+        Parameter,
+    )
+    from qiskit.circuit.classical import expr
+
+    from qbalance._qpy import dump_qpy, load_qpy
+    from qbalance._qpy_cache_safety import cache_safe_circuit
+
+    delay = Delay(5)
+    if kind == "physical":
+        delay = Delay(0.125, "ns")
+    elif kind == "symbolic":
+        delay = Delay(Parameter("duration"))
+    elif kind == "labeled":
+        delay.label = "keep this label"
+    elif kind == "expression":
+        delay = Delay(expr.lift(Duration.ns(12.5)))
+    visible = QuantumCircuit(1, name="visible")
+    visible.append(delay, [0])
+    assert cache_safe_circuit(visible)
+
+    raw = QuantumCircuit(1)
+    raw.append(AnnotatedOperation(delay, [InverseModifier()]), [0])
+    nested = QuantumCircuit(1)
+    wrapper = Instruction("visible", 1, 0, list(visible.parameters))
+    wrapper.definition = visible
+    nested.append(AnnotatedOperation(wrapper, [InverseModifier()]), [0])
+
+    for circuit in (raw, nested):
+        assert cache_safe_circuit(circuit)
+        assert cache_safe_circuit(circuit, for_storage=True)
+        buffer = BytesIO()
+        dump_qpy(qpy, circuit, buffer)
+        buffer.seek(0)
+        (loaded,) = load_qpy(qpy, buffer)
+        assert loaded.parameters == circuit.parameters
+        base = loaded.data[0].operation.base_op
+        restored = base if circuit is raw else base.definition.data[0].operation
+        assert type(restored) is Delay
+        assert (restored.duration, restored.unit, restored.label) == (
+            delay.duration,
+            delay.unit,
+            delay.label,
+        )
+
+
+def test_cache_transport_preserves_stretches_in_wrapped_delay_expressions():
+    from qiskit.circuit import AnnotatedOperation, Delay, Duration, InverseModifier
+    from qiskit.circuit.classical import expr
+
+    from qbalance._qpy import dump_qpy, load_qpy
+    from qbalance._qpy_cache_safety import cache_safe_circuit
+
+    circuit = QuantumCircuit(1)
+    stretch = circuit.add_stretch("interval")
+    duration = expr.add(expr.add(stretch, Duration.ns(2)), stretch)
+    circuit.append(AnnotatedOperation(Delay(duration), InverseModifier()), [0])
+
+    assert cache_safe_circuit(circuit)
+    assert cache_safe_circuit(circuit, for_storage=True)
+    buffer = BytesIO()
+    dump_qpy(qpy, circuit, buffer)
+    buffer.seek(0)
+    (loaded,) = load_qpy(qpy, buffer)
+
+    (declared,) = loaded.iter_declared_stretches()
+    restored = loaded.data[0].operation.base_op
+    assert type(restored) is Delay
+    assert restored.duration == duration
+    assert tuple(expr.iter_identifiers(restored.duration)) == (declared, declared)
+    assert declared == stretch
+
+
+@pytest.mark.parametrize("control_state", [0, 1])
+def test_cache_transport_preserves_delays_in_controlled_definitions(control_state):
+    from qiskit.circuit import ControlledGate
+    from qiskit.circuit.library import XGate
+
+    from qbalance._qpy import dump_qpy, load_qpy
+    from qbalance._qpy_cache_safety import cache_safe_circuit
+
+    body = QuantumCircuit(2)
+    body.delay(0.125, 1, "us")
+    controlled = ControlledGate(
+        "controlled-pause",
+        2,
+        [],
+        num_ctrl_qubits=1,
+        ctrl_state=control_state,
+        definition=body,
+        base_gate=XGate(),
+    )
+    circuit = QuantumCircuit(2)
+    circuit.append(controlled, [0, 1])
+    assert cache_safe_circuit(circuit)
+    assert cache_safe_circuit(circuit, for_storage=True)
+    buffer = BytesIO()
+    dump_qpy(qpy, circuit, buffer)
+    buffer.seek(0)
+    (loaded,) = load_qpy(qpy, buffer)
+    operation = loaded.data[0].operation
+    assert operation.ctrl_state == control_state
+    restored = operation._definition.data[0].operation
+    assert (restored.duration, restored.unit) == (0.125, "us")
+
+
+def _scheduled_delay_circuit():
+    from qiskit.circuit import Parameter
+
+    circuit = QuantumCircuit(2)
+    circuit.delay(231, 0)
+    circuit.x(0)
+    circuit.rz(Parameter("angle"), 0)
+    return transpile(
+        circuit,
+        GenericBackendV2(2, seed=0),
+        optimization_level=0,
+        scheduling_method="asap",
+    )
+
+
+@pytest.mark.parametrize("change", ["overlap", "past-the-end"])
+def test_export_omits_provably_stale_external_delay_timing(circuit_round_trip, change):
+    from qiskit.circuit import Delay
+
+    external = _scheduled_delay_circuit()
+    index = 0 if change == "overlap" else len(external.data) - 1
+    delay = external.data[index]
+    assert isinstance(delay.operation, Delay)
+    external.data[index] = delay.replace(
+        operation=Delay(delay.operation.duration + 2, delay.operation.unit)
+    )
+
+    restored = circuit_round_trip(external)
+
+    assert restored.data == external.data
+    assert getattr(restored, "op_start_times", None) is None
+
+
+def test_export_keeps_external_timing_when_delay_units_cannot_be_related():
+    from qiskit.circuit import Delay
+
+    from qbalance.utils import _circuit_schedule
+
+    external = _scheduled_delay_circuit()
+    assert external._unit == "dt"
+    external.data[0] = external.data[0].replace(operation=Delay(10_000, "ns"))
+
+    assert _circuit_schedule(external)["start_times"] == external.op_start_times
+
+
+def test_export_keeps_external_float_timing_with_roundoff():
+    from qbalance.utils import _circuit_schedule
+
+    external = QuantumCircuit(1)
+    external.delay(0.1, 0, "s")
+    external.x(0)
+    external._op_start_times = [0.2, 0.3]
+    external._duration = 0.4
+    external._unit = "s"
+
+    assert _circuit_schedule(external)["start_times"] == external.op_start_times
+
+
+def test_export_rejects_explicit_delay_overlap_in_compatible_si_units():
+    from qbalance.utils import _circuit_schedule
+
+    external = QuantumCircuit(1)
+    external.delay(10, 0, "ns")
+    external.x(0)
+    external._op_start_times = [0.0, 0.005]
+    external._duration = 1.0
+    external._unit = "us"
+
+    assert _circuit_schedule(external) is None
+
+
+def test_export_drops_schedule_when_a_restored_delay_changes(circuit_round_trip):
+    from qiskit.circuit import Delay
+
+    original = circuit_round_trip(_scheduled_delay_circuit())
+    edited = original.copy()
+    delay = edited.data[0]
+    assert delay.operation.name == "delay"
+    assert edited.data[1].operation.name == "x"
+    assert edited.op_start_times[1] == delay.operation.duration
+    edited.data[0] = delay.replace(
+        operation=Delay(delay.operation.duration + 2, delay.operation.unit)
+    )
+
+    restored = circuit_round_trip(edited)
+
+    assert restored.data == edited.data
+    assert getattr(restored, "op_start_times", None) is None
+    assert circuit_round_trip(original).op_start_times == original.op_start_times
+
+    rescheduled = transpile(
+        edited,
+        GenericBackendV2(2, seed=0),
+        optimization_level=0,
+        scheduling_method="asap",
+    )
+    assert rescheduled.op_start_times[1] == delay.operation.duration + 2
+    assert circuit_round_trip(rescheduled).op_start_times == rescheduled.op_start_times
+
+
+def test_export_drops_schedule_when_restored_operands_change(circuit_round_trip):
+    restored = circuit_round_trip(_scheduled_delay_circuit())
+    # The old schedule still pads the second qubit for the entire circuit.
+    restored.data[1] = restored.data[1].replace(qubits=(restored.qubits[1],))
+
+    exported = circuit_round_trip(restored)
+
+    assert exported.data == restored.data
+    assert getattr(exported, "op_start_times", None) is None
+
+
+def test_export_keeps_timing_after_name_metadata_and_parameter_binding(
+    circuit_round_trip,
+):
+    original = circuit_round_trip(_scheduled_delay_circuit())
+    edited = original.assign_parameters([0.5])
+    edited.name = "bound"
+    edited.metadata = {"note": "bound angle"}
+
+    restored = circuit_round_trip(edited)
+
+    assert restored.data == edited.data
+    assert restored.name == edited.name
+    assert restored.metadata == edited.metadata
+    assert restored.op_start_times == original.op_start_times
+
+
+@pytest.mark.parametrize("reload_before_edit", [False, True])
+def test_export_drops_timing_after_changing_a_native_gate_parameter(
+    circuit_round_trip, reload_before_edit
+):
+    from math import pi
+
+    from qiskit.circuit import Delay, Measure, Parameter
+    from qiskit.circuit.library import RXGate
+    from qiskit.transpiler import InstructionProperties, Target
+
+    from qbalance.strategies import StrategySpec
+    from qbalance.transpile import compile_one
+    from tests.test_transpile_backend_regressions import _AlapScheduledBackend
+
+    target = Target(num_qubits=1, dt=1e-9, pulse_alignment=16, acquire_alignment=32)
+    pulse = InstructionProperties(duration=16e-9)
+    long_pulse = InstructionProperties(duration=48e-9)
+    target.add_instruction(RXGate(pi / 2), {(0,): pulse}, name="rx_half")
+    target.add_instruction(RXGate(pi), {(0,): long_pulse}, name="rx_full")
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    target.add_instruction(Measure(), {(0,): pulse})
+    circuit = QuantumCircuit(1, 1)
+    circuit.rx(pi / 2, 0)
+    circuit.measure(0, 0)
+    compiled, _ = compile_one(
+        circuit,
+        _AlapScheduledBackend(target),
+        StrategySpec(optimization_level=0, layout_method="trivial"),
+    )
+    assert compiled.op_start_times == [0, 16, 32]
+    edited = circuit_round_trip(compiled) if reload_before_edit else compiled.copy()
+    edited.data[0] = edited.data[0].replace(operation=RXGate(pi))
+
+    restored = circuit_round_trip(edited)
+
+    assert restored.data == edited.data
+    assert getattr(restored, "op_start_times", None) is None
+
+
+def test_export_drops_restored_timing_after_changing_a_named_alias_parameter(
+    circuit_round_trip,
+):
+    from math import pi
+
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import RXGate
+    from qiskit.transpiler import InstructionProperties, Target
+
+    from qbalance.transpile._target_operations import make_target_alias_gate
+    from qbalance.transpile.suppression import build_timing_pass_manager
+    from qbalance.utils import _remember_circuit_schedule
+
+    target = Target(num_qubits=1, dt=1e-9)
+    native = RXGate(pi / 2, label="readout")
+    target.add_instruction(
+        native, {(0,): InstructionProperties(duration=16e-9)}, name="rx_half"
+    )
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=32e-9)})
+    circuit = QuantumCircuit(1, 1)
+    circuit.append(make_target_alias_gate("rx_half", native), [0])
+    circuit.measure(0, 0)
+    scheduled = build_timing_pass_manager(target).run(circuit)
+    _remember_circuit_schedule(scheduled, target=target)
+
+    restored = circuit_round_trip(scheduled)
+    assert restored.op_start_times == [0, 16]
+    assert restored.data[0].operation.name == "rx_half"
+    assert restored.data[0].operation.label == native.label
+    edited = restored.copy()
+    edited.data[0] = edited.data[0].replace(
+        operation=make_target_alias_gate("rx_half", RXGate(pi, label=native.label))
+    )
+
+    exported = circuit_round_trip(edited)
+
+    assert exported.data == edited.data
+    assert getattr(exported, "op_start_times", None) is None
+    assert circuit_round_trip(restored).op_start_times == restored.op_start_times
+
+
+def test_loaded_dataset_validates_parameter_sensitive_schedule_slots(tmp_path):
+    source = save_dataset(tmp_path / "dataset", [_scheduled_delay_circuit()])
+    index = source.root / "qbalance_dataset.json"
+    payload = json.loads(index.read_bytes())
+    payload["records"][0]["schedule"]["parameter_slots"] = [[100, 0]]
+    index.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Invalid circuit schedule parameter slot"):
+        load_dataset(source.root).load_circuits()
 
 
 @pytest.mark.parametrize("saved_workload", [False, True])
@@ -566,6 +2297,67 @@ def test_workload_overwrite_preserves_output_when_copied_schedule_no_longer_matc
     assert set(tmp_path.iterdir()) == {dataset.root, output}
 
 
+def test_unscheduled_artifact_checks_the_same_snapshot_it_deserializes(
+    tmp_path, monkeypatch
+):
+    original = QuantumCircuit(1, name="example")
+    original.x(0)
+    replacement = QuantumCircuit(1, name="example")
+    replacement.h(0)
+    dataset = save_dataset(tmp_path / "dataset", [original])
+    artifact = dataset.root / dataset.records[0].artifact
+    original_load = qpy.load
+
+    def rewrite_before_deserializing(stream):
+        with artifact.open("wb") as output:
+            qpy.dump(replacement, output)
+        return original_load(stream)
+
+    monkeypatch.setattr(qpy, "load", rewrite_before_deserializing)
+
+    assert load_dataset(dataset.root).load_circuits() == [original]
+    with pytest.raises(
+        ValueError, match="example.*QPY file does not match its dataset digest"
+    ):
+        load_dataset(dataset.root).load_circuits()
+
+
+@pytest.mark.parametrize("archive", [False, True], ids=["directory", "zip"])
+def test_workload_preserves_output_when_unscheduled_source_artifact_changes(
+    tmp_path, archive
+):
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow.workload import BalancedWorkload, load_balanced_workload
+
+    original = QuantumCircuit(2, name="example")
+    original.x(0)
+    replacement = QuantumCircuit(2, name="example")
+    replacement.cx(0, 1)
+    dataset = save_dataset(tmp_path / "dataset", [original])
+    balanced = BalancedWorkload(
+        dataset,
+        "fake:generic:2",
+        {"example": Strategy(StrategySpec(), {"two_qubit_ops": 0})},
+    )
+    output = tmp_path / ("output.zip" if archive else "output")
+    publish = balanced.to_download if archive else balanced.save
+    publish(output)
+    old_zip = output.read_bytes() if archive else None
+    with (dataset.root / dataset.records[0].artifact).open("wb") as stream:
+        qpy.dump(replacement, stream)
+
+    with pytest.raises(
+        ValueError, match="example.*QPY file does not match its dataset digest"
+    ):
+        publish(output, overwrite=True)
+
+    if archive:
+        assert output.read_bytes() == old_zip
+    else:
+        assert load_balanced_workload(output).dataset.load_circuits() == [original]
+    assert set(tmp_path.iterdir()) == {dataset.root, output}
+
+
 def test_saved_dataset_loads_a_schedule_without_a_qpy_digest(tmp_path):
     from qbalance.dataset import DATASET_INDEX
 
@@ -579,6 +2371,21 @@ def test_saved_dataset_loads_a_schedule_without_a_qpy_digest(tmp_path):
     restored = load_dataset(dataset.root).load_circuits()[0]
     assert restored.op_start_times == circuit.op_start_times
     assert restored._duration == circuit._duration
+
+
+def test_legacy_unscheduled_qpy_without_artifact_digest_remains_loadable(tmp_path):
+    circuit = QuantumCircuit(1, name="legacy")
+    circuit.h(0)
+    root = tmp_path / "dataset"
+    root.mkdir()
+    (root / "qbalance_dataset.json").write_text(
+        '{"version":1,"records":[{"name":"legacy","artifact":"legacy.qpy","format":"qpy"}]}',
+        encoding="utf-8",
+    )
+    with (root / "legacy.qpy").open("wb") as stream:
+        qpy.dump(circuit, stream)
+
+    assert load_dataset(root).load_circuits() == [circuit]
 
 
 def test_legacy_dataset_still_ignores_unknown_record_fields(tmp_path):
@@ -741,6 +2548,620 @@ def test_cache_read_during_first_update_of_legacy_metadata(tmp_path, monkeypatch
     assert between_writes == [None]
     circuit, metrics = load_compiled(entry)
     assert circuit.name == metrics["source"] == "new"
+
+
+def _save_cache_instance(entry, value, ready, finish):
+    from qbalance import cache
+
+    original_write = cache.atomic_write_bytes
+    original_schedule = cache._circuit_schedule
+
+    def wait_after_metadata(path, payload):
+        original_write(path, payload)
+        if path.name == "meta.json":
+            ready.set()
+            if not finish.wait(timeout=20):
+                raise TimeoutError("test did not release the cache publication")
+
+    def signal_serialization(circuit):
+        schedule = original_schedule(circuit)
+        ready.set()
+        return schedule
+
+    if finish is not None:
+        cache.atomic_write_bytes = wait_after_metadata
+    else:
+        cache._circuit_schedule = signal_serialization
+    cache.save_compiled(entry, QuantumCircuit(1, name=value), {"source": value})
+
+
+def test_concurrent_processes_publish_consistent_cache_entries(tmp_path):
+    entry = get_entry("parallel", tmp_path)
+    context = multiprocessing.get_context("spawn")
+    first_metadata_published = context.Event()
+    second_serialized = context.Event()
+    finish_first = context.Event()
+    first = context.Process(
+        target=_save_cache_instance,
+        args=(entry, "first", first_metadata_published, finish_first),
+    )
+    second = context.Process(
+        target=_save_cache_instance,
+        args=(entry, "second", second_serialized, None),
+    )
+    first.start()
+    try:
+        assert first_metadata_published.wait(timeout=15)
+        second.start()
+        assert second_serialized.wait(timeout=15)
+        second.join(timeout=1)
+        assert second.is_alive(), "the second entry published while the first was open"
+        finish_first.set()
+        for process in (first, second):
+            process.join(timeout=15)
+            assert process.exitcode == 0
+    finally:
+        finish_first.set()
+        for process in (first, second):
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+
+    circuit, metrics = load_compiled(entry)
+    assert circuit.name == metrics["source"] == "second"
+
+
+def _replace_dataset_and_pause_after_backup(destination, backed_up, proceed):
+    from qbalance import utils
+
+    original_replace = utils._replace_with_retry
+
+    def pause_after_backup(source, target):
+        original_replace(source, target)
+        if source == destination:
+            backed_up.set()
+            if not proceed.wait(timeout=20):
+                raise TimeoutError("test did not release the dataset publication")
+
+    utils._try_posix_rename_exchange = lambda source, target: False
+    utils._replace_with_retry = pause_after_backup
+    save_dataset(destination, [QuantumCircuit(1, name="replacement")], overwrite=True)
+
+
+def _try_to_save_dataset_without_overwriting(destination, staged):
+    from qbalance import dataset
+
+    original_write = dataset.dump_json
+
+    def finish_staging(path, data):
+        original_write(path, data)
+        staged.set()
+
+    dataset.dump_json = finish_staging
+    try:
+        save_dataset(destination, [QuantumCircuit(1, name="no-overwrite")])
+    except FileExistsError:
+        return
+    raise AssertionError("a save without overwrite replaced an existing dataset")
+
+
+@pytest.mark.parametrize("parent_mode", ["readable", "linked", "write-search"])
+def test_concurrent_dataset_create_cannot_bypass_an_existing_output(
+    tmp_path, parent_mode
+):
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    destination = parent / "dataset"
+    other_destination = destination
+    if parent_mode == "linked":
+        link = tmp_path / "linked-parent"
+        try:
+            link.symlink_to(parent, target_is_directory=True)
+        except OSError:
+            pytest.skip("creating directory symlinks is unavailable")
+        other_destination = link / destination.name
+        try:
+            other_destination = Path(os.path.relpath(other_destination))
+        except ValueError:
+            # Relative paths cannot span drives on Windows.
+            pass
+    if parent_mode == "write-search" and os.name != "posix":
+        pytest.skip("requires POSIX directory permissions")
+    save_dataset(destination, [QuantumCircuit(1, name="original")])
+    context = multiprocessing.get_context("spawn")
+    backed_up = context.Event()
+    first_can_publish = context.Event()
+    second_staged = context.Event()
+    first = context.Process(
+        target=_replace_dataset_and_pause_after_backup,
+        args=(destination, backed_up, first_can_publish),
+    )
+    second = context.Process(
+        target=_try_to_save_dataset_without_overwriting,
+        args=(other_destination, second_staged),
+    )
+    if parent_mode == "write-search":
+        parent.chmod(0o300)
+    first.start()
+    try:
+        assert backed_up.wait(timeout=15)
+        second.start()
+        assert second_staged.wait(timeout=15)
+        second.join(timeout=1)
+        assert second.is_alive(), "the second writer bypassed the first publication"
+        first_can_publish.set()
+        for process in (first, second):
+            process.join(timeout=15)
+            assert process.exitcode == 0
+    finally:
+        first_can_publish.set()
+        for process in (first, second):
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+        if parent_mode == "write-search":
+            parent.chmod(0o700)
+
+    assert load_dataset(destination).names() == ["replacement"]
+    assert list(parent.iterdir()) == [destination]
+
+
+@pytest.mark.parametrize("destination_uses_report_lock_name", [False, True])
+def test_dataset_swap_keeps_the_report_lock_name_available(
+    tmp_path, destination_uses_report_lock_name
+):
+    from qbalance.utils import _DIRECTORY_LOCK_NAME
+
+    report_lock_name = tmp_path / _DIRECTORY_LOCK_NAME
+    if destination_uses_report_lock_name:
+        destination = report_lock_name
+    else:
+        report_lock_name.mkdir()
+        destination = tmp_path / "dataset"
+
+    save_dataset(destination, [QuantumCircuit(1, name="old")])
+    save_dataset(destination, [QuantumCircuit(1, name="replacement")], overwrite=True)
+
+    assert load_dataset(destination).names() == ["replacement"]
+    assert report_lock_name.is_dir()
+
+
+@pytest.fixture
+def native_directory_exchange(tmp_path):
+    from qbalance.utils import _try_posix_rename_exchange
+
+    first = tmp_path / "probe-first"
+    second = tmp_path / "probe-second"
+    first.mkdir()
+    second.mkdir()
+    (first / "one").touch()
+    (second / "two").touch()
+    if not _try_posix_rename_exchange(first, second):
+        pytest.skip("atomic directory exchange is unavailable on this filesystem")
+    assert (first / "two").is_file()
+    assert (second / "one").is_file()
+    (first / "two").unlink()
+    (second / "one").unlink()
+    first.rmdir()
+    second.rmdir()
+    return _try_posix_rename_exchange
+
+
+def test_dataset_overwrite_exchanges_complete_directories(
+    tmp_path, monkeypatch, native_directory_exchange
+):
+    from qbalance import utils
+
+    destination = tmp_path / "dataset"
+    previous = QuantumCircuit(1, name="previous")
+    previous.x(0)
+    replacement = QuantumCircuit(1, name="replacement")
+    replacement.h(0)
+    save_dataset(destination, [previous])
+    destination.chmod(0o500)
+    parked = []
+
+    def read_circuit(path, expected):
+        dataset = load_dataset(path)
+        assert dataset.names() == [expected.name]
+        assert dataset.load_circuits() == [expected]
+
+    def observe_exchange(staging, target):
+        assert target == destination
+        read_circuit(target, previous)
+        read_circuit(staging, replacement)
+        assert native_directory_exchange(staging, target)
+        read_circuit(target, replacement)
+        read_circuit(staging, previous)
+        parked.append(staging)
+        return True
+
+    monkeypatch.setattr(utils, "_try_posix_rename_exchange", observe_exchange)
+    result = save_dataset(destination, [replacement], overwrite=True)
+
+    assert result.names() == [replacement.name]
+    read_circuit(destination, replacement)
+    (old_generation,) = parked
+    assert not old_generation.exists()
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+@pytest.mark.parametrize("rollback_fails", [False, True])
+def test_directory_exchange_preserves_a_file_inserted_at_commit(
+    tmp_path, monkeypatch, native_directory_exchange, rollback_fails
+):
+    from qbalance import utils
+
+    target = tmp_path / "directory"
+    target.mkdir()
+    (target / "old").write_text("original", encoding="utf-8")
+    moved_by_external_writer = tmp_path / "externally-moved"
+    exchanges = []
+
+    def publish_external_file_before_exchange(staging, destination):
+        exchanges.append((staging, destination))
+        if len(exchanges) == 1:
+            target.rename(moved_by_external_writer)
+            target.write_text("external file", encoding="utf-8")
+        elif rollback_fails:
+            raise OSError(errno.EIO, "exchange rollback failed")
+        return native_directory_exchange(staging, destination)
+
+    monkeypatch.setattr(
+        utils, "_try_posix_rename_exchange", publish_external_file_before_exchange
+    )
+    expected_error = OSError if rollback_fails else NotADirectoryError
+    with pytest.raises(expected_error) as error:
+        with utils.replacing_directory(target, require_directory=True) as staging:
+            (staging / "new").write_text("new data", encoding="utf-8")
+
+    assert (moved_by_external_writer / "old").read_text(encoding="utf-8") == "original"
+    assert len(exchanges) == 2
+    if rollback_fails:
+        assert staging.read_text(encoding="utf-8") == "external file"
+        details = [str(error.value), *getattr(error.value, "__notes__", ())]
+        assert any(str(staging) in line for line in details)
+        assert any("exchange rollback failed" in line for line in details)
+    else:
+        assert target.read_text(encoding="utf-8") == "external file"
+        assert not staging.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises the POSIX exclusive rename")
+def test_no_overwrite_dataset_preserves_an_empty_directory_created_at_commit(
+    tmp_path, monkeypatch
+):
+    from qbalance import utils
+
+    probe = tmp_path / "probe"
+    probe.mkdir()
+    renamed_probe = tmp_path / "renamed-probe"
+    if not utils._try_posix_rename_noreplace(probe, renamed_probe):
+        pytest.skip("exclusive rename is unavailable on this filesystem")
+    renamed_probe.rmdir()
+    destination = tmp_path / "dataset"
+    real_rename = utils._try_posix_rename_noreplace
+    real_replace = utils._replace_with_retry
+
+    def create_external_directory_then_publish(publish):
+        def stage(source, target):
+            if target == destination:
+                target.mkdir(exist_ok=True)
+            return publish(source, target)
+
+        return stage
+
+    monkeypatch.setattr(
+        utils,
+        "_try_posix_rename_noreplace",
+        create_external_directory_then_publish(real_rename),
+    )
+    monkeypatch.setattr(
+        utils,
+        "_replace_with_retry",
+        create_external_directory_then_publish(real_replace),
+    )
+
+    with pytest.raises(FileExistsError, match="exists"):
+        save_dataset(destination, [QuantumCircuit(1, name="candidate")])
+
+    assert list(destination.iterdir()) == []
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX directory permissions")
+@pytest.mark.parametrize("writer", ["report", "report-cli", "cache"])
+def test_artifact_publication_needs_write_and_search_but_not_list_access(
+    tmp_path, writer
+):
+    from qbalance.cache import CacheEntry
+    from qbalance.reports.common import write_report_pair
+
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    output = tmp_path / "output"
+    output.mkdir()
+    output.chmod(0o300)
+    try:
+        if os.access(output, os.R_OK):
+            pytest.skip("this process is allowed to read a write-and-search directory")
+        if writer == "report":
+            write_report_pair(matrix, output, "Markdown report", "HTML report")
+        elif writer == "report-cli":
+            from typer.testing import CliRunner
+
+            from qbalance import cli
+
+            result = CliRunner().invoke(
+                cli.app, ["report", str(matrix), "-o", str(output)]
+            )
+            assert result.exit_code == 0, result.output
+        else:
+            save_compiled(CacheEntry("example", output), QuantumCircuit(1), {})
+    finally:
+        output.chmod(0o700)
+
+    expected = {
+        "report": {"report.md", "report.html"},
+        "report-cli": {"report.md"},
+        "cache": {"meta.json", "compiled.qpy"},
+    }[writer]
+    assert {path.name for path in output.iterdir()} == expected
+
+
+def _hold_publication_lock(directory, locked, release, mask=None, attempting=None):
+    from qbalance.utils import _directory_write_lock
+
+    if mask is not None:
+        os.umask(mask)
+    if attempting is not None:
+        attempting.set()
+    with _directory_write_lock(directory):
+        locked.set()
+        if not release.wait(timeout=20):
+            raise TimeoutError("publication lock was not released")
+
+
+def _hold_legacy_publication_lock(directory, locked, release):
+    from fcntl import LOCK_EX, flock
+
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        flock(fd, LOCK_EX)
+        locked.set()
+        if not release.wait(timeout=20):
+            raise TimeoutError("legacy publication lock was not released")
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires the POSIX publication lock")
+@pytest.mark.parametrize("first_lock", ["legacy", "restrictive-umask"])
+def test_active_publication_lock_still_blocks_a_second_writer(tmp_path, first_lock):
+    context = multiprocessing.get_context("spawn")
+    first_locked = context.Event()
+    first_release = context.Event()
+    second_attempt = context.Event()
+    second_locked = context.Event()
+    second_release = context.Event()
+    second_release.set()
+    if first_lock == "legacy":
+        first = context.Process(
+            target=_hold_legacy_publication_lock,
+            args=(tmp_path, first_locked, first_release),
+        )
+    else:
+        first = context.Process(
+            target=_hold_publication_lock,
+            args=(tmp_path, first_locked, first_release, 0o600),
+        )
+    second = context.Process(
+        target=_hold_publication_lock,
+        args=(tmp_path, second_locked, second_release, None, second_attempt),
+    )
+    first.start()
+    try:
+        assert first_locked.wait(timeout=15)
+        second.start()
+        assert second_attempt.wait(timeout=15)
+        second.join(timeout=1)
+        assert second.is_alive()
+        assert not second_locked.is_set()
+        first_release.set()
+        for process in (first, second):
+            process.join(timeout=15)
+            assert process.exitcode == 0
+        assert second_locked.is_set()
+    finally:
+        first_release.set()
+        for process in (first, second):
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX permission modes")
+def test_paired_report_stages_under_a_restrictive_umask(tmp_path):
+    import stat
+
+    from qbalance.reports.common import write_report_pair
+
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    old_umask = os.umask(0o600)
+    try:
+        reports = write_report_pair(matrix, tmp_path, "Markdown report", "HTML report")
+    finally:
+        os.umask(old_umask)
+
+    assert {path.name for path in tmp_path.iterdir()} == {
+        "matrix.json",
+        "report.md",
+        "report.html",
+    }
+    assert all(stat.S_IMODE(path.stat().st_mode) == 0o066 for path in reports)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX permission modes")
+def test_dataset_stages_and_overwrites_under_a_restrictive_umask(tmp_path):
+    import stat
+
+    output = tmp_path / "dataset"
+    old_umask = os.umask(0o600)
+    try:
+        save_dataset(output, [QuantumCircuit(1, name="original")])
+        new = save_dataset(
+            output, [QuantumCircuit(1, name="replacement")], overwrite=True
+        )
+    finally:
+        os.umask(old_umask)
+
+    assert new.names() == ["replacement"]
+    assert stat.S_IMODE(output.stat().st_mode) == 0o177
+    assert list(tmp_path.iterdir()) == [output]
+    output.chmod(0o700)
+    assert all(stat.S_IMODE(path.stat().st_mode) == 0o066 for path in output.iterdir())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX permission modes")
+def test_dataset_cleans_restricted_staging_when_publication_fails(
+    tmp_path, monkeypatch
+):
+    from qbalance import utils
+
+    output = tmp_path / "dataset"
+    original_replace = utils._replace_with_retry
+
+    def fail_final_rename(source, destination):
+        if destination == output:
+            raise OSError(errno.EIO, "dataset rename failed")
+        original_replace(source, destination)
+
+    monkeypatch.setattr(utils, "_replace_with_retry", fail_final_rename)
+    old_umask = os.umask(0o600)
+    try:
+        with pytest.raises(OSError, match="dataset rename failed"):
+            save_dataset(output, [QuantumCircuit(1)], overwrite=True)
+    finally:
+        os.umask(old_umask)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX permission modes")
+def test_failed_staging_cleanup_restores_surviving_child_modes(tmp_path, monkeypatch):
+    import stat
+
+    from qbalance import utils
+
+    observed = []
+
+    def leave_staging(path, *, ignore_errors):
+        assert ignore_errors
+        observed.append(stat.S_IMODE((path / "child").stat().st_mode))
+
+    monkeypatch.setattr(utils.shutil, "rmtree", leave_staging)
+    with pytest.raises(ValueError, match="abandon staging"):
+        with utils.replacing_directory(tmp_path / "dataset") as staging:
+            child = staging / "child"
+            child.mkdir()
+            child.chmod(0o000)
+            raise ValueError("abandon staging")
+
+    try:
+        assert observed == [0o700]
+        assert stat.S_IMODE(child.stat().st_mode) == 0o000
+    finally:
+        child.chmod(0o700)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires the POSIX publication lock")
+def test_next_writer_retires_lock_left_by_a_terminated_process(tmp_path):
+    from qbalance.reports.common import write_report_pair
+    from qbalance.utils import _DIRECTORY_LOCK_NAME
+
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    context = multiprocessing.get_context("spawn")
+    locked = context.Event()
+    release = context.Event()
+    worker = context.Process(
+        target=_hold_publication_lock, args=(tmp_path, locked, release)
+    )
+    worker.start()
+    try:
+        assert locked.wait(timeout=15)
+    finally:
+        if worker.is_alive():
+            worker.terminate()
+        worker.join(timeout=5)
+    lock = tmp_path / _DIRECTORY_LOCK_NAME
+    assert lock.is_file()
+
+    write_report_pair(matrix, tmp_path, "Markdown report", "HTML report")
+
+    assert not lock.exists()
+    assert (tmp_path / "report.md").read_text(encoding="utf-8") == "Markdown report"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires the POSIX publication lock")
+@pytest.mark.parametrize("contents", [b"", b"unrelated file"])
+def test_report_publication_leaves_unrelated_lock_names_intact(tmp_path, contents):
+    from qbalance.reports.common import write_report_pair
+    from qbalance.utils import _DIRECTORY_LOCK_NAME
+
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    other_file = tmp_path / _DIRECTORY_LOCK_NAME
+    other_file.write_bytes(contents)
+
+    write_report_pair(matrix, tmp_path, "Markdown report", "HTML report")
+
+    assert other_file.read_bytes() == contents
+    assert (tmp_path / "report.md").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires the POSIX publication lock")
+def test_a_copied_publication_marker_does_not_make_an_unrelated_file_removable(
+    tmp_path,
+):
+    from qbalance.reports.common import write_report_pair
+    from qbalance.utils import _DIRECTORY_LOCK_NAME, _directory_write_lock
+
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    original = tmp_path / "original"
+    original.mkdir()
+    with _directory_write_lock(original):
+        contents = (original / _DIRECTORY_LOCK_NAME).read_bytes()
+    other_file = tmp_path / _DIRECTORY_LOCK_NAME
+    other_file.write_bytes(contents)
+
+    write_report_pair(matrix, tmp_path, "Markdown report", "HTML report")
+
+    assert other_file.read_bytes() == contents
+    assert (tmp_path / "report.md").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires the POSIX publication lock")
+def test_report_publication_does_not_follow_a_symlink_at_the_lock_path(tmp_path):
+    from qbalance.reports.common import write_report_pair
+    from qbalance.utils import _DIRECTORY_LOCK_NAME
+
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    other_file = tmp_path / "existing"
+    other_file.write_bytes(b"unrelated file")
+    link = tmp_path / _DIRECTORY_LOCK_NAME
+    link.symlink_to(other_file)
+
+    with pytest.raises(OSError) as error:
+        write_report_pair(matrix, tmp_path, "Markdown report", "HTML report")
+
+    assert error.value.errno == errno.ELOOP
+    assert link.is_symlink()
+    assert other_file.read_bytes() == b"unrelated file"
+    assert not (tmp_path / "report.md").exists()
 
 
 @pytest.mark.parametrize("name", ["report.md", "report.html"])

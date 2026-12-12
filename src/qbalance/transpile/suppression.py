@@ -15,8 +15,14 @@ import numpy as np
 
 from qbalance.errors import OptionalDependencyError, QBalanceError
 from qbalance.logging import get_logger
+from qbalance.transpile.noise_aware_layout import (
+    _gate_registration_supported,
+    _registered_gate_names,
+    _target_gate_alias,
+)
 from qbalance.utils import (
     QISKIT_MAX_SEED,
+    _replace_control_flow_blocks,
     bit_index,
     instruction_parts,
     is_terminal_measurement,
@@ -91,25 +97,77 @@ def _gate_supported(
     target: Any,
     aliases: Mapping[str, list[str]],
 ) -> bool:
-    # Older Qiskit versions can check parameter values without respecting
-    # qargs, so confirm that the registration supports the qubit separately.
     return any(
-        target.instruction_supported(operation_name=name, qargs=qubits)
-        and (
-            not operation.params
-            or target.instruction_supported(
-                operation_name=name, qargs=qubits, parameters=operation.params
-            )
-        )
+        _gate_registration_supported(target, name, operation, qubits)
         for name in aliases.get(operation.name, [operation.name])
     )
 
 
 def _first_unsupported_gate(
-    circuit: Any, target: Any, aliases: Mapping[str, list[str]]
+    circuit: Any,
+    target: Any,
+    aliases: Mapping[str, list[str]],
+    *,
+    require_named_x: bool = False,
+    require_named_rx: bool = False,
+    require_named_swap: bool = False,
+    require_named_cx: bool = False,
 ) -> tuple[str, tuple[int, ...]] | None:
-    """Find the first off-target gate, mapping nested block wires physically."""
+    """Find an unsupported gate or registered instruction on its physical wires."""
     from qiskit.circuit import Gate
+    from qiskit.circuit.library import CXGate, RXGate, SwapGate, XGate
+
+    from qbalance.transpile._target_aliases import _uses_legacy_open_cx_registration
+    from qbalance.transpile._target_operations import (
+        target_alias_name_is_safe,
+        target_name_conflicts,
+    )
+
+    registered = getattr(target, "operation_names", ())
+    registered = registered() if callable(registered) else registered
+
+    def supported(operation: Any, qubits: tuple[int, ...]) -> bool:
+        named_x = (
+            require_named_x
+            and isinstance(operation, XGate)
+            and operation.base_class is XGate
+        )
+        named_rx = (
+            require_named_rx
+            and isinstance(operation, RXGate)
+            and operation.base_class is RXGate
+        )
+        named_swap = (
+            require_named_swap
+            and isinstance(operation, SwapGate)
+            and operation.base_class is SwapGate
+        )
+        named_cx = (
+            require_named_cx
+            and isinstance(operation, CXGate)
+            and operation.base_class is CXGate
+        )
+        if named_cx and _uses_legacy_open_cx_registration(target, operation, qubits):
+            # The conventional 'cx' name cannot carry open control semantics.
+            named_cx = any(
+                name != operation.name
+                and target_alias_name_is_safe(name, operation)
+                and _gate_registration_supported(target, name, operation, qubits)
+                for name in aliases.get(operation.name, ())
+            )
+        if (
+            operation.name in (registered or ())
+            or named_x
+            or named_rx
+            or named_swap
+            or named_cx
+        ):
+            return _gate_registration_supported(
+                target, operation.name, operation, qubits
+            )
+        return not target_name_conflicts(target, operation, qubits) and _gate_supported(
+            operation, qubits, target, aliases
+        )
 
     def find(
         block: Any, physical: tuple[int, ...]
@@ -119,8 +177,9 @@ def _first_unsupported_gate(
             qubits = tuple(physical[bit_index(block, bit)] for bit in qargs)
             if (
                 qubits
-                and isinstance(operation, Gate)
-                and not _gate_supported(operation, qubits, target, aliases)
+                and (isinstance(operation, Gate) or operation.name in aliases)
+                and not getattr(operation, "_directive", False)
+                and not supported(operation, qubits)
             ):
                 return operation.name, qubits
             for child in getattr(operation, "blocks", None) or ():
@@ -132,17 +191,59 @@ def _first_unsupported_gate(
     return find(circuit, tuple(range(circuit.num_qubits)))
 
 
-def _realize_fixed_x(
+def _native_pulse(
+    target: Any, operation: Any, qubits: tuple[int, ...], names: list[str]
+) -> Any | None:
+    """Return an exact pulse under a supported physical registration name."""
+    from qbalance.transpile._target_operations import (
+        make_target_alias_gate,
+        target_alias_name_is_safe,
+    )
+
+    if operation.name in names and _gate_registration_supported(
+        target, operation.name, operation, qubits
+    ):
+        return operation
+    candidates = [name for name in names if target_alias_name_is_safe(name, operation)]
+    alias = _target_gate_alias(target, operation, qubits, candidates, calibrate=True)
+    return make_target_alias_gate(alias, operation) if alias is not None else None
+
+
+def _fixed_rx_x_pulses(
+    target: Any, operation: Any, qubits: tuple[int, ...], names: list[str]
+) -> tuple[tuple[Any, ...], float] | None:
+    """Choose exact RX pulses and their phase correction for one logical X."""
+    from qiskit.circuit.library import RXGate
+
+    for angle, count, phase in (
+        (pi, 1, pi / 2),
+        (-pi, 1, -pi / 2),
+        (pi / 2, 2, pi / 2),
+        (-pi / 2, 2, -pi / 2),
+    ):
+        pulse = _native_pulse(target, RXGate(angle), qubits, names)
+        if pulse is None:
+            continue
+        final = pulse
+        if operation.label is not None:
+            # Leave a logical label on one pulse so label-bound noise is
+            # not applied twice when two physical half rotations are needed.
+            final = pulse.to_mutable()
+            final.label = operation.label
+        return (pulse,) * (count - 1) + (final,), phase
+    return None
+
+
+def _realize_target_x(
     circuit: Any, target: Any, aliases: Mapping[str, list[str]]
 ) -> Any:
-    """Realize off-target X gates on qubits with native half-angle RX."""
-    if "rx" not in aliases:
+    """Realize X gates with a named X pulse or exact fixed-angle RX pulses."""
+    x_names = aliases.get("x", [])
+    rx_names = aliases.get("rx", [])
+    if not x_names and not rx_names:
         return circuit
 
-    from qiskit.circuit.library import RXGate, XGate
-
-    half = RXGate(pi / 2)
-    full = RXGate(pi)
+    from qiskit.circuit.library import XGate
 
     def rewrite(block: Any, physical: tuple[int, ...]) -> Any:
         instructions: list[Any] = []
@@ -151,25 +252,32 @@ def _realize_fixed_x(
         for entry in block.data:
             operation, qargs, _ = instruction_parts(entry)
             qubits = tuple(physical[bit_index(block, bit)] for bit in qargs)
-            if (
-                isinstance(operation, XGate)
-                and not _gate_supported(operation, qubits, target, aliases)
-                and not _gate_supported(full, qubits, target, aliases)
-                and _gate_supported(half, qubits, target, aliases)
-            ):
-                # RX(π/2) squared is -iX, so keep the corresponding phase.
-                rotation = entry.replace(operation=half)
-                instructions.extend((rotation, rotation))
-                phase += pi / 2
-                changed = True
-                continue
+            if isinstance(operation, XGate) and operation.base_class is XGate:
+                pulse = _native_pulse(target, operation, qubits, x_names)
+                if pulse is None and rx_names:
+                    replacement = _fixed_rx_x_pulses(
+                        target, operation, qubits, rx_names
+                    )
+                    if replacement is not None:
+                        rotations, phase_offset = replacement
+                        instructions.extend(
+                            entry.replace(operation=rx) for rx in rotations
+                        )
+                        phase += phase_offset
+                        changed = True
+                        continue
+                elif pulse is not None and pulse is not operation:
+                    entry = entry.replace(operation=pulse)
+                    changed = True
             blocks = getattr(operation, "blocks", None)
             if blocks:
                 children = [rewrite(child, qubits) for child in blocks]
                 if any(
                     new is not old for new, old in zip(children, blocks, strict=True)
                 ):
-                    entry = entry.replace(operation=operation.replace_blocks(children))
+                    entry = entry.replace(
+                        operation=_replace_control_flow_blocks(operation, children)
+                    )
                     changed = True
             instructions.append(entry)
         if not changed:
@@ -184,6 +292,23 @@ def _realize_fixed_x(
         return rewritten
 
     return rewrite(circuit, tuple(range(circuit.num_qubits)))
+
+
+def _target_alias_passes(
+    target: Any, *, calibrate: bool = False
+) -> tuple[list[Any], list[Any]]:
+    """Let Qiskit's name-based passes see already native, aliased gates."""
+    aliases = {
+        native: names
+        for native, names in _registered_gate_names(target).items()
+        if any(name != native for name in names)
+    }
+    if not aliases:
+        return [], []
+
+    from qbalance.transpile._target_aliases import TargetGateNames
+
+    return [TargetGateNames(target, aliases, calibrate=calibrate)], [TargetGateNames()]
 
 
 def build_twirl_translator(basis: list[str], target: Any = None) -> Any:
@@ -221,7 +346,106 @@ def build_twirl_translator(basis: list[str], target: Any = None) -> Any:
     y.z(0)
     y.x(0)
     library.add_equivalence(YGate(), y)
-    return PassManager(BasisTranslator(library, basis, target=target))
+    aliases, restore = _target_alias_passes(target)
+    return PassManager(
+        [*aliases, BasisTranslator(library, basis, target=target), *restore]
+    )
+
+
+def _translate_nested_paulis(
+    circuit: Any, target: Any, aliases: Mapping[str, list[str]], translator: Any
+) -> Any | None:
+    """Translate Pauli leaves separately when Qiskit misreads block wire indices."""
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import IGate, XGate, YGate, ZGate
+
+    width = getattr(target, "num_qubits", None)
+    if not isinstance(width, int) or width < circuit.num_qubits:
+        return None
+    if not any(getattr(entry.operation, "blocks", ()) for entry in circuit.data):
+        return None
+
+    pauli_types = {
+        kind for base in (IGate, XGate, YGate, ZGate) for kind in (base, type(base()))
+    }
+    replacements: dict[tuple[Any, Any, int], tuple[list[Any], Any] | None] = {}
+
+    def synthesize(operation: Any, wire: int) -> tuple[list[Any], Any] | None:
+        key = (operation.base_class, operation.label, wire)
+        if key in replacements:
+            return replacements[key]
+        physical = QuantumCircuit(width)
+        physical.append(operation, [wire])
+        replacement = None
+        if (
+            _first_unsupported_gate(physical, target, aliases, require_named_x=True)
+            is not None
+        ):
+            translated = _realize_target_x(translator.run(physical), target, aliases)
+            if _first_unsupported_gate(
+                translated, target, aliases, require_named_x=True
+            ) is None and all(
+                entry.qubits == (translated.qubits[wire],) and not entry.clbits
+                for entry in translated.data
+            ):
+                replacement = (
+                    [entry.operation for entry in translated.data],
+                    translated.global_phase,
+                )
+        replacements[key] = replacement
+        return replacement
+
+    def rewrite(block: Any, physical: tuple[int, ...]) -> Any:
+        instructions: list[Any] = []
+        phase = 0.0
+        changed = False
+        for entry in block.data:
+            operation, qargs, _ = instruction_parts(entry)
+            qubits = tuple(physical[bit_index(block, bit)] for bit in qargs)
+            blocks = getattr(operation, "blocks", ())
+            if blocks:
+                children = tuple(rewrite(child, qubits) for child in blocks)
+                if any(
+                    new is not old for new, old in zip(children, blocks, strict=True)
+                ):
+                    entry = entry.replace(
+                        operation=_replace_control_flow_blocks(operation, children)
+                    )
+                    changed = True
+            elif type(operation) in pauli_types and len(qubits) == 1:
+                replacement = synthesize(operation, qubits[0])
+                if replacement is not None:
+                    gates, offset = replacement
+                    instructions.extend(entry.replace(operation=gate) for gate in gates)
+                    phase += offset
+                    changed = True
+                    continue
+            instructions.append(entry)
+
+        if not changed:
+            return block
+        rewritten = block.copy_empty_like()
+        rewritten.global_phase += phase
+        for entry in instructions:
+            rewritten.append(entry, copy=False)
+        rewritten._layout = getattr(block, "_layout", None)
+        _clear_schedule(rewritten)
+        return rewritten
+
+    try:
+        recovered = rewrite(circuit, tuple(range(circuit.num_qubits)))
+        if (
+            recovered is not circuit
+            and _first_unsupported_gate(
+                recovered, target, aliases, require_named_x=True
+            )
+            is None
+        ):
+            return recovered
+    except Exception:
+        # Let the caller report the original whole-circuit translation failure.
+        pass
+    return None
 
 
 def translate_twirled_instances(
@@ -231,17 +455,21 @@ def translate_twirled_instances(
     if not callable(getattr(target, "instruction_supported", None)):
         return instances
 
-    from qbalance.transpile.noise_aware_layout import _registered_gate_names
-
     aliases = _registered_gate_names(target)
     translator = None
     for index, instance in enumerate(instances):
-        if _first_unsupported_gate(instance, target, aliases) is None:
+        if (
+            _first_unsupported_gate(instance, target, aliases, require_named_x=True)
+            is None
+        ):
             continue
-        rewritten = _realize_fixed_x(instance, target, aliases)
+        rewritten = _realize_target_x(instance, target, aliases)
         if rewritten is not instance:
             instance = rewritten
-            if _first_unsupported_gate(instance, target, aliases) is None:
+            if (
+                _first_unsupported_gate(instance, target, aliases, require_named_x=True)
+                is None
+            ):
                 instances[index] = instance
                 continue
         if translator is None:
@@ -249,11 +477,37 @@ def translate_twirled_instances(
         try:
             translated = translator.run(instance)
         except Exception as exc:
-            raise QBalanceError(f"Could not translate {transform}: {exc}") from exc
-        unsupported = _first_unsupported_gate(translated, target, aliases)
+            recovered = (
+                _translate_nested_paulis(instance, target, aliases, translator)
+                if transform == "Pauli twirl"
+                else None
+            )
+            if recovered is None:
+                raise QBalanceError(f"Could not translate {transform}: {exc}") from exc
+            translated = recovered
+        unsupported = _first_unsupported_gate(
+            translated, target, aliases, require_named_x=True
+        )
+        if unsupported is not None and unsupported[0] == "x":
+            # Basis translation can introduce X gates of its own.
+            rewritten = _realize_target_x(translated, target, aliases)
+            if rewritten is not translated:
+                translated = rewritten
+                unsupported = _first_unsupported_gate(
+                    translated, target, aliases, require_named_x=True
+                )
         if unsupported is not None:
-            name, qubits = unsupported
-            raise QBalanceError(f"{transform} uses unsupported {name!r} on {qubits}")
+            recovered = (
+                _translate_nested_paulis(instance, target, aliases, translator)
+                if transform == "Pauli twirl"
+                else None
+            )
+            if recovered is None:
+                name, qubits = unsupported
+                raise QBalanceError(
+                    f"{transform} uses unsupported {name!r} on {qubits}"
+                )
+            translated = recovered
         if getattr(translated, "_layout", None) is None:
             translated._layout = getattr(instance, "_layout", None)
         instances[index] = translated
@@ -267,7 +521,8 @@ def apply_pauli_twirling(
 
     Qiskit's ``pauli_twirl_2q_gates`` conjugates its supported gates
     (CX, CZ, ECR and iSWAP) with random Pauli pairs that preserve the
-    circuit's unitary.
+    circuit's unitary. A validated target alias of one of these gates keeps
+    its registration name while receiving the same kind of twirl.
 
     Args:
         circuit: Circuit to twirl.
@@ -295,7 +550,16 @@ def apply_pauli_twirling(
     except Exception as e:  # pragma: no cover
         raise OptionalDependencyError("qiskit is required for pauli twirling") from e
 
-    out = pauli_twirl_2q_gates(circuit, seed=seed, num_twirls=num_twirls, target=target)
+    options: dict[str, Any] = {}
+    if callable(getattr(target, "operation_from_name", None)):
+        from qbalance.transpile._pauli_twirling import twirling_gates_for_aliases
+
+        gates = twirling_gates_for_aliases(circuit, target)
+        if gates is not None:
+            options["twirling_gate"] = gates
+    out = pauli_twirl_2q_gates(
+        circuit, seed=seed, num_twirls=num_twirls, target=target, **options
+    )
     instances = out if isinstance(out, list) else [out]
     instances = translate_twirled_instances(instances, target, transform="Pauli twirl")
     for instance in instances:
@@ -391,7 +655,7 @@ def _aligned_pulse_duration(length: float, dt: float, alignment: int) -> bool:
     )
 
 
-def _target_dd_qubits(target: Any, pulse_names: set[str]) -> list[int] | None:
+def _target_dd_qubits(target: Any, pulses: List[Any]) -> list[int] | None:
     """Find physical qubits with delay support and timing for every DD pulse."""
     supports = getattr(target, "instruction_supported", None)
     num_qubits = getattr(target, "num_qubits", None)
@@ -407,11 +671,17 @@ def _target_dd_qubits(target: Any, pulse_names: set[str]) -> list[int] | None:
     if dt is None or not isfinite(dt) or dt <= 0 or alignment <= 0:
         return []
 
+    pulse_names = {_gate_name(gate) for gate in pulses}
     eligible = []
     for q in range(num_qubits):
+        if not supports(operation_name="delay", qargs=(q,)):
+            continue
+        # Qiskit's padder inserts the sequence's original gate objects and
+        # looks up durations by their emitted names. The exact registration
+        # must match on this wire for both the pulse and its timing to be valid.
         if not all(
-            supports(operation_name=name, qargs=(q,))
-            for name in pulse_names | {"delay"}
+            _gate_registration_supported(target, _gate_name(gate), gate, (q,))
+            for gate in pulses
         ):
             continue
         try:
@@ -437,14 +707,15 @@ def _compatible_dd_sequence(
         names = {_gate_name(gate) for gate in gates}
         if not names <= supported_ops:
             return False
-        timed_qubits = _target_dd_qubits(target, names)
+        timed_qubits = _target_dd_qubits(target, gates)
         if timed_qubits is not None:
             return bool(timed_qubits)
         if not callable(instruction_supported) or num_qubits is None:
             return True
         return any(
             all(
-                instruction_supported(operation_name=name, qargs=(q,)) for name in names
+                _gate_registration_supported(target, _gate_name(gate), gate, (q,))
+                for gate in gates
             )
             for q in range(num_qubits)
         )
@@ -550,9 +821,10 @@ def build_timing_pass_manager(target: Any) -> Any:
     from qiskit.transpiler import PassManager
     from qiskit.transpiler.passes import ALAPScheduleAnalysis, PadDelay
 
-    manager = PassManager(ALAPScheduleAnalysis(target=target))
+    aliases, restore = _target_alias_passes(target, calibrate=True)
+    manager = PassManager([*aliases, ALAPScheduleAnalysis(target=target)])
     _append_timing_alignment(manager, target)
-    manager.append(PadDelay(target=target))
+    manager.append([PadDelay(target=target), *restore])
     return manager
 
 
@@ -615,7 +887,7 @@ def build_dd_pass_manager(backend: Any, sequence: str = "XY4") -> Any:
     else:
         basis = sorted(_operation_names(target))
         schedule_pass = _make_pass(ALAPScheduleAnalysis, target, target=target)
-        qubits = _target_dd_qubits(target, {_gate_name(gate) for gate in dd_seq})
+        qubits = _target_dd_qubits(target, dd_seq)
         if qubits == []:
             raise QBalanceError("No target qubit can schedule the DD sequence")
         padding_options = {} if qubits is None else {"qubits": qubits}
@@ -633,14 +905,22 @@ def build_dd_pass_manager(backend: Any, sequence: str = "XY4") -> Any:
             **padding_options,
         )
 
+    aliases, restore = _target_alias_passes(target)
     pm = PassManager()
+    if aliases:
+        pm.append(aliases)
     pm.append(Unroll3qOrMore(target=target, basis_gates=basis or None))
     if basis:
         pm.append(BasisTranslator(SessionEquivalenceLibrary, basis, target=target))
+    if aliases:
+        timed, _ = _target_alias_passes(target, calibrate=True)
+        pm.append(timed)
     pm.append(schedule_pass)
     if target is not None:
         _append_timing_alignment(pm, target)
     pm.append(dd_pass)
+    if restore:
+        pm.append(restore)
     return pm
 
 
@@ -706,42 +986,42 @@ def apply_measurement_twirling(
             "qiskit is required for measurement twirling"
         ) from e
 
-    rng = np.random.default_rng(seed)
     flip_map: Dict[int, int] = {}
+    copy_empty_like = getattr(circuit, "copy_empty_like", None)
+    if not callable(copy_empty_like):
+        # Appending an X after the measurement would not flip the result.
+        return circuit.copy(), flip_map
 
     # Measurement twirling is only semantics-preserving for the terminal
     # measurement block when correction is represented as a final count-key
     # permutation. Mid-circuit measurements may feed classical control flow or
     # define the post-measurement quantum state, so this lightweight transform
     # intentionally leaves them unchanged.
-    copy_empty_like = getattr(circuit, "copy_empty_like", None)
-    if callable(copy_empty_like):
-        qc = copy_empty_like()
-        data = [instruction_parts(entry) for entry in circuit.data]
-        for index, (inst, qargs, cargs) in enumerate(data):
-            should_twirl = (
-                getattr(inst, "name", "") == "measure"
-                and len(qargs) == 1
-                and len(cargs) == 1
-                and is_terminal_measurement(data, index)
-            )
-            if should_twirl:
-                cb = bit_index(circuit, cargs[0])
-                flip = int(rng.integers(0, 2))
-                if flip == 1:
-                    qc.x(qargs[0])
-                    flip_map[cb] = flip_map.get(cb, 0) ^ 1
-            qc.append(inst, qargs, cargs)
-        if flip_map:
-            _clear_schedule(qc)
-        return qc, flip_map
+    rng = np.random.default_rng(seed)
+    data = [instruction_parts(entry) for entry in circuit.data]
+    flipped = set()
+    for index, (inst, qargs, cargs) in enumerate(data):
+        should_twirl = (
+            getattr(inst, "name", "") == "measure"
+            and len(qargs) == 1
+            and len(cargs) == 1
+            and is_terminal_measurement(data, index)
+        )
+        if should_twirl and rng.integers(0, 2) == 1:
+            flip_map[bit_index(circuit, cargs[0])] = 1
+            flipped.add(index)
 
-    # Without copy_empty_like there is no way to place an X *before* a
-    # measurement: ``x()`` appends after it, where it cannot affect the
-    # recorded bit, and recording a flip for it would make untwirling corrupt
-    # every count.  Leave such circuit objects untwirled -- an empty flip map
-    # is the only correction consistent with an unchanged circuit.
-    return circuit.copy(), flip_map
+    if not flipped:
+        # Appending the same instructions to an empty copy clears its duration.
+        return circuit.copy(), flip_map
+
+    qc = copy_empty_like()
+    for index, (inst, qargs, cargs) in enumerate(data):
+        if index in flipped:
+            qc.x(qargs[0])
+        qc.append(inst, qargs, cargs)
+    _clear_schedule(qc)
+    return qc, flip_map
 
 
 def apply_measurement_untwirl_counts(

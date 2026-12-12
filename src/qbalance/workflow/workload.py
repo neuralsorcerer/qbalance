@@ -12,6 +12,7 @@ import json
 import math
 import os
 import shutil
+import stat
 import tempfile
 import zipfile
 from dataclasses import dataclass, field
@@ -22,10 +23,12 @@ from numbers import Integral
 from operator import itemgetter
 from pathlib import Path
 from statistics import mean
+from sys import float_info
 from typing import (
     Any,
     Dict,
     Iterable,
+    Iterator,
     List,
     Mapping,
     Optional,
@@ -37,6 +40,7 @@ from typing import (
 
 import numpy as np
 
+from qbalance._qpy_cache_safety import _preserves_operation_class, cache_safe_circuit
 from qbalance.backends import resolve_backend
 from qbalance.cache import (
     fingerprint_circuit,
@@ -55,13 +59,21 @@ from qbalance.dataset import (
 )
 from qbalance.dataset import CircuitRecord as DatasetCircuitRecord
 from qbalance.dataset import (
+    _directory_identity,
     _index_payload,
     _unique_export_records,
+    _verify_directory_identity,
     check_dataset_output_directory,
     check_dataset_output_file,
     load_dataset,
 )
-from qbalance.diagnostics.distribution import cvm_1d, emd_1d, ks_1d
+from qbalance.diagnostics.distribution import (
+    _exact_value,
+    _is_nonzero_number,
+    cvm_1d,
+    emd_1d,
+    ks_1d,
+)
 from qbalance.errors import QBalanceError, error_message
 from qbalance.execution.ensemble import run_ensemble
 from qbalance.logging import get_logger
@@ -75,6 +87,9 @@ from qbalance.transpile.suppression import (
     restore_measurement_flip_maps,
 )
 from qbalance.utils import (
+    _HARD_LINK_UNAVAILABLE,
+    _grant_directory_owner_access,
+    _try_posix_rename_noreplace,
     backend_display_name,
     dump_json,
     finite_float_or_none,
@@ -184,24 +199,21 @@ class BalancedWorkload:
         ]
         if comparable:
             deltas = [item["objective_delta"] for _, item in comparable]
-            if None in deltas:
-                # Some individual changes can fall outside the float range
-                # while their mean fits. Accumulate the original terms.
-                total = sum(
-                    (
-                        _shared_term_delta(
-                            self.objective,
-                            self.baseline_metrics[name],
-                            self.selections[name].metrics,
-                            item["comparable_objective_terms"],
-                        )
-                        for name, item in comparable
-                    ),
-                    Fraction(),
-                )
-                average = _reportable_delta(total / len(comparable))
-            else:
-                average = mean(deltas)
+            # Individual deltas can round away changes that survive cancellation
+            # in the mean. Accumulate the original terms before rounding.
+            total = sum(
+                (
+                    _shared_term_delta(
+                        self.objective,
+                        self.baseline_metrics[name],
+                        self.selections[name].metrics,
+                        item["comparable_objective_terms"],
+                    )
+                    for name, item in comparable
+                ),
+                Fraction(),
+            )
+            average = _reportable_delta(total / len(comparable))
             mean_text = f"{average:.4g}" if average is not None else "n/a"
             # A comparable null delta is an out-of-range change with a known
             # direction. Keep it in the counts alongside ordinary deltas.
@@ -425,23 +437,35 @@ class BalancedWorkload:
 
     def _write_to(self, out_dir: Path) -> None:
         """Write the workload's files into the empty directory ``out_dir``."""
+        self.dataset._verify_root()
         # Copy this workload's artifacts, plus selection metadata
         dataset_out = out_dir / "dataset"
         dataset_out.mkdir(parents=True, exist_ok=True)
+        dataset_mode = _grant_directory_owner_access(dataset_out)
         copied_records = _unique_export_records(self.dataset.records)
         for original, copied in zip(self.dataset.records, copied_records, strict=True):
             destination = dataset_out / copied.artifact
-            shutil.copy2(self.dataset.root / original.artifact, destination)
-            expected_digest = (copied.schedule or {}).get("qpy_sha256")
-            if expected_digest is not None:
+            try:
+                shutil.copy2(self.dataset.root / original.artifact, destination)
+            except OSError:
+                self.dataset._verify_root()
+                raise
+            if copied._has_qpy_digest():
                 # Verify the actual copy in case the source changed after the
                 # index was loaded or while the artifact was being copied.
-                with destination.open("rb") as handle:
-                    digest = hashlib.file_digest(handle, "sha256").hexdigest()
-                if digest != expected_digest:
-                    raise ValueError(
-                        f"Record {copied.name!r}: QPY file does not match its schedule"
-                    )
+                copied_mode = _grant_staged_file_read(destination)
+                try:
+                    with destination.open("rb") as handle:
+                        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+                finally:
+                    if copied_mode is not None:
+                        destination.chmod(copied_mode, follow_symlinks=False)
+                try:
+                    copied._verify_qpy_digest(digest)
+                except ValueError as exc:
+                    self.dataset._verify_root()
+                    raise ValueError(f"Record {copied.name!r}: {exc}") from exc
+        self.dataset._verify_root()
         # Write an index for exactly these records.  Copying the source index
         # instead breaks every workload built on a split(): that index still
         # lists the other half's records, whose artifacts are not copied, so
@@ -469,12 +493,21 @@ class BalancedWorkload:
         }
         # An infeasible candidate scores +inf in memory; written as null, so
         # results.json stays strict JSON (strategy_failed still marks it).
+        payload = strict_json_value(results)
         (out_dir / "results.json").write_bytes(
-            json.dumps(strict_json_value(results), indent=2, allow_nan=False).encode(
-                "utf-8"
-            )
+            json.dumps(payload, indent=2, allow_nan=False).encode("utf-8")
         )
-        (out_dir / "summary.txt").write_text(self.summary() + "\n", encoding="utf-8")
+        # The saved summary must describe the metrics a reload will see,
+        # including any extended floats narrowed by JSON serialization.
+        saved = copy.copy(self)
+        saved.baseline_metrics = payload["baseline_metrics"]
+        saved.selections = {
+            name: Strategy(strategy.spec, payload["selections"][name]["metrics"])
+            for name, strategy in self.selections.items()
+        }
+        (out_dir / "summary.txt").write_text(saved.summary() + "\n", encoding="utf-8")
+        if dataset_mode is not None:
+            dataset_out.chmod(dataset_mode, follow_symlinks=False)
 
     def to_download(self, zip_path: Path, overwrite: bool = False) -> Path:
         """Save the workload (see :meth:`save`) into a zip archive.
@@ -502,6 +535,7 @@ class BalancedWorkload:
         # Stage beside the archive under a short name so long destinations fit.
         tmp = Path(tempfile.mkdtemp(prefix=".qbalance-", dir=zip_path.parent))
         try:
+            _grant_directory_owner_access(tmp)
             content = tmp / "workload"
             self.save(content)
             archive = tmp / "archive.zip"
@@ -511,9 +545,8 @@ class BalancedWorkload:
                 compression=zipfile.ZIP_DEFLATED,
                 strict_timestamps=False,
             ) as z:
-                for p in sorted(content.rglob("*")):
-                    if p.is_file():
-                        z.write(p, p.relative_to(content))
+                for path in sorted(_staged_archive_files(content)):
+                    _write_archive_member(z, path, content)
             # Moved into place only once complete, so a failed export leaves
             # an existing archive intact rather than truncated.
             if overwrite:
@@ -523,11 +556,54 @@ class BalancedWorkload:
                 archive.rename(zip_path)
             else:
                 # POSIX rename replaces an archive another writer published
-                # during staging. A hard link atomically creates only a new name.
-                os.link(archive, zip_path)
+                # during staging. Keep the no-overwrite guarantee on either path.
+                try:
+                    os.link(archive, zip_path)
+                except OSError as error:
+                    if error.errno not in _HARD_LINK_UNAVAILABLE or not (
+                        _try_posix_rename_noreplace(archive, zip_path)
+                    ):
+                        raise
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         return zip_path
+
+
+def _grant_staged_file_read(path: Path) -> int | None:
+    """Allow a read of a private staged file and return its previous mode."""
+    if os.name != "posix":
+        return None
+    info = path.lstat()
+    mode = stat.S_IMODE(info.st_mode)
+    if stat.S_ISREG(info.st_mode) and not mode & stat.S_IRUSR:
+        path.chmod(mode | stat.S_IRUSR, follow_symlinks=False)
+        return mode
+    return None
+
+
+def _staged_archive_files(root: Path) -> Iterator[Path]:
+    """List files while allowing traversal of unpublished archive directories."""
+    _grant_directory_owner_access(root)
+    for directory, directories, files in os.walk(root):
+        current = Path(directory)
+        for name in directories:
+            _grant_directory_owner_access(current / name)
+        for name in files:
+            path = current / name
+            if path.is_file():
+                yield path
+
+
+def _write_archive_member(archive: zipfile.ZipFile, path: Path, root: Path) -> None:
+    """Copy a staged file into ZIP without changing the recorded permissions."""
+    relative = path.relative_to(root)
+    member = zipfile.ZipInfo.from_file(path, relative, strict_timestamps=False)
+    if _grant_staged_file_read(path) is None:
+        archive.write(path, relative)
+        return
+    member.compress_type = archive.compression
+    with path.open("rb") as source, archive.open(member, "w") as output:
+        shutil.copyfileobj(source, output)
 
 
 def _candidate_ranking_entry(
@@ -650,11 +726,13 @@ def load_balanced_workload(out_dir: Path | str) -> BalancedWorkload:
         baseline metrics, objective weights, and optional evaluation history.
 
     Raises:
-        ValueError: If required artifacts are missing or malformed.
+        ValueError: If required artifacts are missing or malformed, or the
+            workload directory was replaced during the read.
     """
     out_dir = Path(out_dir)
     results_path = out_dir / "results.json"
     dataset_dir = out_dir / "dataset"
+    identity = _directory_identity(out_dir, results_path.name)
     try:
         data = load_json(results_path)
     except OSError as exc:
@@ -685,6 +763,9 @@ def load_balanced_workload(out_dir: Path | str) -> BalancedWorkload:
         raise ValueError(
             f"Could not read balanced workload dataset from {dataset_dir}: {exc}"
         ) from exc
+    _verify_directory_identity(
+        out_dir, results_path.name, identity, "Balanced workload"
+    )
     dataset_names = set(dataset.names())
 
     raw_selections = _require_json_object(payload.get("selections"), "selections")
@@ -1296,9 +1377,13 @@ def _evaluate_candidate(
             )
             m["raw_counts_entropy"] = _entropy_from_counts(run.counts)
             m["raw_top_prob"] = _top_prob(run.counts)
-            m["raw_parity_expval"] = parity_expectation_value(
-                run.counts, clbits=run.parity_clbits
-            )
+            if run.parity_error is not None:
+                m["parity_error"] = run.parity_error
+                m["raw_parity_expval"] = None
+            else:
+                m["raw_parity_expval"] = parity_expectation_value(
+                    run.counts, clbits=run.parity_clbits
+                )
         except Exception as e:
             m["exec_error"] = error_message(e)
         else:
@@ -1306,7 +1391,12 @@ def _evaluate_candidate(
                 m["mthree_error"] = run.mthree_error
             elif run.mthree_probs is not None:
                 _summarize_mitigated(
-                    m, run.mthree_probs, "mitigated", "mthree_error", run.parity_clbits
+                    m,
+                    run.mthree_probs,
+                    "mitigated",
+                    "mthree_error",
+                    run.parity_clbits,
+                    parity_available=run.parity_error is None,
                 )
             if run.zne_realized_factors is not None:
                 m["zne_realized_factors"] = run.zne_realized_factors
@@ -1314,7 +1404,12 @@ def _evaluate_candidate(
                 m["zne_error"] = run.zne_error
             elif run.zne_probs is not None:
                 _summarize_mitigated(
-                    m, run.zne_probs, "zne", "zne_error", run.parity_clbits
+                    m,
+                    run.zne_probs,
+                    "zne",
+                    "zne_error",
+                    run.parity_clbits,
+                    parity_available=run.parity_error is None,
                 )
 
     return _score_candidate(m, spec, objective=objective, execute=execute)
@@ -1373,11 +1468,15 @@ def _summarize_mitigated(
     prefix: str,
     error_key: str,
     clbits: Optional[tuple[int, ...]],
+    *,
+    parity_available: bool,
 ) -> None:
-    """Record the top probability and parity of a mitigated distribution."""
+    """Record the top probability and any usable parity of a mitigated distribution."""
     try:
         m[f"{prefix}_top_prob"] = float(max(probs.values()) if probs else 0.0)
-        m[f"{prefix}_parity_expval"] = parity_expectation_value(probs, clbits=clbits)
+        m[f"{prefix}_parity_expval"] = (
+            parity_expectation_value(probs, clbits=clbits) if parity_available else None
+        )
     except Exception as e:
         m[error_key] = error_message(e)
 
@@ -1403,7 +1502,12 @@ def _score_candidate(
             if _OBJECTIVE_METADATA_KEYS.intersection(m)
             else m
         )
-        m["objective_score"] = objective.score(measured)
+        if m.get("parity_error") is not None and math.isinf(
+            _derived_objective_score(measured, objective)
+        ):
+            m["objective_score"] = None
+        else:
+            m["objective_score"] = objective.score(measured)
     return m
 
 
@@ -1462,23 +1566,30 @@ def _report_metric_deltas(
 
 def _finite_samples(
     metrics: Iterable[Mapping[str, Any]], key: str
-) -> List[int | float]:
-    """Return the finite values of ``key`` across metric mappings.
+) -> List[int | float | Fraction]:
+    """Preserve finite metric values within the distribution diagnostics' range.
 
     A missing or malformed value is left out rather than counted as ``0.0``:
     an invented zero is a data point of its own, and it drags distribution
     distances toward whichever side is missing the metric.
     """
-    samples: List[int | float] = []
+    samples: List[int | float | Fraction] = []
     for m in metrics:
-        value = _finite_report_value(m.get(key))
-        if value is not None:
-            samples.append(value)
+        raw = m.get(key)
+        value = finite_float_or_none(raw)
+        if value is None:
+            continue
+        if isinstance(raw, np.ndarray):
+            raw = raw[()]
+        if value == 0.0 and _is_nonzero_number(raw):
+            continue
+        exact = _exact_value(raw, value)
+        samples.append(value if exact == value else exact)
     return samples
 
 
 def _distribution_distances(
-    first: List[int | float], second: List[int | float]
+    first: List[int | float | Fraction], second: List[int | float | Fraction]
 ) -> Dict[str, float]:
     """Report each representable distance between validated finite samples."""
     distances = dict.fromkeys(("emd", "cvm", "ks"), float("nan"))
@@ -1532,9 +1643,23 @@ def _derived_objective_score(metrics: Mapping[str, Any], objective: Objective) -
     return derived if derived is not None else float("inf")
 
 
+_STAGE_ERROR_METRICS = (
+    "cutting_error",
+    "compile_error",
+    "exec_error",
+    "mthree_error",
+    "zne_error",
+)
+
+
 def _is_infeasible_metrics(metrics: Mapping[str, Any] | None) -> bool:
-    """Return True when metrics explicitly mark a candidate as infeasible."""
-    return not isinstance(metrics, Mapping) or bool(metrics.get("strategy_failed"))
+    """Recognize failed candidates, including results saved before the flag."""
+    if not isinstance(metrics, Mapping):
+        return True
+    if "strategy_failed" in metrics:
+        return bool(metrics["strategy_failed"])
+    # Older results stored str(exc) in stage errors, including empty messages.
+    return any(isinstance(metrics.get(key), str) for key in _STAGE_ERROR_METRICS)
 
 
 def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) -> float:
@@ -1566,17 +1691,18 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
     return derived if np.isfinite(derived) else float("inf")
 
 
-# Bump whenever compile_ensemble's output for unchanged inputs changes, so
-# entries written by the previous pipeline are no longer served.
-_COMPILE_CACHE_VERSION = 25
+# Bump when compilation output, cache keys, or artifact transport changes.
+_COMPILE_CACHE_VERSION = 65
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:
-    """Identify the operation and its fixed or symbolic parameter constraints."""
-    from qiskit.circuit import ParameterExpression
+    """Identify the operation, its parameter constraints, and any custom definition."""
+    from qiskit.circuit import ControlledGate, Gate, Instruction, ParameterExpression
 
     if isinstance(operation, type):
         return operation.__module__, operation.__qualname__
+    if not _preserves_operation_class(operation):
+        raise TypeError("Unsupported target operation class")
 
     base_class = getattr(operation, "base_class", type(operation))
     params: list[Any] = []
@@ -1592,7 +1718,7 @@ def _target_operation_key(operation: Any) -> tuple[Any, ...]:
         else:
             raise TypeError("Unsupported target operation parameter")
 
-    return (
+    key: tuple[Any, ...] = (
         base_class.__module__,
         base_class.__qualname__,
         operation.name,
@@ -1600,6 +1726,23 @@ def _target_operation_key(operation: Any) -> tuple[Any, ...]:
         operation.num_clbits,
         tuple(params),
     )
+    if base_class in (Gate, Instruction, ControlledGate):
+        if base_class is ControlledGate:
+            base_gate = operation.base_gate
+            key = (
+                *key,
+                operation.num_ctrl_qubits,
+                operation.ctrl_state,
+                _target_operation_key(base_gate) if base_gate is not None else None,
+            )
+            definition = operation._definition
+        else:
+            definition = operation.definition
+        if definition is not None:
+            if not cache_safe_circuit(definition):
+                raise TypeError("Unsupported target operation definition")
+            return (*key, fingerprint_circuit(definition))
+    return key
 
 
 def _calibration_fingerprint(backend: Any) -> str:
@@ -1771,9 +1914,9 @@ def _compile_cached(
 
     The cache key covers the circuit (its QPY fingerprint), the backend,
     the strategy, profiling, the qiskit version and the cache format
-    version. A compile that uses an unseeded random source bypasses the
-    cache. An unreadable entry is ignored and recompiled, and a failed
-    save only logs a warning: the cache never fails a run.
+    version. Unseeded compiles and circuits that QPY cannot faithfully
+    represent bypass the cache. An unreadable entry is ignored and recompiled,
+    and a failed save only logs a warning: the cache never fails a run.
 
     Args:
         circuit: Circuit to compile.
@@ -1803,7 +1946,9 @@ def _compile_cached(
     )
     try:
         fpr = (
-            fingerprint_circuit(circuit) if backend_key is not None and seeded else None
+            fingerprint_circuit(circuit)
+            if backend_key is not None and seeded and cache_safe_circuit(circuit)
+            else None
         )
     except Exception:
         # A drawing can hide gate definitions and round angle parameters.
@@ -1844,7 +1989,10 @@ def _compile_cached(
         circuit, backend=backend, spec=spec, profile=profile
     )
     try:
-        save_compiled(entry, instances, m)
+        if all(
+            cache_safe_circuit(instance, for_storage=True) for instance in instances
+        ):
+            save_compiled(entry, instances, m)
     except Exception as e:
         # The cache only saves work.  A read-only cache root, a full disk, or a
         # circuit QPY cannot serialize must not fail the adjustment run.
@@ -1897,7 +2045,7 @@ def _rank_candidates(
     if not feasible_evals:
         raise QBalanceError(
             "No feasible candidate strategies were successfully evaluated"
-            + _describe_failures(evals)
+            + _describe_failures(evals, objective)
         )
 
     # sampling_overhead is an axis too: without it a cut candidate's shallower
@@ -1956,35 +2104,36 @@ def _order_by_objective(
     return ranked
 
 
-def _describe_failures(evals: List[Tuple[StrategySpec, Dict[str, Any]]]) -> str:
+def _describe_failures(
+    evals: List[Tuple[StrategySpec, Dict[str, Any]]], objective: Objective
+) -> str:
     """Summarize why evaluated candidates were infeasible, for error messages.
 
     Without it, a run where every candidate failed the same way -- executing a
     circuit that has no measurements, say -- reports only that nothing was
     feasible, leaving the user to guess at the cause.
     """
+    parity_terms = {
+        key
+        for key, _ in objective._valid_weights
+        if key in {"raw_parity_expval", "mitigated_parity_expval", "zne_parity_expval"}
+    }
     reasons: Dict[str, str] = {}
     for _, metrics in evals:
         if not isinstance(metrics, Mapping):
             continue
-        reason = metrics.get("strategy_failure_reason")
-        if not reason:
-            reason = "no finite objective score"
+        reason = str(
+            metrics.get("strategy_failure_reason") or "no finite objective score"
+        )
         detail = next(
-            (
-                str(metrics[key])
-                for key in (
-                    "cutting_error",
-                    "compile_error",
-                    "exec_error",
-                    "mthree_error",
-                    "zne_error",
-                )
-                if metrics.get(key)
-            ),
+            (str(metrics[key]) for key in _STAGE_ERROR_METRICS if metrics.get(key)),
             "",
         )
-        reasons.setdefault(str(reason), detail)
+        if not detail and any(
+            key in metrics and metrics[key] is None for key in parity_terms
+        ):
+            detail = str(metrics.get("parity_error") or "")
+        reasons[reason] = reasons.get(reason) or detail
     if not reasons:
         return ""
     parts = [
@@ -1996,10 +2145,41 @@ def _describe_failures(evals: List[Tuple[StrategySpec, Dict[str, Any]]]) -> str:
 
 def _entropy_from_counts(counts: Dict[str, int]) -> float:
     """Return the Shannon entropy, in bits, of the outcome frequencies in ``counts``."""
-    shots = sum(counts.values()) or 1
-    ps = np.asarray([v / shots for v in counts.values()], dtype=float)
-    ps = ps[ps > 0]
-    return float(-(ps * np.log2(ps)).sum()) if len(ps) else 0.0
+    observed = [count for count in counts.values() if count > 0]
+    if len(observed) < 2:
+        return 0.0
+
+    shots = sum(observed)
+    exact_sum = False
+    terms = []
+    for count in observed:
+        if 2 * count > shots:
+            # Use the other outcomes' count directly so this contribution
+            # survives when the dominant probability rounds to one.
+            remaining = shots - count
+            relative_tail = remaining / count
+            correction = (
+                math.log1p(relative_tail) / relative_tail if relative_tail else 1.0
+            )
+            terms.append((remaining, correction * math.log2(math.e)))
+        else:
+            probability = count / shots
+            if probability < float_info.min:
+                exact_sum = True
+                # Move the ratio into normal range before taking its logarithm.
+                shift = shots.bit_length() - count.bit_length()
+                log_factor = shift - math.log2((count << shift) / shots)
+            else:
+                log_factor = -math.log2(probability)
+            terms.append((count, log_factor))
+
+    if exact_sum:
+        # Round only after adding terms that may be below the float range alone.
+        return float(
+            sum((count * Fraction(factor) for count, factor in terms), Fraction())
+            / shots
+        )
+    return math.fsum((count / shots) * factor for count, factor in terms)
 
 
 def _top_prob(counts: Dict[str, int]) -> float:

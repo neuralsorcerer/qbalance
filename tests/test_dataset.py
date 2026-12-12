@@ -10,6 +10,8 @@ import io
 import json
 import sys
 import types
+from decimal import Decimal, localcontext
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -222,6 +224,7 @@ def test_save_dataset_restores_existing_dataset_when_commit_fails(
         return real_replace(src, dst)
 
     monkeypatch.setattr(utils_mod.os, "replace", failing_commit)
+    monkeypatch.setattr(utils_mod, "_try_posix_rename_exchange", lambda *_: False)
 
     with pytest.raises(OSError, match="commit failed"):
         save_dataset(dataset_dir, [_DummyCircuit("new")], overwrite=True)
@@ -232,6 +235,69 @@ def test_save_dataset_restores_existing_dataset_when_commit_fails(
     assert load_dataset(dataset_dir).records[0].name == "old"
     assert [entry.name for entry in tmp_path.iterdir()] == ["dataset"]
     assert failed_restore is transient_restore_failure
+
+
+@pytest.mark.parametrize("view", ["saved", "loaded", "split", "reused-root-inode"])
+def test_dataset_view_rejects_a_replaced_root(tmp_path, monkeypatch, view):
+    from qiskit import QuantumCircuit
+
+    root = tmp_path / "dataset"
+    original = QuantumCircuit(1, name="same")
+    original.x(0)
+    updated = QuantumCircuit(1, name="same")
+    updated.h(0)
+    previous = save_dataset(root, [original], [{"revision": "old"}])
+    root_stat = root.stat()
+    if view in ("loaded", "reused-root-inode"):
+        previous = load_dataset(root)
+    elif view == "split":
+        previous, _ = load_dataset(root).split(frac_train=1.0)
+    save_dataset(root, [updated], [{"revision": "new"}], overwrite=True)
+
+    with monkeypatch.context() as patch:
+        if view == "reused-root-inode":
+            stat = Path.stat
+
+            def reused_directory_stat(path, **options):
+                return root_stat if path == root else stat(path, **options)
+
+            patch.setattr(Path, "stat", reused_directory_stat)
+        with pytest.raises(ValueError, match="Dataset directory.*changed"):
+            previous.load_circuits()
+
+    fresh = load_dataset(root)
+    assert fresh.records[0].metadata == {"revision": "new"}
+    assert fresh.load_circuits()[0] == updated
+
+
+def test_dataset_load_detects_replacement_between_circuits(tmp_path, monkeypatch):
+    from qiskit import QuantumCircuit
+
+    from qbalance import dataset as dataset_module
+
+    names = ("first", "second")
+    original = [QuantumCircuit(1, name=name) for name in names]
+    updated = [QuantumCircuit(1, name=name) for name in names]
+    for circuit in original:
+        circuit.x(0)
+    for circuit in updated:
+        circuit.h(0)
+    root = tmp_path / "dataset"
+    previous = save_dataset(root, original)
+    load_qpy = dataset_module.load_qpy
+
+    def load_one_then_replace(qpy, handle):
+        circuits = load_qpy(qpy, handle)
+        if circuits[0].name == "first":
+            save_dataset(root, updated, overwrite=True)
+        return circuits
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dataset_module, "load_qpy", load_one_then_replace)
+        with pytest.raises(ValueError, match="Dataset directory.*changed"):
+            previous.load_circuits()
+
+    assert load_dataset(root).load_circuits() == updated
 
 
 def test_save_dataset_disambiguates_colliding_names(
@@ -657,16 +723,21 @@ def test_dataset_split_handles_empty_dataset_without_rng_work():
     assert test.records == []
 
 
-def test_dataset_split_supports_fraction_boundaries():
+@pytest.mark.parametrize(
+    "zero, one",
+    [(0.0, 1.0), (Decimal("0"), Decimal("1")), (Fraction(0), Fraction(1))],
+    ids=["float", "decimal", "fraction"],
+)
+def test_dataset_split_supports_fraction_boundaries(zero, one):
 
     records = [CircuitRecord(str(i), f"{i}.qpy", "qpy") for i in range(3)]
     dataset = CircuitDataset(Path("."), records)
 
-    train, test = dataset.split(seed=11, frac_train=0.0)
+    train, test = dataset.split(seed=11, frac_train=zero)
     assert train.records == []
     assert test.records == records
 
-    train, test = dataset.split(seed=11, frac_train=1.0)
+    train, test = dataset.split(seed=11, frac_train=one)
     assert train.records == records
     assert test.records == []
 
@@ -689,6 +760,94 @@ def test_dataset_split_accepts_numpy_float_scalar():
 
     assert len(train) == 1
     assert len(test) == 1
+
+
+_requires_wide_longdouble = pytest.mark.skipif(
+    np.finfo(np.longdouble).nmant == np.finfo(float).nmant,
+    reason="longdouble has the same precision as float",
+)
+
+
+@pytest.mark.parametrize(
+    "frac_train",
+    [
+        pytest.param(Decimal("0.25000000000000000001"), id="decimal-above-quarter"),
+        pytest.param(
+            Decimal("0.74999999999999999999"), id="decimal-below-three-quarters"
+        ),
+        pytest.param(Fraction(2**80 + 1, 2**82), id="fraction-above-quarter"),
+        pytest.param(
+            np.nextafter(np.longdouble("0.25"), np.longdouble("0.5")),
+            marks=_requires_wide_longdouble,
+            id="longdouble-above-quarter",
+        ),
+    ],
+)
+def test_dataset_split_preserves_precision_at_half_record_boundaries(frac_train):
+    records = [CircuitRecord(str(i), f"{i}.qpy", "qpy") for i in range(2)]
+    dataset = CircuitDataset(Path("."), records)
+
+    with localcontext(prec=5):
+        train, test = dataset.split(frac_train=frac_train)
+
+    assert len(train) == len(test) == 1
+    assert set(train.names() + test.names()) == set(dataset.names())
+
+
+@pytest.mark.parametrize(
+    "frac_train",
+    [
+        pytest.param(Decimal("1.00000000000000000001"), id="decimal-above-one"),
+        pytest.param(Decimal("-1e-400"), id="decimal-below-zero"),
+        pytest.param(Fraction(2**80 + 1, 2**80), id="fraction-above-one"),
+        pytest.param(
+            np.nextafter(np.longdouble("1"), np.longdouble("2")),
+            marks=_requires_wide_longdouble,
+            id="longdouble-above-one",
+        ),
+        pytest.param(np.datetime64(1, "ns"), id="datetime"),
+        pytest.param(np.timedelta64(1, "ns"), id="timedelta"),
+    ],
+)
+def test_dataset_split_rejects_invalid_fractions_that_round_into_range(frac_train):
+    dataset = CircuitDataset(Path("."), [CircuitRecord("a", "a.qpy", "qpy")])
+
+    with pytest.raises(ValueError, match="frac_train"):
+        dataset.split(frac_train=frac_train)
+
+
+@pytest.mark.parametrize(
+    ("frac_train", "expected_train"),
+    [
+        (Decimal("1e-400"), 0),
+        (Decimal("0.99999999999999999999"), 4),
+        (Fraction(2**80 - 1, 2**80), 4),
+    ],
+)
+def test_dataset_split_shuffles_interior_fractions_near_endpoints(
+    frac_train, expected_train
+):
+    records = [CircuitRecord(str(i), f"{i}.qpy", "qpy") for i in range(4)]
+    dataset = CircuitDataset(Path("."), records)
+    order = np.random.default_rng(0).permutation(len(records))
+
+    train, test = dataset.split(seed=0, frac_train=frac_train)
+
+    assert len(train) == expected_train
+    assert train.records + test.records == [records[index] for index in order]
+
+
+@pytest.mark.parametrize(
+    "frac_train", [0.15, np.float64(0.15)], ids=["float", "float64"]
+)
+def test_dataset_split_keeps_binary64_multiplication(frac_train):
+    records = [CircuitRecord(str(i), f"{i}.qpy", "qpy") for i in range(10)]
+    dataset = CircuitDataset(Path("."), records)
+
+    train, test = dataset.split(frac_train=frac_train)
+
+    assert len(train) == 2
+    assert len(test) == 8
 
 
 def test_dataset_split_uses_rounding_for_small_datasets():

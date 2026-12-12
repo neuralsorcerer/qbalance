@@ -10,14 +10,16 @@ from collections.abc import Iterable
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from itertools import accumulate
+from math import frexp, lcm
 from numbers import Integral, Number
-from typing import Tuple
+from typing import SupportsFloat, Tuple
 
 import numpy as np
 
 from qbalance.utils import _has_numpy_mask
 
 _FLOAT_DTYPE = np.dtype(float)
+_FLOAT_SIGNIFICAND_BITS = np.finfo(float).nmant + 1
 
 
 def _normalized_cumsum(weights: np.ndarray) -> np.ndarray:
@@ -27,14 +29,50 @@ def _normalized_cumsum(weights: np.ndarray) -> np.ndarray:
     the same probability even when cumulative addition rounds above or below 1.
     """
     if weights.dtype.kind == "O":
-        total = sum(weights)
-        return np.asarray([subtotal / total for subtotal in accumulate(weights)])
+        integers = weights.tolist()
+        total = sum(integers)
+        return np.fromiter(
+            (subtotal / total for subtotal in accumulate(integers)),
+            dtype=float,
+            count=len(integers),
+        )
     cdf = np.cumsum(weights, dtype=float)
     if cdf.size:
         # A tail probability smaller than the float range rounds to zero.
         with np.errstate(under="ignore"):
             cdf /= cdf[-1]
     return cdf
+
+
+def _exact_binary_weights(weights: np.ndarray) -> np.ndarray:
+    """Express nonnegative binary64 weights with a common integer scale."""
+    _, max_exponent = frexp(float(np.max(weights)))
+    uint_bits = np.iinfo(np.uint64).bits
+    with np.errstate(under="ignore"):
+        units = np.ldexp(weights, uint_bits - max_exponent)
+    if np.array_equal(units, np.floor(units)) and np.array_equal(
+        units == 0, weights == 0
+    ):
+        # Reduce the scale if there are enough exact float bits to hold
+        # every sum. Otherwise box each uint64 before grouping or adding it.
+        sum_bits = _FLOAT_SIGNIFICAND_BITS - (weights.size - 1).bit_length()
+        scaled = np.ldexp(units, sum_bits - uint_bits)
+        if np.array_equal(scaled, np.floor(scaled)):
+            return scaled
+        return units.astype(np.uint64).astype(object)
+
+    # Decompose each binary weight exactly. Python integers let the common
+    # scale cover weights with widely separated exponents.
+    mantissas, exponents = np.frexp(weights)
+    significands = np.ldexp(mantissas, _FLOAT_SIGNIFICAND_BITS).astype(np.int64)
+    shifts = np.maximum(exponents - np.min(exponents[weights > 0]), 0)
+    return np.asarray(
+        [
+            significand << shift
+            for significand, shift in zip(significands.tolist(), shifts.tolist())
+        ],
+        dtype=object,
+    )
 
 
 def _is_nonzero_number(value: object) -> bool:
@@ -46,23 +84,28 @@ def _is_nonzero_number(value: object) -> bool:
     return isinstance(value, Number) and value != 0
 
 
-def _array_without_masks(x: Iterable[float]) -> np.ndarray:
-    if _has_numpy_mask(x) or (
-        isinstance(x, (list, tuple)) and any(map(_has_numpy_mask, x))
-    ):
-        raise ValueError("masked values must be removed before computing distances")
-    return np.asarray(x)
+def _real_scalar(value: object) -> object:
+    """Unwrap a scalar array without letting NumPy turn temporal values into numbers."""
+    if isinstance(value, np.ndarray):
+        if value.ndim != 0 or value.dtype.kind in "Mm" or _has_numpy_mask(value):
+            raise ValueError("expected real numeric scalars without masks")
+        value = value[()]
+    if isinstance(
+        value, (np.ndarray, np.datetime64, np.timedelta64)
+    ) or np.iscomplexobj(value):
+        raise ValueError("expected real numeric scalars without masks")
+    return value
 
 
 def _as_1d_float_array(
-    x: Iterable[float], *, name: str, preserve_precision: bool = False
+    x: Iterable[SupportsFloat], *, name: str, preserve_precision: bool = False
 ) -> np.ndarray:
     """Return ``x`` as a one-dimensional numeric array.
 
     Args:
         x: Numeric samples: an array-like or any iterable, generators included.
         name: What ``x`` is, for the error messages.
-        preserve_precision: Keep exact binary values when narrowing would change them.
+        preserve_precision: Keep exact values when narrowing would change them.
 
     Returns:
         A 1-D float array, or exact samples when requested and required.
@@ -71,24 +114,30 @@ def _as_1d_float_array(
         ValueError: If a value is not a real number or ``x`` is not 1-D.
     """
     try:
-        raw = _array_without_masks(x)
-        if raw.ndim == 0 and raw.dtype == object and isinstance(x, Iterable):
-            x = list(x)
-            raw = _array_without_masks(x)
+        if _has_numpy_mask(x):
+            raise ValueError("masked values must be removed before computing distances")
+        scalar_array = None
         if (
-            raw.dtype.kind in "Mm"
-            or np.iscomplexobj(raw)
-            or (
-                raw.dtype == object
-                and any(
-                    np.iscomplexobj(value)
-                    or isinstance(value, (np.datetime64, np.timedelta64))
-                    or _has_numpy_mask(value)
-                    for value in raw.flat
-                )
+            not isinstance(x, (np.ndarray, str, bytes, memoryview))
+            and isinstance(x, Iterable)
+            and not any(
+                hasattr(x, protocol)
+                for protocol in ("__array__", "__array_interface__", "__array_struct__")
             )
         ):
+            if not isinstance(x, (list, tuple)):
+                x = list(x)
+            if any(isinstance(value, (str, bytes, np.ndarray)) for value in x):
+                # Preserve each scalar through validation. Common dtype
+                # inference can strip masks or turn native floats into text.
+                scalar_array = np.fromiter(x, dtype=object, count=len(x))
+        raw = np.asarray(x) if scalar_array is None else scalar_array
+        if raw.dtype.kind in "Mm" or np.iscomplexobj(raw):
             raise ValueError("expected real numeric values without masks")
+        if raw.dtype.kind == "O":
+            raw = np.fromiter(
+                map(_real_scalar, raw.flat), dtype=object, count=raw.size
+            ).reshape(raw.shape)
         with np.errstate(over="raise", under="ignore"):
             values = np.asarray(raw, dtype=float)
         # Finite, nonzero values from a wider numeric type can become zero
@@ -96,7 +145,7 @@ def _as_1d_float_array(
         # a support point or changing the weight of an observation.
         if raw.dtype.kind == "f" and raw.dtype.itemsize > values.dtype.itemsize:
             underflowed = bool(np.any((raw != 0) & (values == 0)))
-        elif raw.dtype.kind in "OUS":
+        elif raw.dtype.kind in "OUST":
             underflowed = any(
                 converted == 0 and _is_nonzero_number(value)
                 for value, converted in zip(raw.flat, values.flat)
@@ -130,9 +179,9 @@ def _as_1d_float_array(
     if check_original:
         # NumPy's common dtype can already have rounded part of a mixed
         # input. Preserve comparable exact values from the original sequence.
-        original = np.asarray(x, dtype=object)
+        original = raw if raw.dtype.kind == "O" else np.asarray(x, dtype=object)
         exact = [
-            _exact_binary_value(value, float(narrowed))
+            _exact_value(value, float(narrowed))
             for value, narrowed in zip(original, values)
         ]
         if any(value != float(narrowed) for value, narrowed in zip(exact, values)):
@@ -144,18 +193,22 @@ def _as_1d_float_array(
     return values
 
 
-def _exact_binary_value(value: object, narrowed: float) -> int | float | Fraction:
-    """Preserve values with a power-of-two denominator for exact comparison."""
+def _exact_value(value: object, narrowed: float) -> int | float | Fraction:
+    """Preserve exact rational coordinates and weights when available."""
     if isinstance(value, Integral):
         return int(value)
     if isinstance(value, np.floating):
-        return Fraction(*value.as_integer_ratio())
-    if isinstance(value, Fraction) and value.denominator.bit_count() == 1:
+        if value.dtype.itemsize > _FLOAT_DTYPE.itemsize:
+            return Fraction(*value.as_integer_ratio())
+        return float(value)
+    if isinstance(value, Fraction):
         return value
+    if isinstance(value, Decimal):
+        return Fraction(value)
     return narrowed
 
 
-def _sample_array(x: Iterable[float]) -> np.ndarray:
+def _sample_array(x: Iterable[SupportsFloat]) -> np.ndarray:
     """Validate a nonempty array of finite samples."""
     values = _as_1d_float_array(x, name="Input samples", preserve_precision=True)
     if values.size == 0:
@@ -166,8 +219,8 @@ def _sample_array(x: Iterable[float]) -> np.ndarray:
 
 
 def _to_np(
-    x: Iterable[float],
-    w: Iterable[float] | None = None,
+    x: Iterable[SupportsFloat],
+    w: Iterable[SupportsFloat] | None = None,
     *,
     preserve_weight_precision: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
@@ -179,8 +232,8 @@ def _to_np(
     Args:
         x: Samples.
         w (default: None): One weight per sample.
-        preserve_weight_precision: Keep binary weights that need exact
-            normalization before they can be rounded to floats.
+        preserve_weight_precision: Return validated weights before floating-point
+            normalization so they can be aggregated exactly.
 
     Returns:
         Numeric ``(values, weights)`` arrays of equal length.
@@ -212,6 +265,8 @@ def _to_np(
     if max_weight <= 0.0:
         weights = np.full(values.shape, 1.0 / values.size, dtype=float)
         return values, weights
+    if preserve_weight_precision:
+        return values, weights
 
     # Scale by the maximum first so summation cannot overflow for very large
     # finite weights and tiny values are preserved proportionally.
@@ -226,12 +281,13 @@ def _to_np(
 
 
 def weighted_cdf(
-    x: Iterable[float], w: Iterable[float] | None = None
+    x: Iterable[SupportsFloat], w: Iterable[SupportsFloat] | None = None
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Return the weighted empirical CDF of ``x``.
 
-    Negative weights count as 0; without weights, or when none is positive,
-    every sample weighs the same.
+    Negative weights count as 0. If no weights are positive or weights are
+    absent, every sample weighs the same. Cumulative weights are summed exactly and
+    each probability is rounded to a float after division by the exact total.
 
     Args:
         x: Samples; non-empty, one-dimensional and finite.
@@ -249,8 +305,8 @@ def weighted_cdf(
 
 
 def _weighted_support(
-    x: Iterable[float],
-    w: Iterable[float] | None,
+    x: Iterable[SupportsFloat],
+    w: Iterable[SupportsFloat] | None,
     *,
     preserve_weight_precision: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
@@ -269,6 +325,8 @@ def _weighted_support(
         # the same empirical CDF as an unweighted sample.
         values, counts = np.unique(values, return_counts=True)
         return values, counts
+    if preserve_weight_precision and weights.dtype == _FLOAT_DTYPE:
+        weights = _exact_binary_weights(weights)
     order = np.argsort(values)
     xs_sorted = values[order]
     ws_sorted = weights[order]
@@ -310,10 +368,10 @@ def _cdf_on_grid(grid: np.ndarray, xs: np.ndarray, cdf: np.ndarray) -> np.ndarra
 
 
 def _aligned_cdfs(
-    x1: Iterable[float],
-    x2: Iterable[float],
-    w1: Iterable[float] | None = None,
-    w2: Iterable[float] | None = None,
+    x1: Iterable[SupportsFloat],
+    x2: Iterable[SupportsFloat],
+    w1: Iterable[SupportsFloat] | None = None,
+    w2: Iterable[SupportsFloat] | None = None,
     *,
     center_upper_tail: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -359,12 +417,12 @@ def _aligned_cdfs(
 
 
 def _integer_scale(values: Iterable[int | float | Fraction]) -> tuple[list[int], int]:
-    """Express numbers as integers with a common power-of-two denominator."""
+    """Express numbers as integers with a common denominator."""
     ratios = [
         (int(value), 1) if isinstance(value, Integral) else value.as_integer_ratio()
         for value in values
     ]
-    scale = max(denominator for _, denominator in ratios)
+    scale = lcm(*(denominator for _, denominator in ratios))
     return [numerator * (scale // divisor) for numerator, divisor in ratios], scale
 
 
@@ -380,7 +438,11 @@ def _integer_masses(
     x: np.ndarray, w: np.ndarray | None
 ) -> dict[int | float | Fraction, int]:
     """Sum the sample weights at each exact coordinate."""
-    weights = _integer_weights(len(x), w)
+    if w is None:
+        x, counts = np.unique(x, return_counts=True)
+        weights = counts.tolist()
+    else:
+        weights = _integer_weights(len(x), w)
     result: dict[int | float | Fraction, int] = {}
     for point, weight in zip(x.tolist(), weights):
         if isinstance(point, np.floating):
@@ -424,10 +486,10 @@ def _exact_distance(
 
 
 def _distance(
-    x1: Iterable[float],
-    x2: Iterable[float],
-    w1: Iterable[float] | None,
-    w2: Iterable[float] | None,
+    x1: Iterable[SupportsFloat],
+    x2: Iterable[SupportsFloat],
+    w1: Iterable[SupportsFloat] | None,
+    w2: Iterable[SupportsFloat] | None,
     metric: str,
 ) -> float:
     # Keep the original weights for cases where the two CDFs nearly cancel,
@@ -453,6 +515,10 @@ def _distance(
 
     grid, c1, c2 = _aligned_cdfs(a, b, wa, wb, center_upper_tail=True)
     delta = np.abs(c1 - c2)
+    # For unweighted samples with a small common denominator, distinct
+    # empirical probabilities give distinct rounded CDF values.
+    if wa is None and wb is None and lcm(a.size, b.size) <= 2**53 and not np.any(delta):
+        return 0.0
 
     def measure(heights: np.ndarray) -> float:
         if metric == "ks":
@@ -474,8 +540,6 @@ def _distance(
         # A rounded CDF can push an area just beyond float range even when
         # the exact statistic fits. Validation already ran on these inputs.
         return _exact_distance(a, b, wa, wb, metric)
-    if wa is None and wb is None:
-        return result
     # An interval whose difference is smaller than sqrt(eps) times the
     # operands may have lost half its significant digits. Compare the
     # magnitude of these uncertain intervals with the whole statistic, so an
@@ -489,10 +553,10 @@ def _distance(
 
 
 def ks_1d(
-    x1: Iterable[float],
-    x2: Iterable[float],
-    w1: Iterable[float] | None = None,
-    w2: Iterable[float] | None = None,
+    x1: Iterable[SupportsFloat],
+    x2: Iterable[SupportsFloat],
+    w1: Iterable[SupportsFloat] | None = None,
+    w2: Iterable[SupportsFloat] | None = None,
 ) -> float:
     """Return the Kolmogorov-Smirnov statistic between two weighted samples.
 
@@ -574,10 +638,10 @@ def _integrate_piecewise_constant(
 
 
 def cvm_1d(
-    x1: Iterable[float],
-    x2: Iterable[float],
-    w1: Iterable[float] | None = None,
-    w2: Iterable[float] | None = None,
+    x1: Iterable[SupportsFloat],
+    x2: Iterable[SupportsFloat],
+    w1: Iterable[SupportsFloat] | None = None,
+    w2: Iterable[SupportsFloat] | None = None,
 ) -> float:
     """Return the Cramér-von Mises distance between two weighted samples.
 
@@ -602,10 +666,10 @@ def cvm_1d(
 
 
 def emd_1d(
-    x1: Iterable[float],
-    x2: Iterable[float],
-    w1: Iterable[float] | None = None,
-    w2: Iterable[float] | None = None,
+    x1: Iterable[SupportsFloat],
+    x2: Iterable[SupportsFloat],
+    w1: Iterable[SupportsFloat] | None = None,
+    w2: Iterable[SupportsFloat] | None = None,
 ) -> float:
     """Return the earth mover's (Wasserstein-1) distance between two samples.
 

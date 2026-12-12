@@ -166,8 +166,16 @@ def test_finalize_full_coverage_paths(monkeypatch, tmp_path):
     assert metrics["zne_top_prob"] == 0.7
 
 
+@pytest.mark.parametrize(
+    ("counts", "top_probability", "entropy"),
+    [
+        ({"00": 9, "11": 1}, 0.9, 0.4689955935892812),
+        ({"00": 2**60 - 1, "11": 1}, 1.0, 5.3293042757356915e-17),
+    ],
+    ids=["ordinary-counts", "rare-outcome"],
+)
 def test_execute_without_mitigation_still_records_raw_counts_metrics(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, counts, top_probability, entropy
 ):
     """``execute=True`` alone must run the circuit and record raw metrics.
 
@@ -201,7 +209,7 @@ def test_execute_without_mitigation_still_records_raw_counts_metrics(
     )
     monkeypatch.setattr(wl, "load_compiled_ensemble", lambda entry: None)
     monkeypatch.setattr(wl, "save_compiled", lambda entry, compiled, m: None)
-    monkeypatch.setattr(ensemble, "run_counts", lambda *a, **k: {"00": 9, "11": 1})
+    monkeypatch.setattr(ensemble, "run_counts", lambda *a, **k: counts)
     monkeypatch.setattr(
         ensemble, "apply_measurement_untwirl_counts", lambda counts, flip_map: counts
     )
@@ -217,11 +225,17 @@ def test_execute_without_mitigation_still_records_raw_counts_metrics(
     bw = (
         wl.Workload.from_dataset(ds)
         .set_target("fake:generic:2")
-        .adjust(search="grid", execute=True, max_candidates=1)
+        .adjust(
+            search="grid",
+            execute=True,
+            max_candidates=1,
+            objective={"raw_counts_entropy": 1.0},
+        )
     )
     metrics = bw.selections["c0"].metrics
 
-    assert metrics["raw_top_prob"] == 0.9
-    assert metrics["raw_counts_entropy"] == pytest.approx(0.4689955935892812)
+    assert metrics["raw_top_prob"] == top_probability
+    assert metrics["raw_counts_entropy"] == pytest.approx(entropy, rel=1e-14, abs=0.0)
+    assert metrics["objective_score"] == metrics["raw_counts_entropy"]
     assert "mitigated_top_prob" not in metrics
     assert "zne_top_prob" not in metrics

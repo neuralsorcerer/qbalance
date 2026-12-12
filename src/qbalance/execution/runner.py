@@ -8,28 +8,45 @@ from __future__ import annotations
 
 import inspect
 import re
-from collections.abc import Iterable, Mapping
+import warnings
+from collections.abc import Callable, Iterable, Mapping
 from numbers import Integral
+from threading import Lock
 from typing import Any, Dict, Optional
+
+import numpy as np
 
 from qbalance.errors import OptionalDependencyError
 from qbalance.logging import get_logger
 from qbalance.utils import (
+    _LOOP_JUMPS,
     _classical_operands,
+    _classical_store_operation,
     _contains_measurement,
+    _is_inactive_control_flow,
     _lower_literal_clbit_indices,
     _reachable_measurement_blocks,
+    _readout_blocks,
+    _replace_control_flow_blocks,
     _static_indexed_clbit,
-    instruction_parts,
+    executable_instruction_parts,
+    validate_integral,
 )
 
 log = get_logger(__name__)
+_GENERIC_SIMULATOR_WARNING_LOCK = Lock()
 
 _AER_RUNNERS = {
     ("qiskit_aer.backends.aerbackend", "AerBackend"),
     ("qiskit.providers.fake_provider.generic_backend_v2", "GenericBackendV2"),
     ("qiskit_ibm_runtime.fake_provider.fake_backend", "FakeBackendV2"),
 }
+_AER_TRUNCATION_ERRORS = (
+    "ERROR: Failed to load circuits: _Map_base::at",
+    "ERROR: Failed to load circuits: unordered_map::at",
+    "ERROR: Failed to load circuits: unordered_map::at: key not found",
+    "ERROR: Failed to load circuits: invalid unordered_map<K, T> key",
+)
 
 
 def _offset_simulator_seed(seed: int, offset: int) -> int:
@@ -55,6 +72,145 @@ def _ensure_backend(backend: Any) -> Any:
             "Backend has no .run(); install qbalance[aer] to execute with AerSimulator"
         ) from e
     return AerSimulator.from_backend(backend)
+
+
+def _is_stock_aer_simulator(backend: Any, *, include_qasm: bool = False) -> bool:
+    classes = {(cls.__module__, cls.__name__) for cls in type(backend).__mro__}
+    stock: type[Any]
+    if ("qiskit_aer.backends.aer_simulator", "AerSimulator") in classes:
+        from qiskit_aer import AerSimulator
+
+        stock = AerSimulator
+    elif (
+        include_qasm
+        and ("qiskit_aer.backends.qasm_simulator", "QasmSimulator") in classes
+    ):
+        from qiskit_aer.backends.qasm_simulator import QasmSimulator
+
+        if type(backend) is not QasmSimulator:
+            return False
+        stock = QasmSimulator
+    else:
+        return False
+    return (
+        isinstance(backend, stock)
+        and getattr(backend.run, "__func__", None) is stock.run
+        and getattr(backend._compile, "__func__", None) is stock._compile
+    )
+
+
+def _prepare_aer_pulse_aliases(backend: Any, circuits: Iterable[Any]) -> list[Any]:
+    """Expose verified X, RX, U, SWAP, and CX aliases to native Aer dispatch."""
+    prepared = list(circuits)
+    if not _is_stock_aer_simulator(backend):
+        return prepared
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import CircuitInstruction, ControlFlowOp
+    from qiskit.circuit.library import CXGate, RXGate, SwapGate, UGate, XGate
+
+    from qbalance.transpile._target_operations import target_alias_source
+    from qbalance.transpile.noise_aware_layout import (
+        _gate_registration_supported,
+        _registered_gate_names,
+    )
+
+    target = backend.target
+    aliases = _registered_gate_names(target)
+    registered = {
+        name: target.operation_from_name(name)
+        for intrinsic in ("x", "rx", "u", "swap", "cx", "cx_o0")
+        for name in aliases.get(intrinsic, ())
+        if name != intrinsic
+    }
+    if not registered:
+        return prepared
+    noise_model = getattr(backend.options, "noise_model", None)
+    noise_instructions = set(getattr(noise_model, "noise_instructions", ()))
+    global_errors = getattr(noise_model, "_default_quantum_errors", {})
+    ideal_x_label = "qbalance_ideal_x"
+    while ideal_x_label in noise_instructions:
+        ideal_x_label += "_"
+
+    def rewrite(block: QuantumCircuit, physical: tuple[int, ...]) -> QuantumCircuit:
+        replacements: dict[int, tuple[CircuitInstruction, ...]] = {}
+        for index, entry in enumerate(block.data):
+            operation = entry.operation
+            control_flow = isinstance(operation, ControlFlowOp)
+            if not control_flow and operation.name not in registered:
+                continue
+            qubits = tuple(physical[block.find_bit(bit).index] for bit in entry.qubits)
+            if control_flow:
+                children = tuple(rewrite(child, qubits) for child in operation.blocks)
+                if any(
+                    new is not old
+                    for new, old in zip(children, operation.blocks, strict=True)
+                ):
+                    replacements[index] = (
+                        entry.replace(
+                            operation=_replace_control_flow_blocks(operation, children)
+                        ),
+                    )
+            else:
+                native = target_alias_source(
+                    operation, operation.name, registered[operation.name]
+                )
+                if (
+                    native is not None
+                    and native.base_class in (XGate, RXGate, UGate, SwapGate, CXGate)
+                    and _gate_registration_supported(
+                        target, operation.name, native, qubits
+                    )
+                ):
+                    label = (
+                        operation.label if operation.label is not None else native.label
+                    )
+                    if label is None and operation.name in noise_instructions:
+                        # Aer dispatches by the intrinsic name and applies
+                        # any label-specific noise from the submitted gate.
+                        label = operation.name
+                    if (
+                        native.base_class is CXGate
+                        and native.ctrl_state == 0
+                        and label in global_errors
+                    ):
+                        # X on the target followed by closed CX implements open CX.
+                        # Only the two-qubit operation carries the calibration label.
+                        correction = CircuitInstruction(
+                            XGate(label=ideal_x_label), (entry.qubits[1],)
+                        )
+                        replacements[index] = (
+                            correction,
+                            entry.replace(operation=CXGate(label=label)),
+                        )
+                        continue
+                    if label != native.label:
+                        native = native.to_mutable()
+                        native.label = label
+                    replacements[index] = (entry.replace(operation=native),)
+        if not replacements:
+            return block
+        # Rebuild the instruction data so Qiskit can register replacement
+        # control-flow blocks without invalidating references to the originals.
+        lowered = block.copy_empty_like()
+        lowered.data = [
+            replacement
+            for index, entry in enumerate(block.data)
+            for replacement in replacements.get(index, (entry,))
+        ]
+        # Appending the same physical instructions resets duration metadata.
+        lowered._duration = block._duration
+        lowered._unit = block._unit
+        return lowered
+
+    return [
+        (
+            rewrite(circuit, tuple(range(circuit.num_qubits)))
+            if isinstance(circuit, QuantumCircuit)
+            else circuit
+        )
+        for circuit in prepared
+    ]
 
 
 def _prepare_aer_classical_circuits(backend: Any, circuits: Iterable[Any]) -> list[Any]:
@@ -84,38 +240,69 @@ def _prepare_aer_classical_circuits(backend: Any, circuits: Iterable[Any]) -> li
     return prepared
 
 
-def _aer_classical_requirements(circuit: Any) -> tuple[bool, bool, bool]:
+def _prepare_aer_circuits(backend: Any, circuits: Iterable[Any]) -> list[Any]:
+    """Apply the Aer submission adaptations shared by single circuits and batches."""
+    prepared = _prepare_aer_classical_circuits(backend, circuits)
+    return _prepare_aer_pulse_aliases(backend, prepared)
+
+
+def _aer_classical_requirements(
+    circuit: Any, clbit_map: Mapping[Any, Any] | None = None
+) -> tuple[bool, bool, bool]:
     """Find unsupported declarations, unsafe reads, and instructions to rewrite."""
     has_vars = getattr(circuit, "num_vars", 0) > 0
     has_control_flow = getattr(circuit, "has_control_flow_op", None)
     if not has_vars and callable(has_control_flow) and not has_control_flow():
         count_ops = getattr(circuit, "count_ops", None)
-        if callable(count_ops) and "store" not in count_ops():
+        if callable(count_ops) and {"store", "aer_store"}.isdisjoint(count_ops()):
             return False, False, False
 
     from qiskit.circuit.classical import expr, types
+    from qiskit.circuit.controlflow import node_resources
 
+    clbit_map = clbit_map or {}
+    remapped = {bit for bit, physical in clbit_map.items() if bit != physical}
     has_bool = has_vars and any(
         isinstance(var.type, types.Bool) for var in circuit.iter_vars()
     )
     rewrite = False
-    for entry in getattr(circuit, "data", None) or ():
-        operation, qubits, _ = instruction_parts(entry)
+    for operation, qubits, clbits in executable_instruction_parts(
+        getattr(circuit, "data", None) or (), include_loop_jump=True
+    ):
+        if operation.name in _LOOP_JUMPS:
+            # Keep the jump and drop any dead instructions that follow it.
+            rewrite = True
+            break
+        if _is_inactive_control_flow(operation):
+            rewrite = True
+            continue
+        if remapped and any(
+            not remapped.isdisjoint(node_resources(expr.lift(operand)).clbits)
+            for operand in _classical_operands(operation, include_write_target=True)
+        ):
+            # Aer's flattened instructions remap explicit operands, but can
+            # keep the original child bits embedded in classical expressions.
+            raise ValueError(
+                "Aer cannot safely execute classical control-flow operands "
+                "whose bits are remapped by an enclosing block."
+            )
         if has_vars and any(
             variable.standalone
             for operand in _classical_operands(operation, include_write_target=False)
             for variable in expr.iter_vars(expr.lift(operand))
         ):
             return has_bool, True, rewrite
-        blocks = _reachable_measurement_blocks(operation)
+        blocks, literal_condition = _readout_blocks(operation)
         rewrite = (
             rewrite
+            or (literal_condition is not None and len(blocks) < len(operation.blocks))
             or _classical_control_needs_anchor(operation, qubits, blocks)
-            or _lower_aer_classical_indices(operation) is not operation
+            or _lower_aer_classical_operation(operation) is not operation
         )
+        physical_clbits = tuple(clbit_map.get(bit, bit) for bit in clbits)
         for block in blocks:
             block_has_bool, block_reads, block_rewrite = _aer_classical_requirements(
-                block
+                block, dict(zip(block.clbits, physical_clbits))
             )
             has_bool = has_bool or block_has_bool
             rewrite = rewrite or block_rewrite
@@ -134,24 +321,60 @@ def _classical_control_needs_anchor(
     )
 
 
-def _lower_aer_classical_indices(operation: Any) -> Any:
-    """Replace literal indices in classical instructions accepted by Qiskit."""
+def _lower_aer_bool_casts(expression: Any) -> Any:
+    """Express unsigned-integer truth as a comparison with zero for Aer."""
+    from qiskit.circuit.classical import expr, types
+
+    if isinstance(expression, (expr.Cast, expr.Unary)):
+        operand = _lower_aer_bool_casts(expression.operand)
+        if isinstance(expression, expr.Cast):
+            if isinstance(operand.type, types.Uint) and isinstance(
+                expression.type, types.Bool
+            ):
+                return expr.not_equal(operand, expr.Value(0, operand.type))
+            if operand is not expression.operand:
+                return expr.Cast(operand, expression.type, implicit=expression.implicit)
+        elif operand is not expression.operand:
+            return expr.Unary(expression.op, operand, expression.type)
+    elif isinstance(expression, expr.Binary):
+        left = _lower_aer_bool_casts(expression.left)
+        right = _lower_aer_bool_casts(expression.right)
+        if left is not expression.left or right is not expression.right:
+            return expr.Binary(expression.op, left, right, expression.type)
+    elif isinstance(expression, expr.Index):
+        target = _lower_aer_bool_casts(expression.target)
+        index = _lower_aer_bool_casts(expression.index)
+        if target is not expression.target or index is not expression.index:
+            return expr.Index(target, index, expression.type)
+    return expression
+
+
+def _lower_aer_classical_operation(operation: Any) -> Any:
+    """Rewrite classical expressions for affected Aer versions."""
     from qiskit.circuit import IfElseOp, Store, SwitchCaseOp, WhileLoopOp
 
-    if operation.name == "store":
-        target, value = operation.lvalue, operation.rvalue
-        lowered_target = _lower_literal_clbit_indices(target)
-        lowered_value = _lower_literal_clbit_indices(value)
+    def lower(expression: Any) -> Any:
+        return _lower_aer_bool_casts(_lower_literal_clbit_indices(expression))
+
+    store = _classical_store_operation(operation)
+    if store is not None:
+        target, value = store.lvalue, store.rvalue
+        lowered_target, lowered_value = lower(target), lower(value)
         if lowered_target is not target or lowered_value is not value:
-            return Store(lowered_target, lowered_value)
-    elif operation.name in {"if_else", "while_loop"}:
+            lowered_store = Store(lowered_target, lowered_value)
+            if store is operation:
+                return lowered_store
+            return type(operation)(
+                operation.num_qubits, operation.num_clbits, lowered_store
+            )
+    elif isinstance(operation, (IfElseOp, WhileLoopOp)):
         condition = operation.condition
-        lowered = _lower_literal_clbit_indices(condition)
+        lowered = lower(condition)
         if lowered is not condition:
-            if operation.name == "if_else":
+            if isinstance(operation, IfElseOp):
                 return IfElseOp(lowered, *operation.blocks, label=operation.label)
             return WhileLoopOp(lowered, operation.blocks[0], label=operation.label)
-    elif operation.name == "switch_case":
+    elif isinstance(operation, SwitchCaseOp):
         target = _static_indexed_clbit(operation.target)
         if target is not None:
             return SwitchCaseOp(
@@ -168,22 +391,32 @@ def _copy_aer_classical_circuit(circuit: Any, *, drop_vars: bool) -> Any:
     # Aer allocates Bool declarations using a type width that Bool lacks.
     # Since no standalone values are read, their writes can also be omitted.
     prepared = circuit.copy_empty_like(vars_mode="drop" if drop_vars else "alike")
-    for entry in circuit.data:
-        operation, qubits, clbits = instruction_parts(entry)
-        if drop_vars and operation.name == "store":
-            target = operation.lvalue
+    for operation, qubits, clbits in executable_instruction_parts(
+        circuit.data, include_loop_jump=True
+    ):
+        if _is_inactive_control_flow(operation):
+            continue
+        store = _classical_store_operation(operation)
+        if drop_vars and store is not None:
+            target = store.lvalue
             variable = target.target if isinstance(target, expr.Index) else target
             if isinstance(variable, expr.Var) and variable.standalone:
                 continue
         blocks = _reachable_measurement_blocks(operation)
-        if operation.name == "for_loop" and not blocks:
-            # Its body cannot execute. In particular, it may reference an
-            # unread declaration that was dropped from the outer copy.
-            continue
         if blocks:
+            _, literal_condition = _readout_blocks(operation)
+            selected = None
+            if operation.name == "if_else" and literal_condition is not None:
+                selected = 0 if literal_condition else 1
             copies = [
-                _copy_aer_classical_circuit(block, drop_vars=drop_vars)
-                for block in blocks
+                # Aer assembles both arms. Preserve their common wires but
+                # remove instructions and declarations from a dead arm.
+                (
+                    block.copy_empty_like(vars_mode="drop")
+                    if selected is not None and index != selected
+                    else _copy_aer_classical_circuit(block, drop_vars=drop_vars)
+                )
+                for index, block in enumerate(blocks)
             ]
             if not qubits and (
                 _classical_control_needs_anchor(operation, qubits, blocks)
@@ -201,32 +434,20 @@ def _copy_aer_classical_circuit(circuit: Any, *, drop_vars: bool) -> Any:
             label = operation.label
             operation = operation.replace_blocks(copies)
             operation.label = label
-        prepared.append(_lower_aer_classical_indices(operation), qubits, clbits)
+        prepared.append(_lower_aer_classical_operation(operation), qubits, clbits)
     return prepared
 
 
 def _prepare_run_kwargs(func: Any, kwargs: Dict[str, Any]) -> Dict[str, Any]:
     """Return the subset of ``kwargs`` that ``func`` accepts.
 
-    For backends taking ``**kwargs`` with an options mapping, a seed must
-    either be an explicit parameter or a supported backend option.
+    For backends taking ``**kwargs`` with an options mapping, seeds and shot
+    memory must be explicit parameters or supported backend options.
     """
     try:
         params = inspect.signature(func).parameters
     except (TypeError, ValueError):
         return dict(kwargs)
-
-    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
-        options = getattr(getattr(func, "__self__", None), "options", None)
-        if not isinstance(options, Mapping):
-            return dict(kwargs)
-        return {
-            k: v
-            for k, v in kwargs.items()
-            if k not in {"seed_simulator", "seed_transpiler"}
-            or k in params
-            or k in options
-        }
 
     allowed = {
         param.name
@@ -234,7 +455,220 @@ def _prepare_run_kwargs(func: Any, kwargs: Dict[str, Any]) -> Dict[str, Any]:
         if param.kind
         in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
     }
+    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        options = getattr(getattr(func, "__self__", None), "options", None)
+        if not isinstance(options, Mapping):
+            return dict(kwargs)
+        return {
+            k: v
+            for k, v in kwargs.items()
+            if k not in {"seed_simulator", "seed_transpiler", "memory"}
+            or k in allowed
+            or k in options
+        }
+
     return {k: v for k, v in kwargs.items() if k in allowed}
+
+
+def _submit_backend_job(
+    run: Callable[..., Any], run_input: Any, options: Dict[str, Any]
+) -> Any:
+    module = getattr(run, "__module__", None)
+    if module == "qiskit.providers.fake_provider.generic_backend_v2":
+        from qiskit.utils import optionals
+
+        if not optionals.HAS_AER:
+            # GenericBackendV2 supports noiseless execution without Aer. Its
+            # notice otherwise aborts submission when warnings are errors.
+            # Serialize our warning contexts on Python with global filters.
+            with _GENERIC_SIMULATOR_WARNING_LOCK, warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r"(?-i:Aer not found using BasicSimulator and no noise)\Z",
+                    category=RuntimeWarning,
+                    module=rf"{re.escape(module)}\Z",
+                )
+                return run(run_input, **options)
+    return run(run_input, **options)
+
+
+def _aer_job_backend(job: Any, run: Callable[..., Any]) -> Any:
+    """Find the stock Aer simulator behind a supported submission method."""
+    backend = getattr(run, "__self__", None)
+    implementation = getattr(run, "__func__", None)
+    module = getattr(run, "__module__", None)
+    if _is_stock_aer_simulator(
+        backend, include_qasm=True
+    ) and implementation is getattr(getattr(backend, "run", None), "__func__", None):
+        return backend
+    if module == "qiskit.providers.fake_provider.generic_backend_v2":
+        from qiskit.providers.fake_provider import GenericBackendV2
+
+        if (
+            not isinstance(backend, GenericBackendV2)
+            or implementation is not GenericBackendV2.run
+        ):
+            return None
+    elif module == "qiskit_ibm_runtime.fake_provider.fake_backend":
+        from qiskit_ibm_runtime.fake_provider.fake_backend import FakeBackendV2
+
+        if (
+            not isinstance(backend, FakeBackendV2)
+            or implementation is not FakeBackendV2.run
+        ):
+            return None
+    else:
+        return None
+
+    from qiskit_aer.jobs import AerJob
+
+    simulator = job.backend() if isinstance(job, AerJob) else None
+    return simulator if _is_stock_aer_simulator(simulator) else None
+
+
+def _can_trim_aer_circuit(circuit: Any) -> bool:
+    """Check that no instruction depends on the width of its enclosing circuit."""
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import ControlFlowOp
+    from qiskit.circuit.library import GlobalPhaseGate
+
+    if (
+        type(circuit) is not QuantumCircuit
+        or circuit.num_vars
+        or getattr(circuit, "num_stretches", 0)
+    ):
+        return False
+    for entry in circuit.data:
+        operation = entry.operation
+        if (
+            operation.name.startswith(("save_", "set_"))
+            or operation.name in ("snapshot", "store", "aer_store")
+            or (
+                not entry.qubits
+                and getattr(operation, "base_class", None) is not GlobalPhaseGate
+            )
+        ):
+            return False
+        if isinstance(operation, ControlFlowOp) and not all(
+            _can_trim_aer_circuit(block) for block in operation.blocks
+        ):
+            return False
+    return True
+
+
+def _trim_unused_aer_suffix(circuit: Any) -> Any:
+    """Omit only trailing physical wires that no submitted instruction uses."""
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.exceptions import CircuitError
+
+    if type(circuit) is not QuantumCircuit:
+        return circuit
+    width = 1 + max(
+        (circuit.find_bit(bit).index for entry in circuit.data for bit in entry.qubits),
+        default=-1,
+    )
+    if not 0 < width < circuit.num_qubits or not _can_trim_aer_circuit(circuit):
+        return circuit
+
+    qubits = circuit.qubits[:width]
+    retained = set(qubits)
+    try:
+        trimmed = QuantumCircuit(
+            qubits,
+            circuit.clbits,
+            name=circuit.name,
+            global_phase=circuit.global_phase,
+            metadata=dict(circuit.metadata),
+        )
+        trimmed.add_register(
+            *(register for register in circuit.qregs if retained.issuperset(register)),
+            *circuit.cregs,
+        )
+        for entry in circuit.data:
+            trimmed.append(entry, copy=False)
+    except CircuitError:
+        return circuit
+    return trimmed
+
+
+def _backend_job_result(
+    job: Any, run: Callable[..., Any], run_input: Any, options: Dict[str, Any]
+) -> Any:
+    """Retry a native Aer control-flow load failure without wire truncation."""
+    result = job.result()
+    if getattr(result, "success", None) is not False:
+        return result
+
+    from qiskit.result import Result
+
+    if (
+        not isinstance(result, Result)
+        or result.results != []
+        or not isinstance(result.status, str)
+        or result.status not in _AER_TRUNCATION_ERRORS
+    ):
+        return result
+
+    simulator = _aer_job_backend(job, run)
+    if simulator is None:
+        return result
+    truncation = options.get(
+        "enable_truncation", getattr(simulator.options, "enable_truncation", False)
+    )
+    if not isinstance(truncation, (bool, np.bool_)) or not truncation:
+        return result
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import ControlFlowOp
+
+    circuits = run_input if isinstance(run_input, (list, tuple)) else (run_input,)
+    if not any(
+        isinstance(circuit, QuantumCircuit)
+        and any(isinstance(entry.operation, ControlFlowOp) for entry in circuit.data)
+        for circuit in circuits
+    ):
+        return result
+
+    # Aer retains control-flow markers after dropping their unreachable wires.
+    # This status means circuit loading failed before any experiment executed.
+    retry_input = run_input
+    from qiskit_aer.noise import NoiseModel
+
+    noise_model = options.get(
+        "noise_model", getattr(simulator.options, "noise_model", None)
+    )
+    if (
+        options.get("n_qubits") is None
+        and getattr(simulator.options, "n_qubits", None) is None
+        and (
+            noise_model is None
+            or (
+                type(noise_model) is NoiseModel and not noise_model._custom_noise_passes
+            )
+        )
+    ):
+        # Disabling truncation uses the full declared width, so omit any
+        # provably unused trailing wires without changing physical indices.
+        trimmed = [_trim_unused_aer_suffix(circuit) for circuit in circuits]
+        if any(
+            original is not prepared
+            for original, prepared in zip(circuits, trimmed, strict=True)
+        ):
+            if isinstance(run_input, list):
+                retry_input = trimmed
+            elif isinstance(run_input, tuple):
+                retry_input = tuple(trimmed)
+            else:
+                retry_input = trimmed[0]
+    try:
+        retry = simulator.run(
+            retry_input, **{**options, "enable_truncation": False}
+        ).result()
+    except Exception:
+        return result
+    if getattr(retry, "success", None) is True and getattr(retry, "results", None):
+        return retry
+    return result
 
 
 def _measures_nothing(circuit: Any) -> bool:
@@ -243,6 +677,48 @@ def _measures_nothing(circuit: Any) -> bool:
     if data is None or not hasattr(circuit, "num_clbits"):
         return False  # not a QuantumCircuit; let the backend decide
     return not _contains_measurement(data)
+
+
+def _count_outcomes(counts: Mapping[Any, Any], width: int) -> dict[int, int]:
+    """Validate and combine counts that represent the same numeric outcome."""
+    from qiskit.result import Counts
+
+    if isinstance(counts, Counts):
+        # Keep Qiskit's validation of nonbinary outcomes. Its integer view
+        # can overwrite aliases, and the formatted view can lose slots
+        # omitted from the register header. Keep the view with the raw keys.
+        integer_outcomes = counts.int_outcomes()
+        if counts.hex_raw is not None:
+            raw = counts.hex_raw
+            counts = raw if len(raw) > len(integer_outcomes) else integer_outcomes
+    else:
+        int_outcomes = getattr(counts, "int_outcomes", None)
+        if callable(int_outcomes):
+            counts = int_outcomes()
+
+    by_outcome: dict[int, int] = {}
+    for key, frequency in counts.items():
+        if isinstance(key, Integral) and not isinstance(key, (bool, np.timedelta64)):
+            outcome = int(key)
+        elif isinstance(key, str):
+            digits = key.replace(" ", "").replace("_", "")
+            base = 0 if digits.lower().startswith(("0b", "0x")) else 2
+            try:
+                outcome = int(digits, base)
+            except ValueError as e:
+                raise ValueError(f"Invalid backend count key {key!r}.") from e
+        else:
+            raise ValueError(f"Invalid backend count key {key!r}.")
+        if outcome < 0 or outcome.bit_length() > width:
+            raise ValueError(f"Backend count key {key!r} does not fit {width} bits.")
+        if (
+            not isinstance(frequency, Integral)
+            or isinstance(frequency, (bool, np.timedelta64))
+            or frequency < 0
+        ):
+            raise ValueError("Backend counts must be non-negative integers.")
+        by_outcome[outcome] = by_outcome.get(outcome, 0) + int(frequency)
+    return by_outcome
 
 
 def _canonical_counts(counts: Any, circuit: Any) -> Dict[str, int]:
@@ -264,35 +740,47 @@ def _canonical_counts(counts: Any, circuit: Any) -> Dict[str, int]:
     contiguous = tuple(bit for reg in cregs for bit in reg) == tuple(clbits)
     registers = [(reg.name, len(reg)) for reg in cregs] if contiguous else None
     width = len(clbits)
-    # Qiskit Counts may already have collapsed different outcomes when the
-    # register header covered fewer slots than the circuit. Retrieve raw keys.
-    int_outcomes = getattr(counts, "int_outcomes", None)
-    if callable(int_outcomes):
-        counts = int_outcomes()
+    return dict(
+        Counts(_count_outcomes(counts, width), creg_sizes=registers, memory_slots=width)
+    )
 
-    by_outcome: dict[int, int] = {}
-    for key, frequency in counts.items():
-        if isinstance(key, Integral) and not isinstance(key, bool):
-            outcome = int(key)
-        elif isinstance(key, str):
-            digits = key.replace(" ", "").replace("_", "")
-            base = 0 if digits.lower().startswith(("0b", "0x")) else 2
-            try:
-                outcome = int(digits, base)
-            except ValueError as e:
-                raise ValueError(f"Invalid backend count key {key!r}.") from e
-        else:
-            raise ValueError(f"Invalid backend count key {key!r}.")
-        if outcome < 0 or outcome.bit_length() > width:
-            raise ValueError(f"Backend count key {key!r} does not fit {width} bits.")
-        if (
-            not isinstance(frequency, Integral)
-            or isinstance(frequency, bool)
-            or frequency < 0
-        ):
-            raise ValueError("Backend counts must be non-negative integers.")
-        by_outcome[outcome] = by_outcome.get(outcome, 0) + int(frequency)
-    return dict(Counts(by_outcome, creg_sizes=registers, memory_slots=width))
+
+def _qiskit_experiment_index(result: Any, circuit: Any) -> int | None:
+    """Resolve a Qiskit experiment when the result identifies it unambiguously."""
+    if len(result.results) == 1:
+        # A provider can rename the sole experiment on submission.
+        return 0
+    name = getattr(circuit, "name", None)
+    if name is None:
+        return None
+    matches = [
+        index
+        for index, entry in enumerate(result.results)
+        if (getattr(entry, "header", None) or {}).get("name") == name
+    ]
+    if len(matches) > 1:
+        raise ValueError(f"Backend returned multiple experiments named {name!r}.")
+    return matches[0] if matches else None
+
+
+def _read_experiment_counts(get_counts: Callable[..., Any], experiment: Any) -> Any:
+    """Call the result adapter according to its experiment selection API."""
+    try:
+        signature = inspect.signature(get_counts)
+    except (TypeError, ValueError):
+        try:
+            return get_counts(experiment)
+        except TypeError:
+            return get_counts()
+
+    parameter = signature.parameters.get("experiment")
+    if parameter is not None and parameter.kind is inspect.Parameter.KEYWORD_ONLY:
+        return get_counts(experiment=experiment)
+    try:
+        signature.bind(experiment)
+    except TypeError:
+        return get_counts()
+    return get_counts(experiment)
 
 
 def run_counts(
@@ -305,8 +793,9 @@ def run_counts(
     """Run ``circuit`` on ``backend`` and return its counts.
 
     A backend without ``run`` is executed through
-    ``AerSimulator.from_backend``.  The seeds are passed only to ``run``
-    methods that accept them.
+    ``AerSimulator.from_backend``. Without Aer, ``GenericBackendV2`` uses
+    Qiskit's noise-free ``BasicSimulator``. The seeds are passed only to
+    ``run`` methods that accept them.
 
     Args:
         backend: Backend to run on.
@@ -318,28 +807,28 @@ def run_counts(
             whose ``run`` transpiles.
 
     Returns:
-        Counts keyed by Qiskit bitstrings. Numeric outcomes are converted to
-        the circuit's memory width. Circuits with classical registers that do
-        not partition the memory slots in order use flat bitstrings.
+        Counts keyed by Qiskit bitstrings, with at least one observed shot.
+        Partial histograms are allowed. Their total cannot exceed the requested
+        or reported shots, when known. Numeric outcomes are converted to the
+        circuit's memory width. Classical registers that do not partition the
+        memory slots in order use flat bitstrings.
 
     Raises:
         ValueError: If ``shots`` is not a positive integer, a seed is not an
             integer or ``None`` (booleans are rejected), or the circuit
             measures nothing, or uses standalone classical reads on an
-            affected Aer simulator, or if the backend returns invalid counts.
+            affected Aer simulator, or if the backend returns ambiguous results
+            or invalid counts.
         OptionalDependencyError: If the backend has no ``run`` and
             qiskit-aer is not installed.
     """
-    if not isinstance(shots, Integral) or isinstance(shots, bool) or shots <= 0:
-        raise ValueError("shots must be a positive integer.")
-    if seed_simulator is not None and (
-        not isinstance(seed_simulator, Integral) or isinstance(seed_simulator, bool)
+    run_kwargs = {"shots": validate_integral("shots", shots, positive=True)}
+    for name, seed in (
+        ("seed_simulator", seed_simulator),
+        ("seed_transpiler", seed_transpiler),
     ):
-        raise ValueError("seed_simulator must be an integer or None.")
-    if seed_transpiler is not None and (
-        not isinstance(seed_transpiler, Integral) or isinstance(seed_transpiler, bool)
-    ):
-        raise ValueError("seed_transpiler must be an integer or None.")
+        if seed is not None:
+            run_kwargs[name] = validate_integral(name, seed)
 
     if _measures_nothing(circuit):
         # Backends answer with an opaque "No counts for experiment <object at
@@ -350,38 +839,41 @@ def run_counts(
         )
 
     b = _ensure_backend(backend)
-    (executable,) = _prepare_aer_classical_circuits(b, (circuit,))
+    (executable,) = _prepare_aer_circuits(b, (circuit,))
     run_callable = b.run
-
-    run_kwargs: Dict[str, Any] = {"shots": int(shots)}
-    if seed_simulator is not None:
-        run_kwargs["seed_simulator"] = int(seed_simulator)
-    if seed_transpiler is not None:
-        run_kwargs["seed_transpiler"] = int(seed_transpiler)
 
     call_kwargs = _prepare_run_kwargs(run_callable, run_kwargs)
 
-    job = run_callable(executable, **call_kwargs)
-    result = job.result()
+    job = _submit_backend_job(run_callable, executable, call_kwargs)
+    result = _backend_job_result(job, run_callable, executable, call_kwargs)
 
     from qiskit.result import Result
 
-    # Providers can rename an experiment as they submit it. Since this run
-    # requested one circuit, a sole Qiskit experiment is unambiguous by index.
-    experiment = (
-        0 if isinstance(result, Result) and len(result.results) == 1 else executable
+    index = (
+        _qiskit_experiment_index(result, executable)
+        if isinstance(result, Result)
+        else None
     )
-    get_counts = result.get_counts
-    try:
-        counts = get_counts(experiment)
-    except TypeError:
-        # Some backend adapters expose only a no-argument accessor. Preserve
-        # real errors from accessors whose signature accepts the circuit.
-        try:
-            inspect.signature(get_counts).bind(experiment)
-        except (TypeError, ValueError):
-            counts = get_counts()
-        else:
-            raise
+    experiment = executable if index is None else index
+    counts = _read_experiment_counts(result.get_counts, experiment)
 
-    return _canonical_counts(counts, circuit)
+    canonical = _canonical_counts(counts, circuit)
+    total = sum(canonical.values())
+    if total <= 0:
+        raise ValueError("Backend counts must contain at least one observed shot.")
+    requested = call_kwargs.get("shots")
+    if requested is not None and total > requested:
+        raise ValueError(
+            f"Backend returned {total} counts for {requested} requested shots."
+        )
+    if index is not None:
+        try:
+            reported = validate_integral("reported shots", result.results[index].shots)
+        except ValueError:
+            # Qiskit also allows range metadata in place of a scalar shot total.
+            reported = None
+        if reported is not None and total > reported:
+            raise ValueError(
+                f"Backend returned {total} counts for {reported} reported shots."
+            )
+    return canonical

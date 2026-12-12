@@ -1,0 +1,224 @@
+# Copyright (c) Soumyadip Sarkar.
+# All rights reserved.
+#
+# This source code is licensed under the MIT license found in the
+# LICENSE file in the root directory of this source tree.
+
+from io import BytesIO
+from types import SimpleNamespace
+from uuid import UUID
+
+import pytest
+from qiskit import QuantumCircuit, qpy
+from qiskit.circuit import (
+    AnnotatedOperation,
+    Delay,
+    ForLoopOp,
+    Instruction,
+    InverseModifier,
+    Parameter,
+    ParameterVector,
+)
+from qiskit.circuit.library import RXGate
+from qiskit.circuit.parametervector import ParameterVectorElement
+from qiskit.transpiler import PassManager
+from qiskit.transpiler.passes import UnrollForLoops
+
+from qbalance._qpy import _uses_rust_qpy, dump_qpy, load_qpy
+from qbalance._qpy_loop_parameters import encode_loop_parameter, restore_loop_parameter
+from qbalance.dataset import save_dataset
+
+
+def _round_trip(circuit, reader=qpy):
+    buffer = BytesIO()
+    dump_qpy(qpy, circuit, buffer)
+    buffer.seek(0)
+    (loaded,) = load_qpy(reader, buffer)
+    return loaded
+
+
+def _assert_loop(operation, index, label):
+    assert type(operation) is ForLoopOp
+    assert operation.label == label
+    restored = operation.params[1]
+    assert type(restored) is ParameterVectorElement
+    assert restored == index
+    assert restored.index == index.index
+    assert restored.vector.name == index.vector.name
+    assert len(restored.vector) == len(index.vector)
+    assert list(restored.vector) == list(index.vector)
+    return operation.blocks[0]
+
+
+@pytest.mark.parametrize("use_index", [True, False])
+def test_qpy_preserves_used_and_unused_vector_loop_parameters(use_index):
+    index = ParameterVector("index", 1)[0]
+    circuit = QuantumCircuit(1)
+    with circuit.for_loop(range(3), index, label="outer"):
+        if use_index:
+            circuit.rx(index, 0)
+        else:
+            circuit.h(0)
+
+    loaded = _round_trip(circuit)
+
+    body = _assert_loop(loaded.data[0].operation, index, "outer")
+    assert set(loaded.parameters) == set(circuit.parameters)
+    assert list(body.parameters) == ([index] if use_index else [])
+    assert circuit.data[0].operation.params[1] == index
+
+
+@pytest.mark.skipif(not _uses_rust_qpy(qpy), reason="requires lexical loop binders")
+@pytest.mark.parametrize("shadow", [True, False])
+def test_qpy_preserves_nested_vector_loop_parameters_and_free_outer_reference(shadow):
+    index = ParameterVector("index", 1)[0]
+    inner_index = index if shadow else ParameterVector("inner_index", 1)[0]
+    offset = Parameter("offset")
+    circuit = QuantumCircuit(1)
+    circuit.ry(index, 0)
+    with circuit.for_loop(range(1, 3), index, label="outer"):
+        circuit.rx(index + offset, 0)
+        with circuit.for_loop(range(3, 5), inner_index, label="inner"):
+            angle = inner_index + 2 * offset
+            circuit.rz(angle if shadow else angle + index, 0)
+
+    loaded = _round_trip(circuit)
+
+    body = _assert_loop(loaded.data[1].operation, index, "outer")
+    inner = _assert_loop(body.data[1].operation, inner_index, "inner")
+    assert set(loaded.parameters) == {index, offset}
+    assert set(inner.parameters) == {index, inner_index, offset}
+    bound = loaded.assign_parameters({index: 0.7, offset: 0.2})
+    unrolled = PassManager(UnrollForLoops()).run(bound)
+    assert not unrolled.parameters
+    assert [entry.operation.name for entry in unrolled.data] == [
+        "ry",
+        "rx",
+        "rz",
+        "rz",
+        "rx",
+        "rz",
+        "rz",
+    ]
+    expected_angles = (
+        [0.7, 1.2, 3.4, 4.4, 2.2, 3.4, 4.4]
+        if shadow
+        else [0.7, 1.2, 4.4, 5.4, 2.2, 5.4, 6.4]
+    )
+    assert [entry.operation.params[0] for entry in unrolled.data] == pytest.approx(
+        expected_angles
+    )
+
+
+@pytest.mark.skipif(not _uses_rust_qpy(qpy), reason="requires lexical loop binders")
+@pytest.mark.parametrize("restore_vectors", [False, True])
+def test_qpy_preserves_same_named_binders_in_different_scopes(restore_vectors):
+    first = ParameterVector("index", 3)[1]
+    second = ParameterVector("index", 4)[1]
+    circuit = QuantumCircuit(1)
+    with circuit.for_loop(range(3), first, label="first"):
+        circuit.rx(first, 0)
+    with circuit.for_loop(range(2), second, label="second"):
+        circuit.ry(second, 0)
+
+    reader = qpy if restore_vectors else SimpleNamespace(load=qpy.load)
+    loaded = _round_trip(circuit, reader)
+
+    assert not loaded.parameters
+    for entry, binder, label in zip(
+        loaded.data, (first, second), ("first", "second"), strict=True
+    ):
+        if restore_vectors:
+            body = _assert_loop(entry.operation, binder, label)
+            assert body.data[0].operation.params == [binder]
+        else:
+            temporary = entry.operation.params[1]
+            assert type(temporary) is Parameter
+            assert entry.operation.blocks[0].data[0].operation.params == [temporary]
+    unrolled = PassManager(UnrollForLoops()).run(loaded)
+    assert [entry.operation.params[0] for entry in unrolled.data] == [0, 1, 2, 0, 1]
+
+
+def test_qpy_preserves_wrapped_loop_delay_and_dataset_schedule(tmp_path):
+    index = ParameterVector("index", 1)[0]
+    definition = QuantumCircuit(1, name="body")
+    with definition.for_loop(range(1, 3), index, label="loop"):
+        delay = Delay(2 * index, "ns")
+        delay.label = "wait"
+        definition.append(delay, [0])
+    # Assembly and defensive copies can drop a nested native Delay label.
+    original = definition.data[0].operation.blocks[0]
+    original.data[0] = original.data[0].replace(operation=delay)
+    circuit = QuantumCircuit(1, name="scheduled", metadata={"owner": "workflow"})
+    circuit.x(0)
+    container = Instruction("wrapped", 1, 0, list(definition.parameters))
+    container.definition = definition
+    circuit.append(container, [0], copy=False)
+    circuit._op_start_times = [0, 8]
+    circuit._duration = 16
+    circuit._unit = "ns"
+    assembled = circuit.data[1].operation.definition.data[0].operation.blocks[0]
+    assert assembled.data[0].operation.label == "wait"
+
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    (loaded,) = dataset.load_circuits()
+
+    assert loaded.metadata == {"owner": "workflow"}
+    assert loaded.op_start_times == [0, 8]
+    assert (loaded._duration, loaded._unit) == (16, "ns")
+    wrapped = loaded.data[1].operation.definition
+    body = _assert_loop(wrapped.data[0].operation, index, "loop")
+    assert body.data[0].operation.label == "wait"
+    restored = body.assign_parameters({index: 1.25}).data[0].operation
+    assert type(restored) is Delay
+    assert (restored.duration, restored.unit) == (2.5, "ns")
+
+
+@pytest.mark.skipif(not _uses_rust_qpy(qpy), reason="requires native annotation repair")
+def test_qpy_restores_vector_loop_references_in_annotated_operations():
+    index = ParameterVector("index", 1)[0]
+    circuit = QuantumCircuit(1)
+    with circuit.for_loop(range(1, 3), index, label="loop"):
+        annotation = AnnotatedOperation(RXGate(index), InverseModifier())
+        circuit.append(annotation, [0])
+        circuit.delay(2 * index, 0, "ns")
+
+    loaded = _round_trip(circuit)
+
+    body = _assert_loop(loaded.data[0].operation, index, "loop")
+    assert not loaded.parameters
+    bound = body.assign_parameters({index: 1.25})
+    restored = bound.data[0].operation
+    assert type(restored) is AnnotatedOperation
+    assert restored.base_op.params == [1.25]
+    assert restored.modifiers == [InverseModifier()]
+    delay = bound.data[1].operation
+    assert type(delay) is Delay
+    assert (delay.duration, delay.unit) == (2.5, "ns")
+
+
+def test_loop_placeholder_retries_a_name_and_uuid_collision(monkeypatch):
+    from qbalance import _qpy_loop_parameters
+
+    index = ParameterVector("index", 1)[0]
+    name_uuid = UUID(int=1)
+    used_uuid = UUID(int=2)
+    available_uuid = UUID(int=3)
+    named = Parameter(f"_qbalance_loop_{name_uuid.hex}")
+    identified = Parameter("outside", uuid=used_uuid)
+    circuit = QuantumCircuit(1)
+    with circuit.for_loop(range(3), index, label="loop"):
+        circuit.rx(index + named + identified, 0)
+    original = circuit.data[0].operation
+    generate = iter((name_uuid, used_uuid, available_uuid))
+    monkeypatch.setattr(_qpy_loop_parameters, "uuid4", lambda: next(generate))
+
+    encoded, record = encode_loop_parameter(original)
+    restored = restore_loop_parameter(encoded, record)
+
+    assert encoded.params[1].uuid == available_uuid
+    assert set(original.blocks[0].parameters) == {index, named, identified}
+    body = _assert_loop(restored, index, "loop")
+    assert set(body.parameters) == {index, named, identified}
+    with pytest.raises(ValueError, match="does not match its instruction"):
+        restore_loop_parameter(original, record)

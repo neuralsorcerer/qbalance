@@ -17,6 +17,309 @@ from qbalance.transpile import pipeline, suppression
 from tests.system_stubs import _PM, _Circ
 
 
+@pytest.mark.parametrize("gate_name", ["x", "rx"])
+@pytest.mark.parametrize("layout_method", [None, "qbalance_noise_aware"])
+def test_compile_places_existing_pulse_carrier_on_its_registered_wire(
+    gate_name, layout_method
+):
+    from math import pi
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import RXGate, XGate
+    from qiskit.transpiler import InstructionProperties, Target
+
+    from qbalance.transpile._target_operations import make_target_alias_gate
+
+    name = f"drive_{gate_name}"
+    native = XGate(label="pulse") if gate_name == "x" else RXGate(pi, label="pulse")
+    target = Target(num_qubits=2)
+    target.add_instruction(native, {(1,): None}, name=name)
+    target.add_instruction(
+        Measure(),
+        {
+            (0,): InstructionProperties(error=0.01),
+            (1,): InstructionProperties(error=0.2),
+        },
+    )
+    circuit = QuantumCircuit(1, 1)
+    circuit.append(make_target_alias_gate(name, native), [0])
+    circuit.measure(0, 0)
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        types.SimpleNamespace(target=target),
+        StrategySpec(optimization_level=0, layout_method=layout_method),
+    )
+
+    assert compiled.layout.final_index_layout() == [1]
+    assert "layout_fallback" not in metrics
+    carrier = compiled.data[0].operation
+    assert carrier.name == name
+    assert carrier.label == native.label
+    assert carrier.definition.data[0].operation == native
+
+
+def test_layout_constrains_only_verified_named_pulse_carriers():
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Gate, Measure
+    from qiskit.circuit.library import XGate
+    from qiskit.transpiler import InstructionProperties, Target
+
+    from qbalance.transpile._target_operations import make_target_alias_gate
+
+    target = Target(num_qubits=2)
+    target.add_instruction(XGate(), {(0,): None})
+    target.add_instruction(XGate(), {(1,): None}, name="drive_x")
+    target.add_instruction(
+        Measure(),
+        {
+            (0,): InstructionProperties(error=0.01),
+            (1,): InstructionProperties(error=0.2),
+        },
+    )
+    backend = types.SimpleNamespace(target=target)
+    carrier = QuantumCircuit(1, 1)
+    carrier.append(make_target_alias_gate("drive_x", XGate()), [0])
+    carrier.measure(0, 0)
+    lookalike_op = Gate("drive_x", 1, [])
+    lookalike_op.definition = QuantumCircuit(1)
+    lookalike_op.definition.z(0)
+    lookalike = QuantumCircuit(1, 1)
+    lookalike.append(lookalike_op, [0])
+    lookalike.measure(0, 0)
+
+    sparse = nal.sparse_alias_initial_layout(backend, carrier)
+    assert sparse is not None
+    assert sparse[carrier.qubits[0]] == 1
+    assert nal.noise_aware_initial_layout(backend, carrier)[carrier.qubits[0]] == 1
+    assert nal.sparse_alias_initial_layout(backend, lookalike) is None
+    assert nal.noise_aware_initial_layout(backend, lookalike)[lookalike.qubits[0]] == 0
+
+
+@pytest.mark.parametrize("native_name", ["drive_rx", "rx"])
+@pytest.mark.parametrize(
+    "turns, wire",
+    [(1, 1), (0.5, 1), (-0.5, 1), (0.25, None)],
+    ids=["full-rx", "half-rx", "negative-half-rx", "incompatible-rx"],
+)
+def test_sparse_layout_can_opt_in_to_fixed_rx_for_x(turns, wire, native_name):
+    from math import pi
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import RXGate
+    from qiskit.transpiler import InstructionProperties, Target
+
+    target = Target(num_qubits=2)
+    target.add_instruction(RXGate(turns * pi), {(1,): None}, name=native_name)
+    target.add_instruction(
+        Measure(),
+        {
+            (0,): InstructionProperties(error=0.01),
+            (1,): InstructionProperties(error=0.2),
+        },
+    )
+    backend = types.SimpleNamespace(target=target)
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+
+    assert nal.sparse_alias_initial_layout(backend, circuit) is None
+    default_layout = nal.noise_aware_initial_layout(backend, circuit)
+    assert default_layout[circuit.qubits[0]] == 0
+    if native_name == "rx":
+        assert (
+            nal.sparse_alias_initial_layout(backend, circuit, realize_fixed_x=True)
+            is None
+        )
+    retry_layout = nal.sparse_alias_initial_layout(
+        backend,
+        circuit,
+        realize_fixed_x=True,
+        allow_canonical_rx=native_name == "rx",
+    )
+    assert (
+        retry_layout[circuit.qubits[0]] if retry_layout is not None else None
+    ) == wire
+
+
+@pytest.mark.parametrize("native_name", ["x", "drive_x", "rx"])
+def test_sparse_layout_combines_ordinary_and_fixed_rx_wires(native_name):
+    from math import pi
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import RXGate, XGate
+    from qiskit.transpiler import Target
+
+    target = Target(num_qubits=3)
+    target.add_instruction(RXGate(pi), {(1,): None}, name="drive_rx")
+    native = RXGate(pi) if native_name == "rx" else XGate()
+    target.add_instruction(native, {(2,): None}, name=native_name)
+    circuit = QuantumCircuit(2)
+    circuit.x([0, 1])
+    backend = types.SimpleNamespace(target=target)
+
+    retry_layout = nal.sparse_alias_initial_layout(
+        backend, circuit, realize_fixed_x=True
+    )
+
+    assert retry_layout is not None
+    assert {retry_layout[qubit] for qubit in circuit.qubits} == {1, 2}
+
+
+@pytest.mark.parametrize("native_name", ["drive_rx", "rx"])
+@pytest.mark.parametrize("layout_method", [None, "qbalance_noise_aware"])
+def test_compile_retries_on_a_wire_with_fixed_rx_pulses(layout_method, native_name):
+    from math import pi
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import RXGate
+    from qiskit.quantum_info import Operator
+    from qiskit.transpiler import InstructionProperties, Target
+
+    target = Target(num_qubits=2)
+    target.add_instruction(RXGate(-pi / 2), {(1,): None}, name=native_name)
+    target.add_instruction(
+        Measure(),
+        {
+            (0,): InstructionProperties(error=0.01),
+            (1,): InstructionProperties(error=0.2),
+        },
+    )
+    circuit = QuantumCircuit(1, 1, global_phase=0.37)
+    circuit.x(0)
+    circuit.measure(0, 0)
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        types.SimpleNamespace(target=target),
+        StrategySpec(optimization_level=0, layout_method=layout_method),
+    )
+
+    assert compiled.layout.final_index_layout() == [1]
+    assert metrics.get("layout_fallback") == ("sparse_alias" if layout_method else None)
+    assert [entry.operation.name for entry in compiled.data] == [
+        native_name,
+        native_name,
+        "measure",
+    ]
+    expected = QuantumCircuit(2, global_phase=0.37)
+    expected.x(1)
+    actual = Operator(compiled.remove_final_measurements(inplace=False))
+    assert actual.data == pytest.approx(Operator(expected).data, abs=1e-14)
+
+
+def test_compile_retries_already_supported_canonical_fixed_rx_on_its_wire():
+    from math import pi
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import RXGate, XGate
+    from qiskit.transpiler import Target
+
+    pulse = RXGate(pi / 2)
+    target = Target(num_qubits=3)
+    target.add_instruction(pulse, {(1,): None})
+    target.add_instruction(XGate(), {(2,): None})
+    target.add_instruction(Measure(), {(index,): None for index in range(3)})
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.append(pulse, [1])
+    circuit.measure([0, 1], [0, 1])
+    backend = types.SimpleNamespace(target=target)
+
+    assert nal.sparse_alias_initial_layout(backend, circuit) is None
+    compiled, _ = pipeline.compile_one(
+        circuit, backend, StrategySpec(optimization_level=0)
+    )
+
+    assert compiled.layout.final_index_layout() == [2, 1]
+    gates = {
+        entry.operation.name: (
+            entry.operation,
+            compiled.find_bit(entry.qubits[0]).index,
+        )
+        for entry in compiled.data
+        if entry.operation.name != "measure"
+    }
+    assert gates == {"x": (XGate(), 2), "rx": (pulse, 1)}
+
+
+def test_compile_tries_ordinary_sparse_placement_before_fixed_rx_retry():
+    from math import pi
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure, Parameter
+    from qiskit.circuit.library import RXGate, RYGate, RZGate, SXGate
+    from qiskit.quantum_info import Operator
+    from qiskit.transpiler import Target
+
+    target = Target(num_qubits=3)
+    target.add_instruction(RZGate(Parameter("angle")), {(0,): None})
+    target.add_instruction(SXGate(), {(0,): None})
+    target.add_instruction(RXGate(pi), {(2,): None}, name="drive_rx")
+    target.add_instruction(RYGate(pi / 2), {(2,): None})
+    target.add_instruction(RYGate(pi / 2), {(2,): None}, name="drive_ry")
+    target.add_instruction(Measure(), {(wire,): None for wire in range(3)})
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.ry(pi / 2, 1)
+    circuit.measure([0, 1], [0, 1])
+
+    compiled, _ = pipeline.compile_one(
+        circuit,
+        types.SimpleNamespace(target=target),
+        StrategySpec(optimization_level=0),
+    )
+
+    assert compiled.layout.final_index_layout() == [0, 2]
+    assert "drive_rx" not in compiled.count_ops()
+    expected = QuantumCircuit(3)
+    expected.x(0)
+    expected.ry(pi / 2, 2)
+    actual = Operator(compiled.remove_final_measurements(inplace=False))
+    assert actual.data == pytest.approx(Operator(expected).data, abs=1e-14)
+
+
+@pytest.mark.parametrize("has_u", [False, True], ids=["fixed-rx", "fixed-rx-and-u"])
+def test_compile_tries_sparse_native_x_before_canonical_rx_synthesis(has_u):
+    from math import pi
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure, Parameter
+    from qiskit.circuit.library import RXGate, UGate, XGate
+    from qiskit.transpiler import InstructionProperties, Target
+
+    target = Target(num_qubits=2)
+    target.add_instruction(RXGate(pi / 2), {(0,): InstructionProperties(error=0.3)})
+    if has_u:
+        target.add_instruction(
+            UGate(Parameter("theta"), Parameter("phi"), Parameter("lambda")),
+            {(0,): InstructionProperties(error=0.35)},
+        )
+    target.add_instruction(
+        XGate(), {(1,): InstructionProperties(error=0.01)}, name="drive_x"
+    )
+    target.add_instruction(
+        Measure(), {(wire,): InstructionProperties(error=0.0) for wire in range(2)}
+    )
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        types.SimpleNamespace(target=target),
+        StrategySpec(optimization_level=0),
+    )
+
+    assert compiled.layout.final_index_layout() == [1]
+    assert [entry.operation.name for entry in compiled.data] == ["drive_x", "measure"]
+    assert metrics["estimated_error"] == pytest.approx(0.01)
+
+
 def test_noise_layout_suppression_and_pipeline(monkeypatch):
 
     class Props:
@@ -119,6 +422,13 @@ def test_noise_layout_suppression_and_pipeline(monkeypatch):
     ppm.generate_translation_passmanager = lambda **kwargs: _PM(_Circ())
     ppm.generate_unroll_3q = lambda **kwargs: _PM(_Circ())
     monkeypatch.setitem(sys.modules, "qiskit.transpiler.preset_passmanagers", ppm)
+    monkeypatch.setitem(
+        sys.modules,
+        "qbalance.transpile._target_operations",
+        types.SimpleNamespace(
+            ExpandConflictingDefinitions=lambda *args, **kwargs: object()
+        ),
+    )
     conv = types.ModuleType("qiskit.converters")
     conv.circuit_to_dag = lambda c: c
     monkeypatch.setitem(sys.modules, "qiskit.converters", conv)
@@ -171,6 +481,44 @@ def test_noise_aware_helpers_support_qiskit_bits_without_public_index():
     error = nal.estimate_circuit_error(Backend(), qc)
     assert 0.0 < error < 1.0
     assert nal.noise_aware_initial_layout(Backend(), qc) is not None
+
+
+def test_circuit_error_uses_calibration_for_the_matching_custom_gate():
+    from qiskit import QuantumCircuit
+    from qiskit.transpiler import InstructionProperties, Target
+
+    incoming = QuantumCircuit(1, name="calibrated")
+    incoming.x(0)
+    different = QuantumCircuit(1, name="calibrated")
+    different.z(0)
+    target = Target(num_qubits=1)
+    target.add_instruction(
+        different.to_gate(), {(0,): InstructionProperties(error=0.3)}
+    )
+    target.add_instruction(
+        incoming.to_gate(), {(0,): InstructionProperties(error=0.05)}, name="native_x"
+    )
+    circuit = QuantumCircuit(1)
+    circuit.append(incoming.to_gate(), [0])
+
+    assert nal.estimate_circuit_error(
+        types.SimpleNamespace(target=target), circuit
+    ) == pytest.approx(0.05)
+
+
+def test_circuit_error_does_not_use_an_unrelated_gate_with_the_same_name():
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import XGate
+    from qiskit.transpiler import InstructionProperties, Target
+
+    target = Target(num_qubits=1)
+    target.add_instruction(XGate(), {(0,): InstructionProperties(error=0.3)}, name="z")
+    circuit = QuantumCircuit(1)
+    circuit.z(0)
+
+    assert nal.estimate_circuit_error(
+        types.SimpleNamespace(target=target), circuit
+    ) == pytest.approx(0.001)
 
 
 def test_noise_aware_helpers_ignore_nonfinite_calibration_values():

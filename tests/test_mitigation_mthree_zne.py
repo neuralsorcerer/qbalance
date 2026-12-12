@@ -349,6 +349,87 @@ def test_fold_global_still_rejects_post_measurement_computation():
     ]
 
 
+@pytest.mark.parametrize("control", ["if", "while"])
+def test_inactive_control_flow_leaves_measurement_terminal(control):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    from qbalance.execution import run_counts
+    from qbalance.transpile.suppression import (
+        apply_measurement_twirling,
+        apply_measurement_untwirl_counts,
+    )
+
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    branch = circuit.if_test if control == "if" else circuit.while_loop
+    with branch(expr.lift(False)):
+        circuit.x(0)
+        circuit.store(circuit.clbits[0], False)
+
+    backend = aer.AerSimulator()
+    twirled, flips = apply_measurement_twirling(circuit, seed=0)
+    assert flips == {0: 1}
+    raw = run_counts(backend, twirled, shots=8, seed_simulator=0)
+    assert raw == {"0": 8}
+    assert apply_measurement_untwirl_counts(raw, flips) == {"1": 8}
+
+    folded = zne.fold_global_for_backend(circuit, backend, 3)
+    assert dict(folded.count_ops()) == {"x": 3, "measure": 1}
+    assert run_counts(backend, folded, shots=8, seed_simulator=0) == {"1": 8}
+
+
+def test_literal_false_condition_does_not_skip_a_live_else_arm():
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    from qbalance.transpile.suppression import apply_measurement_twirling
+
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    with circuit.if_test(expr.lift(False)) as otherwise:
+        circuit.barrier(0)
+    with otherwise:
+        circuit.store(circuit.clbits[0], False)
+
+    _, flips = apply_measurement_twirling(circuit, seed=0)
+    assert flips == {}
+    with pytest.raises(ValueError, match="all measurements are terminal"):
+        zne.fold_global(circuit, 3)
+
+
+def test_zne_skips_inactive_control_flow_inside_a_reversible_loop():
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    from qbalance.execution import run_counts
+
+    circuit = QuantumCircuit(1, 1)
+    with circuit.for_loop(range(3)):
+        circuit.x(0)
+        with circuit.if_test(expr.lift(False)):
+            circuit.reset(0)
+    circuit.measure(0, 0)
+
+    backend = aer.AerSimulator()
+    folded = zne.fold_global_for_backend(circuit, backend, 3)
+    assert [entry.operation.name for entry in folded.data] == [
+        "for_loop",
+        "for_loop",
+        "for_loop",
+        "measure",
+    ]
+    assert all(
+        dict(entry.operation.blocks[0].count_ops()) == {"x": 1}
+        for entry in folded.data[:-1]
+    )
+    assert run_counts(backend, folded, shots=8, seed_simulator=0) == {"1": 8}
+
+
 def test_fold_global_preserves_the_circuit_unitary():
     from qiskit import QuantumCircuit
     from qiskit.quantum_info import Operator
@@ -426,6 +507,196 @@ def test_fold_global_for_backend_leaves_unknown_backends_untouched():
         "h",
         "measure",
     ]
+
+
+def _simulator_for_target(target):
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    class FixedRotationSimulator(BasicSimulator):
+        @property
+        def target(self):
+            return target
+
+    return FixedRotationSimulator()
+
+
+def _fixed_rx_simulator(angle, name):
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import RXGate
+    from qiskit.transpiler import Target
+
+    target = Target(num_qubits=1)
+    target.add_instruction(RXGate(angle), {(0,): None}, name=name)
+    target.add_instruction(Measure(), {(0,): None})
+    return _simulator_for_target(target)
+
+
+@pytest.mark.parametrize("native_name", ["rx", "rx_full"])
+def test_zne_folds_a_fixed_native_pi_rotation_with_supported_parameters(native_name):
+    from math import pi
+
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Operator
+
+    backend = _fixed_rx_simulator(pi, native_name)
+    circuit = QuantumCircuit(1, 1, global_phase=0.3)
+    circuit.rx(pi, 0)
+    circuit.measure(0, 0)
+
+    folded = zne.fold_global_for_backend(circuit, backend, 3)
+
+    assert [entry.operation.name for entry in folded.data] == [native_name] * 3 + [
+        "measure"
+    ]
+    assert all(
+        backend.target.instruction_supported(
+            operation_name=entry.operation.name,
+            qargs=(0,),
+            parameters=entry.operation.params,
+        )
+        for entry in folded.data[:-1]
+    )
+    expected = Operator(circuit.remove_final_measurements(inplace=False))
+    actual = Operator(folded.remove_final_measurements(inplace=False))
+    assert actual.data == pytest.approx(expected.data, abs=1e-14)
+
+
+@pytest.mark.parametrize("angle_fraction", [0.5, 1.0])
+def test_zne_folds_a_named_rx_using_its_registered_inverse(angle_fraction):
+    from math import pi
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import RXGate
+    from qiskit.quantum_info import Operator
+    from qiskit.transpiler import Target
+
+    from qbalance.transpile._target_operations import make_target_alias_gate
+
+    angle = pi * angle_fraction
+    target = Target(num_qubits=1)
+    target.add_instruction(RXGate(angle), {(0,): None}, name="forward_pulse")
+    target.add_instruction(RXGate(-angle), {(0,): None}, name="inverse_pulse")
+    target.add_instruction(Measure(), {(0,): None})
+    circuit = QuantumCircuit(1, 1, global_phase=0.3)
+    circuit.append(make_target_alias_gate("forward_pulse", RXGate(angle)), [0])
+    circuit.measure(0, 0)
+
+    folded = zne.fold_global_for_backend(circuit, _simulator_for_target(target), 3)
+
+    assert [entry.operation.name for entry in folded.data] == [
+        "forward_pulse",
+        "inverse_pulse",
+        "forward_pulse",
+        "measure",
+    ]
+    assert [entry.operation.params for entry in folded.data[:-1]] == [
+        [angle],
+        [-angle],
+        [angle],
+    ]
+    expected = Operator(circuit.remove_final_measurements(inplace=False))
+    actual = Operator(folded.remove_final_measurements(inplace=False))
+    assert actual.data == pytest.approx(expected.data, abs=1e-14)
+
+
+@pytest.mark.parametrize("canonical_x", [False, True])
+def test_zne_reuses_the_same_registered_x_pulse_for_its_inverse(canonical_x):
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import XGate
+    from qiskit.quantum_info import Operator
+    from qiskit.transpiler import InstructionProperties, Target
+
+    from qbalance.transpile._target_operations import make_target_alias_gate
+
+    target = Target(num_qubits=2)
+    target.add_instruction(
+        XGate(), {(1,): InstructionProperties(error=0.02)}, name="drive_x"
+    )
+    if canonical_x:
+        target.add_instruction(XGate(), {(1,): InstructionProperties(error=0.15)})
+    target.add_instruction(Measure(), {(1,): None})
+    circuit = QuantumCircuit(2, 1, global_phase=0.3)
+    circuit.append(make_target_alias_gate("drive_x", XGate()), [1])
+    circuit.measure(1, 0)
+
+    folded = zne.fold_global_for_backend(circuit, _simulator_for_target(target), 3)
+
+    assert [entry.operation.name for entry in folded.data] == ["drive_x"] * 3 + [
+        "measure"
+    ]
+    assert all(folded.find_bit(entry.qubits[0]).index == 1 for entry in folded.data)
+    expected = Operator(circuit.remove_final_measurements(inplace=False))
+    actual = Operator(folded.remove_final_measurements(inplace=False))
+    assert actual.data == pytest.approx(expected.data, abs=1e-14)
+
+
+def test_zne_preserves_native_aliases_while_translating_other_inverses():
+    from math import pi
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure, Parameter
+    from qiskit.circuit.library import CZGate, RXGate, RZGate, SXGate
+    from qiskit.quantum_info import Operator
+    from qiskit.transpiler import Target
+
+    target = Target(num_qubits=2)
+    target.add_instruction(RXGate(pi), {(0,): None}, name="rx_full")
+    target.add_instruction(SXGate(), {(1,): None})
+    target.add_instruction(RZGate(Parameter("theta")), {(1,): None})
+    target.add_instruction(CZGate(), {(0, 1): None, (1, 0): None})
+    target.add_instruction(Measure(), {(0,): None, (1,): None})
+    circuit = QuantumCircuit(2, 2)
+    circuit.rx(pi, 0)
+    circuit.sx(1)
+    circuit.measure(range(2), range(2))
+
+    folded = zne.fold_global_for_backend(circuit, _simulator_for_target(target), 3)
+
+    assert folded.count_ops()["rx_full"] == 3
+    assert "sxdg" not in folded.count_ops()
+    for entry in folded.data:
+        qubits = tuple(folded.find_bit(bit).index for bit in entry.qubits)
+        assert target.instruction_supported(
+            operation_name=entry.operation.name,
+            qargs=qubits,
+            parameters=entry.operation.params,
+        )
+    expected = Operator(circuit.remove_final_measurements(inplace=False))
+    actual = Operator(folded.remove_final_measurements(inplace=False))
+    assert actual.data == pytest.approx(expected.data, abs=1e-14)
+
+
+def test_zne_does_not_submit_unsupported_rotations_to_a_fixed_target(monkeypatch):
+    from math import pi
+
+    from qiskit import QuantumCircuit
+
+    from qbalance.execution.ensemble import run_ensemble
+
+    backend = _fixed_rx_simulator(pi / 2, "rx")
+    execute = backend.run
+    submitted = []
+
+    def run(circuit, **kwargs):
+        submitted.append(circuit)
+        return execute(circuit, **kwargs)
+
+    monkeypatch.setattr(backend, "run", run)
+    circuit = QuantumCircuit(1, 1)
+    circuit.rx(pi / 2, 0)
+    circuit.rx(pi / 2, 0)
+    circuit.measure(0, 0)
+
+    result = run_ensemble(
+        backend, [circuit], {}, shots=8, seed=1, zne_factors=(1.0, 3.0)
+    )
+
+    assert submitted == [circuit]
+    assert result.counts == {"1": 8}
+    assert result.zne_probs is None
+    assert "unsupported 'rx' on (0,)" in result.zne_error
 
 
 def test_fake_ibm_backends_resolve_from_lowercase_device_names():
@@ -703,6 +974,35 @@ def test_mitigate_twirled_counts_corrects_each_instance_before_untwirling(
         mthree_mod.mitigate_twirled_counts(backend, [{"0": 0}], [{}], [0])
 
 
+def test_mitigate_twirled_counts_preserves_mass_after_quasi_cancellation(
+    monkeypatch,
+):
+    _install_fake_mthree(monkeypatch, [])
+    small = 1e-17
+    corrections = iter(
+        [
+            {"0": 0.5, "1": 0.5},
+            {"0": small, "1": 1.0},
+            {"0": -0.5, "1": 1.5},
+        ]
+    )
+    monkeypatch.setattr(
+        sys.modules["mthree"].M3Mitigation,
+        "apply_correction",
+        lambda *_: next(corrections),
+    )
+
+    probs = mthree_mod.mitigate_twirled_counts(
+        object(),
+        [{"0": 1}, {"0": 1}, {"0": 1}],
+        [{}, {}, {}],
+        measured_qubits=[0],
+    )
+
+    assert probs["0"] == pytest.approx(small / 3, rel=1e-15, abs=0.0)
+    assert probs["1"] == 1.0
+
+
 def test_mitigate_twirled_counts_recovers_asymmetric_readout():
     """End to end: twirled instances with 20% 1->0 readout error, true 50/50."""
     pytest.importorskip("mthree")
@@ -859,6 +1159,85 @@ def test_parity_expectation_uses_finite_ratio_when_weight_sum_overflows(
     weights, expected
 ):
     assert zne.parity_expectation_value(weights) == expected
+
+
+@pytest.mark.parametrize(
+    "weights, expected",
+    [
+        ({"0": 2**53 + 1, "1": 2**53}, 1 / (2**54 + 1)),
+        ({"0": 2**53 + 1, "1": float(2**53)}, 1 / (2**54 + 1)),
+        ({"0": 10**400, "1": 3 * 10**400}, -0.5),
+    ],
+)
+def test_parity_expectation_preserves_large_integer_weights(weights, expected):
+    assert zne.parity_expectation_value(weights) == expected
+
+
+@pytest.mark.parametrize(("rare", "common", "sign"), [("1", "0", 1), ("0", "1", -1)])
+def test_zne_preserves_a_rare_parity_class_near_the_physical_boundary(
+    rare, common, sign
+):
+    counts = {common: 2**54 - 1, rare: 1}
+
+    extrapolated = zne.zne_extrapolate_counts([1.0], [counts], degree=0)
+
+    assert extrapolated[rare] == 2.0**-54
+    assert zne.parity_expectation_value(extrapolated) == sign * (1.0 - 2.0**-53)
+
+
+@pytest.mark.parametrize(("rare", "common"), [("1 1", "1 0"), ("1 0", "1 1")])
+@pytest.mark.parametrize("degree", [0, 1])
+def test_zne_preserves_constant_parity_mass_smaller_than_float_epsilon(
+    rare, common, degree
+):
+    total = 2**60
+    counts = {common: total - 1, rare: 1}
+
+    extrapolated = zne.zne_extrapolate_counts(
+        [1.0, 3.0], [counts, counts], degree=degree, clbits=[0]
+    )
+
+    assert extrapolated == {common: 1.0, rare: 1 / total}
+
+
+@pytest.mark.parametrize(("rare", "common"), [("1 1", "1 0"), ("1 0", "1 1")])
+def test_zne_extrapolates_varying_parity_masses_smaller_than_float_epsilon(
+    rare, common
+):
+    total = 2**60
+
+    extrapolated = zne.zne_extrapolate_counts(
+        [1.0, 3.0],
+        [{common: total - 2, rare: 2}, {common: total - 4, rare: 4}],
+        clbits=[0],
+    )
+
+    assert extrapolated == {
+        common: 1.0,
+        rare: pytest.approx(1 / total, rel=1e-12, abs=0),
+    }
+
+
+@pytest.mark.parametrize("key", ["", " ", "oops", "01a", "0x1", "01\t", 1])
+@pytest.mark.parametrize("clbits", [None, [0]])
+def test_parity_and_zne_reject_malformed_bitstrings(key, clbits):
+    counts = {key: 1}
+
+    with pytest.raises(ValueError, match="keys must"):
+        zne.parity_expectation_value(counts, clbits=clbits)
+    with pytest.raises(ValueError, match="keys must"):
+        zne.zne_extrapolate_counts([1.0], [counts], degree=0, clbits=clbits)
+
+
+@pytest.mark.parametrize("unit", ["ns", "ms"])
+def test_parity_and_zne_reject_numpy_durations_as_weights(unit):
+    import numpy as np
+
+    counts = {"0": np.timedelta64(2, unit)}
+    with pytest.raises(ValueError, match="weights must be finite"):
+        zne.parity_expectation_value(counts)
+    with pytest.raises(ValueError, match="counts values must be non-negative integers"):
+        zne.zne_extrapolate_counts([1.0], [counts], degree=0)
 
 
 @pytest.mark.parametrize("value", [float("inf"), float("nan")])

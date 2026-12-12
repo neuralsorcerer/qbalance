@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 import json
+import os
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Sequence
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Sequence
 
 from qbalance.backends import resolve_backend
 from qbalance.cutting.addon_cutting import (
@@ -17,7 +19,13 @@ from qbalance.cutting.addon_cutting import (
     evaluate_cutting_experiment,
     prepare_cutting_experiment,
 )
-from qbalance.dataset import check_dataset_output_file, load_dataset
+from qbalance.dataset import (
+    DATASET_INDEX,
+    _directory_identity,
+    _verify_directory_identity,
+    check_dataset_output_file,
+    load_dataset,
+)
 from qbalance.errors import error_message
 from qbalance.execution.ensemble import run_ensemble
 from qbalance.logging import get_logger
@@ -25,6 +33,7 @@ from qbalance.mitigation.zne import parity_expectation_value
 from qbalance.strategies import StrategySpec, coerce_strategy_specs
 from qbalance.transpile.pipeline import compile_ensemble
 from qbalance.utils import (
+    _directory_replacement_lock,
     atomic_write_bytes,
     strict_json_value,
     validate_flag,
@@ -83,7 +92,8 @@ def run_matrix(
             non-negative integer, ``execute`` or ``profile`` not a boolean,
             ``backend_specs`` or ``strategies`` empty or a single item, a
             strategy invalid, ``out_json`` a directory or a file belonging to
-            the source dataset, or the dataset invalid.
+            the source dataset, or the dataset invalid. Also raised if the
+            dataset changes before publication of an output inside it.
         QBalanceError: If a backend spec cannot be resolved.
     """
     shots = validate_integral("shots", shots, positive=True)
@@ -93,7 +103,11 @@ def run_matrix(
     profile = validate_flag("profile", profile)
     if isinstance(backend_specs, (str, bytes)):
         raise ValueError("backend_specs must be a sequence of backend specs")
-    backend_specs = list(backend_specs)
+    try:
+        backend_iterator = iter(backend_specs)
+    except TypeError as exc:
+        raise ValueError("backend_specs must be a sequence of backend specs") from exc
+    backend_specs = list(backend_iterator)
     if not backend_specs:
         raise ValueError("backend_specs must contain at least one backend spec")
     if not all(isinstance(spec, str) for spec in backend_specs):
@@ -108,8 +122,10 @@ def run_matrix(
             f"out_json {out_json} is a directory; pass the matrix JSON file path"
         )
 
-    ds = load_dataset(dataset_dir)
+    dataset_path = Path(dataset_dir)
+    ds = load_dataset(dataset_path)
     check_dataset_output_file(ds, out_json)
+    source_identity = _directory_identity(dataset_path, DATASET_INDEX)
     circuits = ds.load_circuits()
     n_records = len(ds.records)
     n_circuits = len(circuits)
@@ -176,13 +192,53 @@ def run_matrix(
     # Read back by `qbalance report`, and written at the end of a run that
     # may have taken hours; a truncated file fails the next step outright.
     # Non-finite numbers are written as null, keeping the file strict JSON.
-    atomic_write_bytes(
-        out_json,
-        json.dumps(strict_json_value(payload), indent=2, allow_nan=False).encode(
-            "utf-8"
-        ),
+    output = json.dumps(strict_json_value(payload), indent=2, allow_nan=False).encode(
+        "utf-8"
     )
+    source_root = dataset_path.resolve()
+    output_parent = out_json.parent.resolve()
+    in_source = output_parent == source_root
+    if not in_source:
+        # The filesystem can expose one directory under several spellings.
+        with suppress(FileNotFoundError):
+            in_source = output_parent.samefile(source_root)
+    destination = output_parent / out_json.name if in_source else out_json
+    publication = _matrix_source_write_lock(source_root) if in_source else nullcontext()
+    with publication:
+        # The source may have acquired an artifact at the output path during
+        # the run. Hold its publication lock when writing into that directory.
+        check_dataset_output_file(ds, destination)
+        if in_source and source_identity is not None:
+            _verify_directory_identity(
+                source_root, DATASET_INDEX, source_identity, "Dataset"
+            )
+        atomic_write_bytes(destination, output)
     return out_json
+
+
+@contextmanager
+def _matrix_source_write_lock(source: Path) -> Iterator[None]:
+    """Coordinate with dataset replacements while allowing a read-only parent."""
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(_directory_replacement_lock(source))
+        except PermissionError:
+            if os.name != "posix":
+                raise
+            # Dataset replacement writers also acquire this flock. It only
+            # needs a readable parent, which need not permit lockfile creation.
+            from fcntl import LOCK_EX, LOCK_UN, flock
+
+            fd = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, fd)
+            flock(fd, LOCK_EX)
+            try:
+                yield
+            finally:
+                with suppress(OSError):
+                    flock(fd, LOCK_UN)
+        else:
+            yield
 
 
 def _evaluate_trial(
@@ -241,15 +297,19 @@ def _evaluate_trial(
         return m
     m["counts"] = run.counts
     m["shots"] = int(sum(run.counts.values()))
-    if run.parity_clbits is not None:
-        m["parity_clbits"] = list(run.parity_clbits)
-    try:
-        m["raw_parity_expval"] = parity_expectation_value(
-            run.counts, clbits=run.parity_clbits
-        )
-    except (TypeError, ValueError, OverflowError) as e:
-        m["exec_error"] = error_message(e)
-        return m
+    if run.parity_error is not None:
+        m["parity_error"] = run.parity_error
+        m["raw_parity_expval"] = None
+    else:
+        if run.parity_clbits is not None:
+            m["parity_clbits"] = list(run.parity_clbits)
+        try:
+            m["raw_parity_expval"] = parity_expectation_value(
+                run.counts, clbits=run.parity_clbits
+            )
+        except (TypeError, ValueError, OverflowError) as e:
+            m["exec_error"] = error_message(e)
+            return m
 
     # A failed mitigation keeps the unmitigated counts and is reported as
     # mthree_error or zne_error, not as a failed execution.
@@ -265,8 +325,10 @@ def _evaluate_trial(
             m[error_key] = error
         elif probabilities is not None:
             try:
-                parity = parity_expectation_value(
-                    probabilities, clbits=run.parity_clbits
+                parity = (
+                    parity_expectation_value(probabilities, clbits=run.parity_clbits)
+                    if run.parity_error is None
+                    else None
                 )
             except (TypeError, ValueError, OverflowError) as e:
                 m[error_key] = error_message(e)

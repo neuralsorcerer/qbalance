@@ -6,25 +6,29 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from fractions import Fraction
-from math import fsum, isfinite
+from math import ceil, fsum, gcd, lcm, pi, prod
+from numbers import Integral
 from typing import Any, Dict, Mapping, Sequence
 
 import numpy as np
 
-from qbalance.logging import get_logger
+from qbalance.errors import QBalanceError
 from qbalance.utils import (
     SCHEDULING_DIRECTIVES,
+    _classical_store_operation,
+    _is_inactive_control_flow,
     _is_operation,
-    _is_zero_trip_loop,
+    _replace_control_flow_blocks,
+    bit_index,
     executed_operation_count,
+    finite_float_or_none,
     instruction_parts,
     is_terminal_measurement,
     shares_bit,
     validate_integral,
 )
-
-log = get_logger(__name__)
 
 # Scheduling directives: they neither change the state nor read a classical bit,
 # so they never disqualify a trailing measurement block.
@@ -38,6 +42,32 @@ _NON_TERMINAL_MEASUREMENT_ERROR = (
 
 
 _InstructionParts = tuple[Any, tuple[Any, ...], tuple[Any, ...]]
+
+
+def _drop_inactive_control_flow(circuit: Any) -> Any:
+    """Remove instructions with no executable block before computing an inverse."""
+    entries = []
+    changed = False
+    for entry in circuit.data:
+        operation, _, _ = instruction_parts(entry)
+        if _is_inactive_control_flow(operation):
+            changed = True
+            continue
+        blocks = getattr(operation, "blocks", None)
+        if blocks:
+            live = [_drop_inactive_control_flow(block) for block in blocks]
+            if any(new is not old for new, old in zip(live, blocks, strict=True)):
+                entry = entry.replace(
+                    operation=_replace_control_flow_blocks(operation, live)
+                )
+                changed = True
+        entries.append(entry)
+    if not changed:
+        return circuit
+    active = circuit.copy_empty_like()
+    for entry in entries:
+        active.append(entry)
+    return active
 
 
 def _split_terminal_suffix(
@@ -71,7 +101,9 @@ def _split_terminal_suffix(
     from qiskit.circuit.exceptions import CircuitError
     from qiskit.circuit.library import Initialize
 
-    data = [instruction_parts(entry) for entry in list(getattr(circuit, "data", []))]
+    data = [
+        instruction_parts(entry) for entry in _drop_inactive_control_flow(circuit).data
+    ]
     unitary = copy_empty_like()
     leading_indices: set[int] = set()
     unitary_indices: list[int] = []
@@ -81,9 +113,7 @@ def _split_terminal_suffix(
     touched_qubits: list[Any] = []
     for index, (inst, qargs, cargs) in enumerate(data):
         name = getattr(inst, "name", "")
-        if _is_zero_trip_loop(inst):
-            continue
-        if name == "store":
+        if name == "store" or _classical_store_operation(inst) is not None:
             terminal.append((inst, qargs, cargs))
             continue
         is_initialize = isinstance(inst, Initialize)
@@ -124,15 +154,27 @@ def _split_terminal_suffix(
     return leading, unitary, terminal
 
 
-def _validated_scale(scale: Any) -> float:
-    """Return ``scale`` as a float after checking it is a finite value >= 1."""
+def _finite_scale_or_none(scale: Any) -> float | int | None:
+    """Convert an unmasked real scale, excluding Booleans."""
+    if (
+        isinstance(scale, np.ndarray)
+        and scale.ndim == 0
+        and scale.dtype.kind in "biuO"
+        and not np.ma.is_masked(scale)
+    ):
+        scale = scale.item()
     if isinstance(scale, (bool, np.bool_)):
-        raise ValueError("scale must be a finite real value >= 1.0")
-    try:
-        scale_f = float(scale)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError("scale must be a finite real value >= 1.0") from exc
-    if not np.isfinite(scale_f) or scale_f < 1.0:
+        return None
+    value = finite_float_or_none(scale)
+    if value is not None and isinstance(scale, Integral):
+        return int(scale)
+    return value
+
+
+def _validated_scale(scale: Any) -> float | int:
+    """Validate a finite real scale >= 1 while preserving integers."""
+    scale_f = _finite_scale_or_none(scale)
+    if scale_f is None or scale_f < 1.0:
         raise ValueError("scale must be a finite real value >= 1.0")
     return scale_f
 
@@ -156,38 +198,187 @@ def realized_fold_factor(scale: float) -> int:
     Raises:
         ValueError: If ``scale`` is not a finite real value ``>= 1.0``.
     """
-    scale_f = _validated_scale(scale)
-    if scale_f == 1.0:
-        return 1
-    k = int(np.ceil(scale_f))
+    k = ceil(_validated_scale(scale))
     if k % 2 == 0:
         k += 1
     return k
 
 
-def _intercept_weights(factors: np.ndarray, degree: int) -> np.ndarray:
+def _near_interpolation_weights(
+    repeats: Mapping[float, int], extra_scales: int
+) -> dict[float, Fraction]:
+    """Per-observation weights with at most two scales beyond interpolation."""
+    nodes = {factor: Fraction(factor) for factor in repeats}
+    barycentric = {
+        factor: 1
+        / prod(
+            (node - other for other in nodes.values() if other != node),
+            start=Fraction(1),
+        )
+        for factor, node in nodes.items()
+    }
+    product_at_zero = prod((-node for node in nodes.values()), start=Fraction(1))
+
+    correction = dict.fromkeys(nodes, Fraction())
+    if extra_scales:
+        # Subtract the projection onto the nullspace of the intercept
+        # constraints to minimize the sum of squared observation weights.
+        # This nullspace consists of the barycentric vector times a constant
+        # (one extra scale) or a linear polynomial (two extra scales).
+        # After factoring out that vector and the common product at zero,
+        # the projection is a fit to 1/node with this multiplicity metric.
+        metric = {
+            factor: value**2 / repeats[factor] for factor, value in barycentric.items()
+        }
+        total = sum(metric.values(), Fraction())
+        inverse_moment = sum(
+            (weight / nodes[factor] for factor, weight in metric.items()), Fraction()
+        )
+        mean_inverse = inverse_moment / total
+        correction = dict.fromkeys(nodes, mean_inverse)
+        if extra_scales == 2:
+            mean_node = (
+                sum(
+                    (weight * nodes[factor] for factor, weight in metric.items()),
+                    Fraction(),
+                )
+                / total
+            )
+            second_moment = sum(
+                (weight * nodes[factor] ** 2 for factor, weight in metric.items()),
+                Fraction(),
+            )
+            # The product of each node and its reciprocal is exactly one.
+            covariance = total - mean_node * inverse_moment
+            variance = second_moment - total * mean_node**2
+            slope = covariance / variance
+            correction = {
+                factor: mean_inverse + slope * (node - mean_node)
+                for factor, node in nodes.items()
+            }
+
+    return {
+        factor: product_at_zero
+        * barycentric[factor]
+        * (correction[factor] - 1 / node)
+        / repeats[factor]
+        for factor, node in nodes.items()
+    }
+
+
+def _orthogonal_values(
+    points: Sequence[int], measure: Sequence[int], degree: int
+) -> tuple[list[int], list[int], int]:
+    """Return the last two polynomial value vectors and the previous squared norm.
+
+    The measure covers the sampled points. A trailing evaluation point joins
+    the recurrence without contributing to its inner products.
+    """
+    coordinate_measure = [point * mass for point, mass in zip(points, measure)]
+    previous = [0] * len(points)
+    values = [1] * len(points)
+    previous_norm = 1
+
+    for _ in range(degree):
+        squares = [value**2 for value in values]
+        norm = sum(mass * square for mass, square in zip(measure, squares))
+        center = Fraction(
+            sum(mass * square for mass, square in zip(coordinate_measure, squares)),
+            norm,
+        )
+        projection = Fraction(
+            sum(
+                mass * value * prior
+                for mass, value, prior in zip(coordinate_measure, values, previous)
+            ),
+            previous_norm,
+        )
+        # Multiplying by x only requires removing its projections onto the
+        # current and previous polynomials. Clear their denominators and
+        # remove the vector's common factor to keep its integers small.
+        denominator = lcm(center.denominator, projection.denominator)
+        current_coefficient = center.numerator * (denominator // center.denominator)
+        previous_coefficient = projection.numerator * (
+            denominator // projection.denominator
+        )
+        next_values = [
+            (point * denominator - current_coefficient) * value
+            - previous_coefficient * prior
+            for point, value, prior in zip(points, values, previous)
+        ]
+        common_factor = gcd(*next_values)
+        previous, values = values, [value // common_factor for value in next_values]
+        previous_norm = norm
+    return previous, values, previous_norm
+
+
+def _centered_intercept_weights(
+    points: Sequence[int], origin: int, counts: Sequence[int], degree: int
+) -> list[Fraction]:
+    """Evaluate the least-squares kernel at physical zero on a centered grid."""
+    previous, values, previous_norm = _orthogonal_values(
+        [*points, -origin], counts, degree
+    )
+    norm = sum(count * value**2 for count, value in zip(counts, values))
+    cross = sum(
+        point * count * value * prior
+        for point, count, value, prior in zip(points, counts, values, previous)
+    )
+
+    # In the Christoffel–Darboux formula the final recurrence's center
+    # cancels. The last two polynomials evaluated at zero suffice.
+    at_zero = values[-1]
+    previous_at_zero = previous[-1]
+    return [
+        Fraction(
+            (point + origin) * previous_norm * value * at_zero
+            + cross * (value * previous_at_zero - prior * at_zero),
+            (point + origin) * previous_norm * norm,
+        )
+        for point, value, prior in zip(points, values, previous)
+    ]
+
+
+def _intercept_weights(factors: Sequence[float], degree: int) -> list[Fraction]:
     """Weights mapping measured values to the fitted polynomial at zero."""
     if degree == 0:
-        return np.full(len(factors), 1 / len(factors))
-    low = float(factors.min())
-    span = float(factors.max()) - low
-    # Raw powers of even modest noise factors can differ by many orders of
-    # magnitude. Use a Chebyshev basis on [-1, 1] for the same polynomial fit.
-    scaled = 2 * ((factors - low) / span) - 1
-    design = np.polynomial.chebyshev.chebvander(scaled, degree)
-    try:
-        with np.errstate(over="raise", invalid="raise"):
-            at_zero = np.polynomial.chebyshev.chebvander(
-                [-1 - 2 * (low / span)], degree
-            )[0]
-    except FloatingPointError as exc:
-        raise ValueError("noise factors exceed the numerical range of the fit") from exc
-    weights, _, rank, _ = np.linalg.lstsq(design.T, at_zero, rcond=None)
-    if rank < degree + 1 or not np.all(np.isfinite(weights)):
-        raise ValueError(
-            "noise factors are too ill-conditioned for the requested degree"
-        )
-    return weights
+        return [Fraction(1, len(factors))] * len(factors)
+
+    repeats = Counter(factors)
+    extra_scales = len(repeats) - degree - 1
+    if extra_scales <= 2:
+        weights_by_scale = _near_interpolation_weights(repeats, extra_scales)
+        return [weights_by_scale[factor] for factor in factors]
+
+    exact_scales = [Fraction(factor) for factor in repeats]
+    scale_denominator = lcm(*(scale.denominator for scale in exact_scales))
+    scales = [
+        scale.numerator * (scale_denominator // scale.denominator)
+        for scale in exact_scales
+    ]
+    # A common change of units leaves the intercept at zero unchanged.
+    common_scale = gcd(*scales)
+    if common_scale > 1:
+        scales = [scale // common_scale for scale in scales]
+    origin = min(scales)
+    points = [scale - origin for scale in scales]
+    counts = list(repeats.values())
+
+    if origin.bit_length() > 2 * max(points).bit_length():
+        # When the offset dominates the span, keep it in the single
+        # evaluation at zero so the weighted inner products stay small.
+        weights = _centered_intercept_weights(points, origin, counts, degree)
+    else:
+        # For any f of degree at most d, (f(x) - f(0)) / x has degree below d.
+        # Orthogonality under m_i * x_i makes the normalized values reproduce
+        # f(0) while lying in the fitted polynomial space.
+        measure = [scale * count for scale, count in zip(scales, counts)]
+        _, values, _ = _orthogonal_values(points, measure, degree)
+        normalizer = sum(count * value for count, value in zip(counts, values))
+        weights = [Fraction(value, normalizer) for value in values]
+
+    weights_by_scale = dict(zip(repeats, weights))
+    return [weights_by_scale[factor] for factor in factors]
 
 
 def zne_sampling_overhead(factors: Sequence[float], degree: int = 1) -> float:
@@ -218,52 +409,102 @@ def zne_sampling_overhead(factors: Sequence[float], degree: int = 1) -> float:
 
     Raises:
         ValueError: If a factor is invalid or the realized factors are too few
-            for ``degree``.
+            for ``degree``, or if the shot multiplier exceeds floating-point range.
     """
-    realized = np.asarray([realized_fold_factor(f) for f in factors], dtype=float)
+    realized = [realized_fold_factor(f) for f in factors]
     degree = validate_integral("degree", degree, non_negative=True)
-    if np.unique(realized).size < degree + 1:
+    if len(set(realized)) < degree + 1:
         raise ValueError("not enough distinct realized factors for the degree")
     intercept_weights = _intercept_weights(realized, degree)
-    unfolded = realized == 1.0
-    runs = 1 + int(np.count_nonzero(~unfolded))
+    unfolded_weight = sum(
+        w for factor, w in zip(realized, intercept_weights) if factor == 1
+    )
+    folded_weights = [
+        w for factor, w in zip(realized, intercept_weights) if factor != 1
+    ]
     try:
-        with np.errstate(over="raise", invalid="raise"):
-            variance = np.sum(intercept_weights[unfolded]) ** 2 + np.sum(
-                intercept_weights[~unfolded] ** 2
-            )
-            return float(runs * variance)
-    except FloatingPointError as exc:
+        variance = unfolded_weight**2 + sum(w**2 for w in folded_weights)
+        return float((1 + len(folded_weights)) * variance)
+    except OverflowError as exc:
         raise ValueError("ZNE sampling overhead exceeds the numerical range") from exc
 
 
-def _inverse_fold_segment(circuit: Any) -> Any:
+def _target_inverse_source(operation: Any, qubits: tuple[int, ...], target: Any) -> Any:
+    """Unwrap an exact target alias when inverting its native operation."""
+    name = operation.name
+    if name not in target.operation_names:
+        return operation
+
+    from qbalance.transpile._target_operations import target_alias_source
+    from qbalance.transpile.noise_aware_layout import _gate_registration_supported
+
+    source = target_alias_source(operation, name, target.operation_from_name(name))
+    if source is not None and _gate_registration_supported(
+        target, name, source, qubits
+    ):
+        return source
+    return operation
+
+
+def _inverse_fold_segment(
+    circuit: Any, target: Any = None, physical: tuple[int, ...] | None = None
+) -> Any:
     """Invert a folding segment, preserving reversible static loops."""
     copy_empty_like = getattr(circuit, "copy_empty_like", None)
     if not callable(copy_empty_like):
         return circuit.inverse()
 
-    from qiskit.circuit import ForLoopOp
+    from qiskit.circuit import ForLoopOp, Gate
+    from qiskit.circuit.library import CXGate, RXGate, SwapGate, XGate
 
     data = [instruction_parts(entry) for entry in circuit.data]
-    if not any(isinstance(operation, ForLoopOp) for operation, _, _ in data):
+    named_sources: dict[int, Gate] = {}
+    if target is not None:
+        if physical is None:
+            physical = tuple(range(circuit.num_qubits))
+        for index, (operation, qubits, _) in enumerate(data):
+            if type(operation) is not Gate:
+                continue
+            physical_qubits = tuple(physical[bit_index(circuit, bit)] for bit in qubits)
+            native = _target_inverse_source(operation, physical_qubits, target)
+            if native is not operation:
+                named_sources[index] = native
+    if not named_sources and not any(
+        isinstance(operation, ForLoopOp) for operation, _, _ in data
+    ):
         return circuit.inverse()
 
     inverse = copy_empty_like()
     inverse.global_phase = -circuit.global_phase
-    for operation, qubits, clbits in reversed(data):
+    for index in range(len(data) - 1, -1, -1):
+        operation, qubits, clbits = data[index]
         if isinstance(operation, ForLoopOp):
             indices, parameter, body = operation.params
             if not indices:
                 continue
             # Iterations can apply different unitaries through a loop
             # parameter. U† reverses both the iterations and each body.
+            body_physical = (
+                tuple(physical[bit_index(circuit, bit)] for bit in qubits)
+                if physical is not None
+                else None
+            )
             inverse_operation = ForLoopOp(
                 indices[::-1],
                 parameter,
-                _inverse_fold_segment(body),
+                _inverse_fold_segment(body, target, body_physical),
                 label=operation.label,
             )
+        elif (native := named_sources.get(index)) is not None:
+            if native.base_class in (XGate, SwapGate, CXGate):
+                # These gates are self-inverse, so reuse the target's named operation.
+                inverse_operation = operation
+            else:
+                inverse_operation = native.inverse()
+                if native.base_class is RXGate:
+                    inverse_operation.label = (
+                        operation.label if operation.label is not None else native.label
+                    )
         else:
             inverse_operation = operation.inverse()
         inverse.append(inverse_operation, qubits, clbits)
@@ -300,6 +541,10 @@ def fold_global(circuit: Any, scale: float) -> Any:
         CircuitError: If the part to fold cannot be inverted (a reset after
             other operations on its qubit, say).
     """
+    return _fold_global(circuit, scale)
+
+
+def _fold_global(circuit: Any, scale: float, *, target: Any = None) -> Any:
     k = realized_fold_factor(scale)
     if k == 1:
         return circuit
@@ -310,7 +555,7 @@ def fold_global(circuit: Any, scale: float) -> Any:
         base, _is_foldable_instruction
     ):
         raise ValueError("Global folding found no foldable quantum operations.")
-    inv = _inverse_fold_segment(base)
+    inv = _inverse_fold_segment(base, target)
     if callable(copy_empty_like):
         # Build on one set of classical declarations. Composing circuit
         # copies would try to declare the same standalone variable again.
@@ -330,8 +575,56 @@ def fold_global(circuit: Any, scale: float) -> Any:
     for inst, qargs, cargs in terminal_suffix:
         out.append(inst, qargs, cargs)
 
-    out.name = f"{getattr(circuit,'name','circuit')}_fold{k}"
+    out.name = f"{getattr(circuit, 'name', 'circuit')}_fold{k}"
     return out
+
+
+def _rebase_rx_rotations(circuit: Any, target: Any, names: list[str]) -> Any:
+    """Keep exact RX registrations and replace unsupported π inverses."""
+    from qiskit.circuit.library import RXGate
+
+    from qbalance.transpile.suppression import _native_pulse
+
+    def rewrite(block: Any, physical: tuple[int, ...]) -> Any:
+        instructions = []
+        phase = 0.0
+        changed = False
+        for entry in block.data:
+            operation, qargs, _ = instruction_parts(entry)
+            qubits = tuple(physical[bit_index(block, bit)] for bit in qargs)
+            if isinstance(operation, RXGate):
+                native = _native_pulse(target, operation, qubits, names)
+                if native is None and operation.params[0] in (pi, -pi):
+                    reversed_rotation = operation.inverse()
+                    reversed_rotation.label = operation.label
+                    native = _native_pulse(target, reversed_rotation, qubits, names)
+                    # RX(π) and RX(-π) differ by a phase of π. One native
+                    # rotation preserves the folded segment's operation count.
+                    if native is not None:
+                        phase += pi
+                if native is not None and native is not operation:
+                    entry = entry.replace(operation=native)
+                    changed = True
+            blocks = getattr(operation, "blocks", None)
+            if blocks:
+                children = [rewrite(child, qubits) for child in blocks]
+                if any(
+                    new is not old for new, old in zip(children, blocks, strict=True)
+                ):
+                    entry = entry.replace(
+                        operation=_replace_control_flow_blocks(operation, children)
+                    )
+                    changed = True
+            instructions.append(entry)
+        if not changed:
+            return block
+        rebased = block.copy_empty_like()
+        rebased.global_phase += phase
+        for entry in instructions:
+            rebased.append(entry)
+        return rebased
+
+    return rewrite(circuit, tuple(range(circuit.num_qubits)))
 
 
 def _rebase_to_backend(circuit: Any, backend: Any) -> Any:
@@ -351,11 +644,12 @@ def _rebase_to_backend(circuit: Any, backend: Any) -> Any:
     with ancillas.  Its gates are translated in place instead, which keeps
     every qubit and classical bit, and so the count keys, where they are.
 
-    Returns the circuit unchanged when the backend cannot be described to the
-    preset pass manager, or when the translation fails.
+    A concrete target also verifies each folded gate's physical wires and
+    parameters. Returns the circuit unchanged when no concrete target is known.
     """
     try:
         from qiskit.providers import BackendV2
+        from qiskit.transpiler import PassManager, Target
         from qiskit.transpiler.preset_passmanagers import (
             generate_preset_pass_manager,
             generate_translation_passmanager,
@@ -364,35 +658,78 @@ def _rebase_to_backend(circuit: Any, backend: Any) -> Any:
     except Exception:  # pragma: no cover - qiskit always provides these
         return circuit
 
-    if not isinstance(backend, BackendV2):
+    target = getattr(backend, "target", None)
+    num_qubits = getattr(circuit, "num_qubits", None)
+    if (
+        not isinstance(target, Target)
+        or not target.operation_names
+        or not isinstance(num_qubits, int)
+    ):
         return circuit
 
-    num_qubits = getattr(circuit, "num_qubits", None)
-    if not isinstance(num_qubits, int):
+    from qbalance.transpile.noise_aware_layout import _registered_gate_names
+    from qbalance.transpile.suppression import (
+        _first_unsupported_gate,
+        _target_alias_passes,
+    )
+
+    aliases = _registered_gate_names(target)
+    rx_names = aliases.get("rx", [])
+    has_rx_alias = any(name != "rx" for name in rx_names)
+    unsupported = _first_unsupported_gate(circuit, target, aliases)
+    if rx_names and (unsupported is not None or has_rx_alias):
+        circuit = _rebase_rx_rotations(circuit, target, rx_names)
+        unsupported = _first_unsupported_gate(circuit, target, aliases)
+    if unsupported is None:
         return circuit
 
     try:
-        if num_qubits == getattr(backend, "num_qubits", None):
+        rename, restore = _target_alias_passes(target)
+        if rename:
+            # If naming alone makes every gate executable, avoid redundant
+            # synthesis. Older Qiskit versions lose the parent wire mapping
+            # when translating already-native gates inside control flow.
+            named = PassManager([*rename, *restore]).run(circuit)
+            if _first_unsupported_gate(named, target, aliases) is None:
+                return named
+        if isinstance(backend, BackendV2) and num_qubits == backend.num_qubits:
             pass_manager = generate_preset_pass_manager(
                 optimization_level=0,
                 backend=backend,
                 initial_layout=list(range(num_qubits)),
             )
+            if rename:
+                before_translation = PassManager(rename)
+                if pass_manager.pre_translation is not None:
+                    before_translation += pass_manager.pre_translation
+                pass_manager.pre_translation = before_translation
+                after_scheduling = pass_manager.post_scheduling or PassManager()
+                after_scheduling.append(restore)
+                pass_manager.post_scheduling = after_scheduling
         else:
-            target = backend.target
-            if target is None:
-                return circuit
             # Targets without a fixed width need an explicit basis for
             # high-level synthesis, even when they list their native gates.
             basis = sorted(target.operation_names)
-            pass_manager = generate_unroll_3q(target=target, basis_gates=basis)
+            pass_manager = PassManager(rename)
+            pass_manager += generate_unroll_3q(target=target, basis_gates=basis)
             pass_manager += generate_translation_passmanager(
                 target=target, basis_gates=basis
             )
-        return pass_manager.run(circuit)
-    except Exception as e:
-        log.warning("Could not rebase folded circuit to the backend basis: %s", e)
-        return circuit
+            if restore:
+                pass_manager.append(restore)
+        rebased = pass_manager.run(circuit)
+    except Exception as exc:
+        name, qubits = unsupported
+        raise QBalanceError(
+            f"Could not rebase folded circuit using unsupported {name!r} on {qubits}: {exc}"
+        ) from exc
+    if has_rx_alias:
+        rebased = _rebase_rx_rotations(rebased, target, rx_names)
+    unsupported = _first_unsupported_gate(rebased, target, aliases)
+    if unsupported is not None:
+        name, qubits = unsupported
+        raise QBalanceError(f"Folded circuit uses unsupported {name!r} on {qubits}")
+    return rebased
 
 
 def fold_global_for_backend(circuit: Any, backend: Any, scale: float) -> Any:
@@ -408,8 +745,14 @@ def fold_global_for_backend(circuit: Any, backend: Any, scale: float) -> Any:
 
     Raises:
         ValueError: If ``scale`` is invalid or cannot be realized by folding.
+        QBalanceError: If the folded circuit cannot run on the backend target.
     """
-    folded = fold_global(circuit, scale)
+    from qiskit.transpiler import Target
+
+    target = getattr(backend, "target", None)
+    folded = _fold_global(
+        circuit, scale, target=target if isinstance(target, Target) else None
+    )
     if folded is circuit:
         return circuit
     rebased = _rebase_to_backend(folded, backend)
@@ -426,6 +769,15 @@ def fold_global_for_backend(circuit: Any, backend: Any, scale: float) -> Any:
 def _bit_positions(bitstr: str) -> list[int]:
     """Return positions of binary digits in a Qiskit count key."""
     return [idx for idx, char in enumerate(bitstr) if char in {"0", "1"}]
+
+
+def _validate_bitstring(bitstr: str) -> None:
+    if not isinstance(bitstr, str) or not bitstr:
+        raise ValueError("counts keys must be non-empty bitstrings")
+    if not any(char in {"0", "1"} for char in bitstr):
+        raise ValueError("counts keys must contain at least one binary digit")
+    if any(char not in {"0", "1", " "} for char in bitstr):
+        raise ValueError("counts keys must contain only binary digits and spaces")
 
 
 def _parity(bitstr: str, clbits: Sequence[int] | None = None) -> int:
@@ -450,57 +802,44 @@ def _validated_clbits(clbits: Sequence[int] | None) -> tuple[int, ...] | None:
     return selected
 
 
+def _parity_counts(
+    counts: Mapping[str, int],
+    *,
+    validate: bool,
+    clbits: Sequence[int] | None,
+) -> tuple[int, int]:
+    """Count even and odd shots over the selected classical bits."""
+    if validate and not counts:
+        raise ValueError("counts entries must be non-empty mappings")
+
+    totals = [0, 0]
+    for bitstr, c in counts.items():
+        if validate:
+            try:
+                count = validate_integral("counts value", c, non_negative=True)
+            except ValueError as exc:
+                raise ValueError("counts values must be non-negative integers") from exc
+            _validate_bitstring(bitstr)
+        else:
+            count = int(c)
+
+        totals[_parity(bitstr, clbits)] += count
+
+    even, odd = totals
+    if validate and even + odd <= 0:
+        raise ValueError("each counts entry must contain at least one shot")
+    return even, odd
+
+
 def _counts_to_expval_z(
     counts: Mapping[str, int],
     *,
     validate: bool = False,
     clbits: Sequence[int] | None = None,
 ) -> float:
-    """Return the Z-parity expectation of ``counts``.
-
-    Args:
-        counts: Counts keyed by Qiskit bitstrings.
-        validate (default: False): Check that ``counts`` is non-empty, its
-            values are non-negative integers with a positive total, and its
-            keys hold binary digits (and register-separating spaces) only.
-            Unvalidated, an empty mapping gives 0.
-        clbits: Validated right-indexed classical bits to include, or all bits.
-
-    Raises:
-        ValueError: If ``validate`` is set and a check fails.
-    """
-    if validate and not counts:
-        raise ValueError("counts entries must be non-empty mappings")
-
-    shots = 0
-    s = 0
-    for bitstr, c in counts.items():
-        if validate:
-            if isinstance(c, bool) or not isinstance(c, (int, np.integer)):
-                raise ValueError("counts values must be non-negative integers")
-            if c < 0:
-                raise ValueError("counts values must be non-negative integers")
-        if validate:
-            if not isinstance(bitstr, str) or not bitstr:
-                raise ValueError("counts keys must be non-empty bitstrings")
-            if not _bit_positions(bitstr):
-                raise ValueError("counts keys must contain at least one binary digit")
-            if any(char not in {"0", "1", " "} for char in bitstr):
-                raise ValueError(
-                    "counts keys must contain only binary digits and spaces"
-                )
-
-        parity = _parity(bitstr, clbits)
-        count = int(c)
-        shots += count
-        s += count if parity == 0 else -count
-
-    if validate:
-        if shots <= 0:
-            raise ValueError("each counts entry must contain at least one shot")
-    else:
-        shots = shots or 1
-    return s / shots
+    """Return the Z-parity expectation, with optional count and key validation."""
+    even, odd = _parity_counts(counts, validate=validate, clbits=clbits)
+    return (even - odd) / ((even + odd) or 1)
 
 
 def parity_expectation_value(
@@ -523,25 +862,46 @@ def parity_expectation_value(
 
     Raises:
         ValueError: If a weight is non-finite, the mapping carries no positive
-            total weight, or a selected bit does not fit the keys.
+            total weight, a key is malformed, or a selected bit does not fit
+            the keys.
     """
     clbits = _validated_clbits(clbits)
     weights = []
     signed_weights = []
+    nonzero_parities = set()
+    requires_exact_sum = False
     for bitstr, weight in distribution.items():
-        value = float(weight)
-        if not isfinite(value):
-            raise ValueError("distribution weights must be finite")
+        value = (
+            int(weight)
+            if isinstance(weight, Integral) and not isinstance(weight, np.timedelta64)
+            else finite_float_or_none(weight)
+        )
+        if value is None:
+            raise ValueError("distribution weights must be finite real numbers")
+        if isinstance(value, int):
+            # Converting these counts to floats can lose differences between
+            # the even and odd totals before they are subtracted.
+            requires_exact_sum |= abs(value) > 2**53
+        _validate_bitstring(bitstr)
+        parity = _parity(bitstr, clbits)
+        if value:
+            nonzero_parities.add(parity)
         weights.append(value)
-        signed_weights.append(value if _parity(bitstr, clbits) == 0 else -value)
+        signed_weights.append(value if parity == 0 else -value)
 
     total: float | Fraction
     signed: float | Fraction
-    try:
-        total = fsum(weights)
-        signed = fsum(signed_weights)
-    except OverflowError:
-        # The normalized ratio can be finite even when either sum overflows.
+    if not requires_exact_sum:
+        try:
+            total = fsum(weights)
+            signed = fsum(signed_weights)
+            # Rounding the sums separately can erase a rare parity class
+            # before their ratio has been evaluated.
+            requires_exact_sum = len(nonzero_parities) > 1 and abs(signed) == total
+        except OverflowError:
+            # The ratio can be finite even when either sum overflows.
+            requires_exact_sum = True
+    if requires_exact_sum:
         total = sum(map(Fraction, weights), Fraction())
         signed = sum(map(Fraction, signed_weights), Fraction())
     if not total > 0.0:
@@ -558,6 +918,31 @@ def _pooled_scale_counts(samples: Sequence[Dict[str, int]]) -> Mapping[str, int]
         for outcome, count in counts.items():
             pooled[outcome] = pooled.get(outcome, 0) + int(count)
     return pooled
+
+
+def _extrapolated_parity_masses(
+    factors: Sequence[float],
+    counts_per_factor: Sequence[Dict[str, int]],
+    degree: int,
+    clbits: Sequence[int] | None,
+) -> tuple[float, float]:
+    odd_rates = []
+    for counts in counts_per_factor:
+        even, odd = _parity_counts(counts, validate=True, clbits=clbits)
+        odd_rates.append(Fraction(odd, even + odd))
+
+    # Fitting a class frequency is equivalent to fitting its parity. Keeping
+    # the counts exact until both masses are computed preserves rare outcomes
+    # even when the parity rounds to +1 or -1.
+    if all(rate == odd_rates[0] for rate in odd_rates):
+        odd_mass = odd_rates[0]
+    else:
+        weights = _intercept_weights(factors, degree)
+        odd_mass = sum(
+            (weight * rate for weight, rate in zip(weights, odd_rates)), Fraction()
+        )
+    odd_mass = max(Fraction(0), min(Fraction(1), odd_mass))
+    return float(1 - odd_mass), float(odd_mass)
 
 
 def zne_extrapolate_counts(
@@ -592,57 +977,43 @@ def zne_extrapolate_counts(
     Raises:
         ValueError: If ``degree`` is not a non-negative integer, the lengths
             differ, there are fewer than ``degree + 1`` (distinct) factors,
-            a factor is not finite or is below 1, or a counts mapping fails
-            the checks of :func:`_counts_to_expval_z`.
+            a factor is not finite or is below 1, or a counts mapping has an
+            invalid bitstring or count or contains no shots.
     """
     degree = validate_integral("degree", degree, non_negative=True)
     clbits = _validated_clbits(clbits)
 
+    if isinstance(factors, np.ndarray) and factors.ndim != 1:
+        raise ValueError("factors must be a one-dimensional sequence")
     if len(factors) != len(counts_per_factor):
         raise ValueError("factors and counts_per_factor must have same length")
     if len(factors) < degree + 1:
         raise ValueError("not enough points for requested polynomial degree")
 
-    xs = np.asarray(factors, dtype=float)
-    if xs.ndim != 1:
-        raise ValueError("factors must be a one-dimensional sequence")
-    if not np.all(np.isfinite(xs)):
-        raise ValueError("factors must be finite real numbers")
-    if np.any(xs < 1.0):
-        raise ValueError("factors must be >= 1.0")
-    if degree > 0 and np.unique(xs).size < degree + 1:
+    scales: list[float] = []
+    for factor in factors:
+        scale = _finite_scale_or_none(factor)
+        if scale is None:
+            raise ValueError("factors must be finite real numbers")
+        if scale < 1.0:
+            raise ValueError("factors must be >= 1.0")
+        scales.append(scale)
+    if degree > 0 and len(set(scales)) < degree + 1:
         raise ValueError("factors must contain at least degree + 1 distinct values")
 
-    ys = np.asarray(
-        [
-            _counts_to_expval_z(c, validate=True, clbits=clbits)
-            for c in counts_per_factor
-        ],
-        dtype=float,
+    parity_masses = _extrapolated_parity_masses(
+        scales, counts_per_factor, degree, clbits
     )
 
-    y0 = float(ys[0])
-    if np.any(ys != y0):
-        weights = _intercept_weights(xs, degree)
-        terms = [float(weight) * float(value) for weight, value in zip(weights, ys)]
-        try:
-            y0 = fsum(terms)
-        except OverflowError:
-            # The terms can be finite even when their sum overflows. Clip
-            # before converting the exact sum to the float used for parity.
-            total = sum(map(Fraction, terms), Fraction())
-            y0 = float(max(Fraction(-1), min(Fraction(1), total)))
-
     # Build a pseudo distribution from the least-noisy (factor closest to 1) counts,
-    # then gently adjust parity mass to match y0.
+    # then adjust its parity masses to their fitted values.
     samples_by_scale: dict[float, list[Dict[str, int]]] = {}
-    for factor, counts in zip(xs, counts_per_factor):
-        samples_by_scale.setdefault(float(factor), []).append(counts)
+    for factor, counts in zip(scales, counts_per_factor):
+        samples_by_scale.setdefault(factor, []).append(counts)
     ordered_scales = sorted(samples_by_scale)
     base = _pooled_scale_counts(samples_by_scale[ordered_scales[0]])
     probs = dict.fromkeys(base, 0.0)
-    target_even = max(0.0, min(1.0, (1.0 + y0) / 2.0))
-    for parity, target in enumerate((target_even, 1.0 - target_even)):
+    for parity, target in enumerate(parity_masses):
         if target == 0:
             continue
         weights = {
@@ -664,7 +1035,7 @@ def zne_extrapolate_counts(
             probs[key] = target * (count / mass)
 
     # renormalize against roundoff and degenerate polynomial outputs.
-    s = sum(probs.values()) or 1.0
+    s = fsum(probs.values()) or 1.0
     probs = {k: float(v / s) for k, v in probs.items()}
 
     return probs

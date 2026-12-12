@@ -6,18 +6,14 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 
 from qbalance.errors import OptionalDependencyError
 from qbalance.reports.common import (
-    aggregate,
-    failed_trials,
+    _report_tables,
     load_matrix,
     matrix_results,
-    sort_value,
-    strategy_key,
     write_report,
 )
 
@@ -53,27 +49,9 @@ def _render_html_content(results: List[Dict[str, Any]], matrix_name: str) -> str
             "jinja2 is required (install qbalance[report])"
         ) from e
 
-    grouped: Dict[str, Dict[str, List[Dict[str, Any]]]] = defaultdict(
-        lambda: defaultdict(list)
-    )
-    for r in results:
-        b = r["backend"]
-        sk = strategy_key(r["strategy"])
-        grouped[b][sk].append(r)
-
     model: List[Dict[str, Any]] = []
-    for backend, strat_map in grouped.items():
+    for backend, items in _report_tables(results):
         rows: List[Dict[str, Any]] = []
-        items: List[Tuple[str, Dict[str, float], str]] = []
-        for sk, rs in strat_map.items():
-            agg = aggregate(rs)
-            items.append((sk, agg, f"{failed_trials(rs)}/{len(rs)}"))
-        items.sort(
-            key=lambda t: (
-                sort_value(t[1].get("depth")),
-                sort_value(t[1].get("two_qubit_ops")),
-            )
-        )
         for sk, agg, failed in items:
             rows.append(
                 {

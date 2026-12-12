@@ -42,7 +42,12 @@ from qbalance.reports.common import (
 from qbalance.reports.html import _render_html_content
 from qbalance.reports.markdown import _render_markdown_content, render_markdown
 from qbalance.strategies import StrategySpec, _load_strategy_specs, load_strategy_specs
-from qbalance.utils import linked_path_targets, replacing_directory, strict_json_value
+from qbalance.utils import (
+    _grant_directory_owner_access,
+    linked_path_targets,
+    replacing_directory,
+    strict_json_value,
+)
 from qbalance.workflow.workload import Workload
 
 
@@ -435,7 +440,9 @@ def report_cmd(
     matrix_json: Path = typer.Argument(
         ..., help="Matrix JSON file written by 'qbalance matrix'"
     ),
-    out: Path = typer.Option(..., "--out", "-o", help="Report output directory"),
+    out: Path = typer.Option(
+        ..., "--out", "-o", readable=False, help="Report output directory"
+    ),
     html: bool = typer.Option(
         False, "--html", help="Also emit HTML (requires qbalance\\[report])"
     ),
@@ -524,6 +531,7 @@ def compile_cmd(
     )
     from qiskit.exceptions import QiskitError
 
+    from qbalance._qpy import dump_qpy
     from qbalance.backends import resolve_backend
     from qbalance.transpile.pipeline import compile_ensemble
 
@@ -558,6 +566,7 @@ def compile_cmd(
     ) as staging:
         compiled_dir = staging / "compiled"
         compiled_dir.mkdir()
+        compiled_dir_mode = _grant_directory_owner_access(compiled_dir)
         for qc, rec in zip(circuits, ds.records):
             # A twirled strategy only suppresses noise averaged over its random
             # instances, so every instance is written (in one QPY file, in the
@@ -579,12 +588,14 @@ def compile_cmd(
                     compiled_dir, Path(rec.artifact).stem, used_outputs
                 )
                 with handle:
-                    qpy.dump(instances, handle)
+                    dump_qpy(qpy, instances, handle)
                 meta["artifacts"][rec.name] = f"compiled/{output_name}"
         (staging / "meta.json").write_text(
             json.dumps(strict_json_value(meta), indent=2, allow_nan=False),
             encoding="utf-8",
         )
+        if compiled_dir_mode is not None:
+            compiled_dir.chmod(compiled_dir_mode, follow_symlinks=False)
     console.print(f"[green]Wrote[/green] {escape(str(out))}")
 
 

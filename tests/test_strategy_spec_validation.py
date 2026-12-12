@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 
+import numpy as np
 import pydantic
 import pytest
 
@@ -18,6 +19,80 @@ from qbalance.strategies import StrategySpec, coerce_strategy_specs
 def test_strategy_spec_rejects_invalid_num_twirls(bad):
     with pytest.raises(ValueError, match="num_twirls"):
         StrategySpec(num_twirls=bad)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "optimization_level",
+        "num_twirls",
+        "zne_degree",
+        "max_subcircuit_qubits",
+        "resilience_level",
+        "seed_transpiler",
+        "seed_suppression",
+    ],
+)
+@pytest.mark.parametrize(
+    "bad", [np.array(True), np.array(np.bool_(True), dtype=object)]
+)
+def test_strategy_integer_fields_reject_boolean_scalar_arrays(field, bad):
+    with pytest.raises(ValueError, match=f"{field} must be an integer, not a boolean"):
+        StrategySpec(**{field: bad})
+
+
+@pytest.mark.parametrize(
+    "field", ["optimization_level", "seed_transpiler", "zne_factors"]
+)
+@pytest.mark.parametrize(
+    "bad",
+    [
+        np.timedelta64(3, "ns"),
+        np.datetime64(3, "ns"),
+        np.array(np.timedelta64(3, "ns")),
+        np.array(np.datetime64(3, "ns"), dtype=object),
+        np.complex128(3 + 1j),
+        np.array(np.complex128(3 + 1j), dtype=object),
+        np.ma.array(3, mask=True),
+    ],
+)
+def test_strategy_numeric_fields_reject_invalid_numpy_scalars(field, bad):
+    value = (1.0, bad, 5.0) if field == "zne_factors" else bad
+
+    with pytest.raises(ValueError, match="must be a real numeric scalar"):
+        StrategySpec(**{field: value})
+
+
+def test_strategy_numeric_field_validation_applies_to_unchecked_copies():
+    valid = StrategySpec(
+        seed_transpiler=np.ma.array(np.uint64(2**64 - 1), mask=False),
+        zne=True,
+        zne_factors=("1", np.array(3, dtype=object), np.float64(5)),
+    )
+    assert valid.model_dump()["seed_transpiler"] == 2**64 - 1
+    assert valid.model_dump()["zne_factors"] == (1.0, 3.0, 5.0)
+    assert coerce_strategy_specs([valid]) == [valid]
+
+    invalid = valid.model_copy(
+        update={"zne_factors": (1.0, np.timedelta64(3, "ns"), 5.0)}
+    )
+    with pytest.raises(ValueError, match="must be a real numeric scalar"):
+        coerce_strategy_specs([invalid])
+
+
+@pytest.mark.parametrize("field", ["seed_transpiler", "seed_suppression"])
+@pytest.mark.parametrize("wrap", [np.int64, np.uint64, np.array])
+def test_strategy_seeds_preserve_large_numpy_integers(field, wrap):
+    seed = 2**53 + 1
+
+    assert getattr(StrategySpec(**{field: wrap(seed)}), field) == seed
+
+
+@pytest.mark.parametrize("wrap", [np.uint64, np.array])
+def test_transpiler_seed_accepts_numpy_unsigned_64_bit_limit(wrap):
+    seed = 2**64 - 1
+
+    assert StrategySpec(seed_transpiler=wrap(seed)).seed_transpiler == seed
 
 
 @pytest.mark.parametrize(

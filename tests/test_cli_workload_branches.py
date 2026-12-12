@@ -8,9 +8,13 @@ from __future__ import annotations
 
 import builtins
 import errno
+import json
+import os
 import runpy
+import stat
 import sys
 import types
+from subprocess import run
 
 import numpy as np
 import pytest
@@ -151,6 +155,13 @@ def test_remaining_branch_coverage(monkeypatch, tmp_path):
     ppm.generate_translation_passmanager = lambda **kwargs: _PM(_Circ())
     ppm.generate_unroll_3q = lambda **kwargs: _PM(_Circ())
     monkeypatch.setitem(sys.modules, "qiskit.transpiler.preset_passmanagers", ppm)
+    monkeypatch.setitem(
+        sys.modules,
+        "qbalance.transpile._target_operations",
+        types.SimpleNamespace(
+            ExpandConflictingDefinitions=lambda *args, **kwargs: object()
+        ),
+    )
     conv = types.ModuleType("qiskit.converters")
     conv.circuit_to_dag = lambda c: c
     monkeypatch.setitem(sys.modules, "qiskit.converters", conv)
@@ -935,6 +946,72 @@ def test_a_failed_compile_keeps_the_previous_output(tmp_path, monkeypatch):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["compiled_out", "ds"]
 
 
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0,
+    reason="requires non-root POSIX permissions",
+)
+def test_compile_with_restrictive_umask_preserves_modes_and_previous_output(tmp_path):
+    from qiskit import QuantumCircuit, qpy
+
+    from qbalance.dataset import save_dataset
+
+    circuit = QuantumCircuit(1, name="small")
+    circuit.x(0)
+    too_wide = QuantumCircuit(3, name="too_wide")
+    too_wide.cx(0, 2)
+    dataset = save_dataset(tmp_path / "input", [circuit])
+    invalid = save_dataset(tmp_path / "invalid", [circuit, too_wide])
+    output = tmp_path / "output"
+    output.mkdir()
+    previous = output / "previous.txt"
+    previous.write_bytes(b"previous complete output")
+
+    def compile_dataset(path):
+        return run(
+            [
+                sys.executable,
+                "-W",
+                "error",
+                "-m",
+                "qbalance",
+                "compile",
+                str(path),
+                "--backend",
+                "fake:generic:2",
+                "--out",
+                str(output),
+                "--overwrite",
+            ],
+            umask=0o777,
+            capture_output=True,
+            text=True,
+        )
+
+    result = compile_dataset(invalid.root)
+    assert result.returncode == 1, result.stderr
+    assert "Circuit 'too_wide' could not be compiled" in result.stderr
+    assert previous.read_bytes() == b"previous complete output"
+    assert not list(tmp_path.glob(".qbalance-*"))
+
+    result = compile_dataset(dataset.root)
+    assert result.returncode == 0, result.stderr
+    for directory in (output, output / "compiled"):
+        assert stat.S_IMODE(directory.stat().st_mode) == 0
+        directory.chmod(stat.S_IRWXU)
+    assert not previous.exists()
+
+    metadata = output / "meta.json"
+    assert stat.S_IMODE(metadata.stat().st_mode) == 0
+    metadata.chmod(stat.S_IRUSR)
+    artifact = output / json.loads(metadata.read_text())["artifacts"]["small"]
+    assert stat.S_IMODE(artifact.stat().st_mode) == 0
+    artifact.chmod(stat.S_IRUSR)
+    with artifact.open("rb") as stream:
+        (restored,) = qpy.load(stream)
+    assert restored.count_ops() == {"x": 1}
+    assert not list(tmp_path.glob(".qbalance-*"))
+
+
 @pytest.mark.parametrize("command", ["dataset", "compile", "adjust"])
 @pytest.mark.parametrize("late_file", [False, True])
 def test_cli_directory_publication_preserves_a_late_file(
@@ -1047,6 +1124,66 @@ def test_compile_writes_every_twirl_instance(tmp_path):
     assert len(instances) == 3
     assert meta["circuits"]["bell"]["twirl_instances"] == 3
     assert len(meta["circuits"]["bell"]["measurement_flip_maps"]) == 3
+
+
+@pytest.mark.parametrize("symbolic", [False, True])
+def test_compile_exports_physical_delay(tmp_path, monkeypatch, symbolic):
+    from qiskit import QuantumCircuit, qpy
+    from qiskit.circuit import Delay, Duration, Parameter
+    from qiskit.circuit.classical import expr
+    from qiskit.providers.basic_provider import BasicSimulator
+    from qiskit.transpiler import PassManager, Target
+    from qiskit.transpiler.passes import TimeUnitConversion
+    from typer.testing import CliRunner
+
+    from qbalance.dataset import save_dataset
+
+    target = Target.from_configuration(["x", "measure", "delay"], num_qubits=1)
+    backend = BasicSimulator(target=target)
+    monkeypatch.setattr("qbalance.backends.resolve_backend", lambda _: backend)
+    circuit = QuantumCircuit(1, 1, name="timed")
+    circuit.x(0)
+    duration = 3.125e-8
+    parameter = Parameter("latency")
+    if symbolic:
+        circuit.delay(parameter, 0, "ns")
+    else:
+        # Use an already portable source artifact to exercise the compiled writer.
+        circuit.delay(expr.lift(Duration.s(duration)), 0)
+    circuit.measure(0, 0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    out = tmp_path / "output"
+
+    result = CliRunner().invoke(
+        cli.app,
+        ["compile", str(dataset.root), "-b", "test:seconds", "-o", str(out)],
+    )
+
+    assert result.exit_code == 0, result.output
+    artifact = out / "compiled" / "timed.qpy"
+    if symbolic:
+        from qbalance import load_qpy_circuits
+
+        (compiled,) = load_qpy_circuits(artifact)
+        assert set(compiled.parameters) == {parameter}
+        compiled = compiled.assign_parameters({parameter: 31.25})
+    else:
+        with artifact.open("rb") as handle:
+            (compiled,) = qpy.load(handle)
+        (delay,) = [
+            entry.operation
+            for entry in compiled.data
+            if isinstance(entry.operation, Delay)
+        ]
+        assert delay.unit == "expr"
+    normalized = PassManager(TimeUnitConversion(target=target)).run(compiled)
+    (delay,) = [
+        entry.operation
+        for entry in normalized.data
+        if isinstance(entry.operation, Delay)
+    ]
+    assert delay.unit == "s"
+    assert delay.duration == pytest.approx(duration, rel=1e-12, abs=0.0)
 
 
 def test_cli_reports_user_errors_without_a_traceback(tmp_path, monkeypatch, capsys):

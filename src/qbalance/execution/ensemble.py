@@ -9,10 +9,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import gcd
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
+from qbalance._readout_provenance import measurement_parity_slots
 from qbalance.errors import error_message
-from qbalance.execution.runner import _offset_simulator_seed, run_counts
+from qbalance.execution.runner import (
+    _canonical_counts,
+    _offset_simulator_seed,
+    run_counts,
+)
 from qbalance.mitigation.mthree import mitigate_twirled_counts
 from qbalance.mitigation.zne import (
     fold_global_for_backend,
@@ -89,6 +95,58 @@ def merge_counts(distributions: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
     return merged
 
 
+def _ensemble_readout_layout(
+    instances: Iterable[Any],
+) -> tuple[Optional[tuple[int, ...]], Any, set[int]]:
+    """Validate layouts, select the count-key format, and collect ambiguous slots."""
+    from qiskit import QuantumCircuit
+
+    first_slots = None
+    known_layout = None
+    reference = None
+    conflicting_slots: set[int] = set()
+    for index, instance in enumerate(instances):
+        if not isinstance(instance, QuantumCircuit):
+            if index == 0:
+                first_slots = measured_output_clbits(instance)
+            continue
+        slots, conflicts = measurement_parity_slots(instance)
+        conflicting_slots.update(conflicts)
+        if index == 0:
+            first_slots = slots
+        layout = (instance.num_clbits, slots)
+        if known_layout is not None and layout != known_layout:
+            raise ValueError(
+                "Sampled ensemble instances must use the same classical "
+                "measurement slots and memory width."
+            )
+        if reference is None:
+            reference = instance
+        known_layout = layout
+    return first_slots, reference, conflicting_slots
+
+
+def _normalize_readout_format(
+    counts: Dict[str, int], instance: Any, reference: Any
+) -> Dict[str, int]:
+    """Render real members' compatible count keys in the ensemble format."""
+    from qiskit import QuantumCircuit
+
+    if reference is not None and isinstance(instance, QuantumCircuit):
+        if instance.clbits != reference.clbits or instance.cregs != reference.cregs:
+            return _canonical_counts(counts, reference)
+    return counts
+
+
+def _observed_shot_proportions(
+    distributions: Iterable[Mapping[str, int]],
+) -> tuple[int, ...]:
+    """Describe the relative shot counts exactly, independent of overall scale."""
+    shots = tuple(sum(counts.values()) for counts in distributions)
+    divisor = max(1, gcd(*shots))
+    return tuple(share // divisor for share in shots)
+
+
 @dataclass
 class EnsembleRun:
     """Outcome of running one compiled ensemble, with optional mitigation.
@@ -103,8 +161,9 @@ class EnsembleRun:
         zne_probs: Zero-noise extrapolated probabilities, when ZNE was
             requested and succeeded.
         zne_error: Why ZNE failed, when it was requested and did.
-        parity_clbits: Classical memory slots carrying measurement results,
-            when this is recoverable from the circuit.
+        parity_clbits: Selected classical memory slots. A value of ``None``
+            uses all bits in the count keys when ``parity_error`` is absent.
+        parity_error: Why measurement parity cannot be recovered from the counts.
     """
 
     counts: Dict[str, Any]
@@ -114,6 +173,7 @@ class EnsembleRun:
     zne_probs: Optional[Dict[str, float]] = None
     zne_error: Optional[str] = None
     parity_clbits: Optional[tuple[int, ...]] = None
+    parity_error: Optional[str] = None
 
 
 def run_ensemble(
@@ -132,7 +192,8 @@ def run_ensemble(
     A twirl only suppresses noise averaged over its instances, so the shot
     budget is split across all of them (see ``split_shots``), instance ``i``
     runs with ``seed_simulator=seed + i``, and each instance's counts are
-    untwirled with its own flip map before they are merged.
+    untwirled with its own flip map before they are merged. Real circuit
+    members share the count-key format of the first such sampled member.
 
     M3 corrects each instance's counts as measured and untwirls afterwards,
     because its calibration describes the physical readout channel.  ZNE folds
@@ -143,10 +204,15 @@ def run_ensemble(
     A factor that realizes 1 reuses the unfolded runs. The fit uses the
     realized factors. The factors and degree are checked before any folded
     circuit runs, so an invalid ZNE configuration keeps the raw counts.
+    Partial histograms are accepted when the proportions of observed shots
+    across ensemble members agree for every fitted factor. If a stored value
+    can obscure a measurement result in the counts, the run preserves those
+    counts and records why parity and its extrapolation are unavailable.
 
     Args:
         backend: Backend to run on.
-        instances: Compiled ensemble instances.
+        instances: Compiled ensemble instances with the same classical
+            measurement slots and memory width whenever known.
         metrics: Their compile metrics, carrying the measurement flip maps.
         shots: Total shot budget, split across the instances.
         seed: Non-negative base simulator seed.
@@ -158,6 +224,7 @@ def run_ensemble(
         The merged counts plus each requested mitigation's estimate or error.
 
     Raises:
+        ValueError: If sampled instances have incompatible classical layouts.
         Exception: Whatever the unmitigated runs raise.  A mitigation failure
             is recorded in the result instead, so it keeps the counts.
     """
@@ -170,6 +237,9 @@ def run_ensemble(
         )
         if share > 0
     ]
+    parity_clbits, readout_reference, conflicting_slots = _ensemble_readout_layout(
+        run[1] for run in runs
+    )
     raw_counts = [
         run_counts(
             backend,
@@ -179,13 +249,22 @@ def run_ensemble(
         )
         for index, instance, _, share in runs
     ]
+    raw_counts = [
+        _normalize_readout_format(raw, instance, readout_reference)
+        for raw, (_, instance, _, _) in zip(raw_counts, runs)
+    ]
     counts = merge_counts(
         apply_measurement_untwirl_counts(raw, flip_map)
         for raw, (_, _, flip_map, _) in zip(raw_counts, runs)
     )
-    result = EnsembleRun(
-        counts=counts, parity_clbits=measured_output_clbits(instances[0])
-    )
+    result = EnsembleRun(counts=counts, parity_clbits=parity_clbits)
+    if conflicting_slots:
+        result.parity_clbits = None
+        result.parity_error = (
+            "Measurement parity is unavailable because classical slots "
+            f"{sorted(conflicting_slots)} can contain either a measurement "
+            "result or a nonmeasurement value."
+        )
     if mthree:
         try:
             measured_qubits, clbits = measurement_mitigation_layout(instances[0])
@@ -208,6 +287,10 @@ def run_ensemble(
             result.mthree_error = error_message(e)
     if len(zne_factors):
         try:
+            if result.parity_error is not None:
+                raise ValueError(
+                    f"ZNE cannot extrapolate parity. {result.parity_error}"
+                )
             degree = validate_integral("degree", zne_degree, non_negative=True)
             requested = tuple(zne_factors)
             realized = [float(realized_fold_factor(factor)) for factor in requested]
@@ -216,31 +299,46 @@ def run_ensemble(
             if len(set(realized)) <= degree:
                 raise ValueError("not enough distinct realized factors for the degree")
             counts_per_factor = []
+            reference_proportions = None
             seed_offset = 0
             for factor, realized_factor in zip(requested, realized):
                 if realized_factor == 1:
                     # Unfolded: the very runs (circuits, shares and seeds)
                     # already made above.
-                    counts_per_factor.append(counts)
-                    continue
-                # Reusing seeds correlates samples across factors, even if the
-                # circuits have different folds. Reserve a fresh block each time.
-                seed_offset += len(instances)
-                folded_counts = []
-                for index, instance, flip_map, share in runs:
-                    folded = fold_global_for_backend(instance, backend, factor)
-                    folded_raw = run_counts(
-                        backend,
-                        folded,
-                        shots=share,
-                        seed_simulator=_offset_simulator_seed(
-                            seed, seed_offset + index
-                        ),
+                    proportions = _observed_shot_proportions(raw_counts)
+                    factor_counts = counts
+                else:
+                    # Give every folded sample its own simulator seed block.
+                    seed_offset += len(instances)
+                    folded_counts = []
+                    for index, instance, flip_map, share in runs:
+                        folded = fold_global_for_backend(instance, backend, factor)
+                        folded_raw = run_counts(
+                            backend,
+                            folded,
+                            shots=share,
+                            seed_simulator=_offset_simulator_seed(
+                                seed, seed_offset + index
+                            ),
+                        )
+                        normalized = _normalize_readout_format(
+                            folded_raw, folded, readout_reference
+                        )
+                        folded_counts.append(
+                            apply_measurement_untwirl_counts(normalized, flip_map)
+                        )
+                    proportions = _observed_shot_proportions(folded_counts)
+                    factor_counts = merge_counts(folded_counts)
+                if (
+                    reference_proportions is not None
+                    and proportions != reference_proportions
+                ):
+                    raise ValueError(
+                        "ZNE requires the same observed shot proportions across "
+                        "fitted factors."
                     )
-                    folded_counts.append(
-                        apply_measurement_untwirl_counts(folded_raw, flip_map)
-                    )
-                counts_per_factor.append(merge_counts(folded_counts))
+                reference_proportions = proportions
+                counts_per_factor.append(factor_counts)
             result.zne_realized_factors = realized
             fit_kwargs: dict[str, Any] = {"degree": degree}
             if result.parity_clbits is not None:

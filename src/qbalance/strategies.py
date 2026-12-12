@@ -9,15 +9,35 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping, Optional
+from typing import Annotated, Any, Dict, Iterable, Mapping, Optional, cast
 
 import numpy as np
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
 
-from qbalance.utils import QISKIT_MAX_SEED, load_json
+from qbalance.utils import QISKIT_MAX_SEED, _has_numpy_mask, load_json
 
 # Dynamical-decoupling sequences qbalance knows how to build.
 _DD_SEQUENCES = frozenset({"XY4", "XX", "YY"})
+
+
+def _validate_numeric_scalar(value: Any) -> Any:
+    """Reject NumPy values that Pydantic could coerce to unrelated numbers."""
+    if (
+        isinstance(value, np.ndarray)
+        and value.ndim == 0
+        and value.dtype.kind in "biuO"
+        and not _has_numpy_mask(value)
+    ):
+        value = value.item()
+    if (
+        _has_numpy_mask(value)
+        or isinstance(
+            value, (complex, np.complexfloating, np.datetime64, np.timedelta64)
+        )
+        or (isinstance(value, np.ndarray) and value.dtype.kind in "cMm")
+    ):
+        raise ValueError("value must be a real numeric scalar")
+    return value
 
 
 class StrategySpec(BaseModel):
@@ -43,7 +63,13 @@ class StrategySpec(BaseModel):
     zne: bool = False
     # Global folding realizes odd factors only, so the default asks for three
     # distinct noise levels; (1, 2, 3) would run at (1, 3, 3).
-    zne_factors: tuple[float, ...] = (1.0, 3.0, 5.0)
+    zne_factors: tuple[
+        Annotated[float, BeforeValidator(_validate_numeric_scalar)], ...
+    ] = (
+        1.0,
+        3.0,
+        5.0,
+    )
     zne_degree: int = 1
 
     # Circuit cutting knobs (optional)
@@ -64,9 +90,15 @@ class StrategySpec(BaseModel):
         mode="before",
     )
     @classmethod
-    def _reject_bool_integer_fields(cls, value: Any, info: Any) -> Any:
-        if isinstance(value, (bool, np.bool_)):
+    def _normalize_integer_fields(cls, value: Any, info: Any) -> Any:
+        scalar = _validate_numeric_scalar(value)
+        if isinstance(scalar, (bool, np.bool_)):
             raise ValueError(f"{info.field_name} must be an integer, not a boolean")
+        # Hand Pydantic a Python int so validation skips its lossy float coercion.
+        if type(scalar) is int or (
+            isinstance(scalar, np.integer) and scalar.dtype.kind in "iu"
+        ):
+            return int(scalar)
         return value
 
     @field_validator("dd_sequence", mode="before")
@@ -174,6 +206,12 @@ class StrategySpec(BaseModel):
     # "routing" would yield a default strategy and a run that reports several
     # visibly different entries as one identical configuration.
     model_config = dict(frozen=True, extra="forbid")
+
+
+def _validate_strategy_spec(spec: StrategySpec | Mapping[str, Any]) -> StrategySpec:
+    """Validate raw fields, including models produced by unchecked Pydantic copies."""
+    model = type(spec) if isinstance(spec, StrategySpec) else StrategySpec
+    return cast(StrategySpec, model.model_validate(dict(spec)))
 
 
 def load_strategy_specs(path: Path | str) -> list[StrategySpec]:
@@ -290,15 +328,12 @@ def coerce_strategy_specs(
     count = 0
     for idx, spec in enumerate(strategies):
         count += 1
-        if isinstance(spec, StrategySpec):
-            normalized = spec
-        elif isinstance(spec, Mapping):
-            try:
-                normalized = StrategySpec(**dict(spec))
-            except Exception as exc:
-                raise ValueError(f"Invalid strategy entry {idx}: {exc}") from exc
-        else:
+        if not isinstance(spec, (StrategySpec, Mapping)):
             raise ValueError(f"Strategy entry {idx} must be a StrategySpec or mapping")
+        try:
+            normalized = _validate_strategy_spec(spec)
+        except Exception as exc:
+            raise ValueError(f"Invalid strategy entry {idx}: {exc}") from exc
 
         if not deduplicate or normalized not in seen:
             specs.append(normalized)

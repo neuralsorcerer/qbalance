@@ -6,17 +6,72 @@
 
 from __future__ import annotations
 
+from itertools import permutations
+
 import numpy as np
 import pytest
 
+from qbalance.benchmarking.matrix import run_matrix
 from qbalance.metrics.circuit_metrics import extract_circuit_metrics
 from qbalance.mitigation import runtime_options
 from qbalance.objectives import Objective, default_objective, load_objective
 from qbalance.search.bandit import BanditSearcher, _featurize
 from qbalance.search.candidates import default_candidate_strategies
 from qbalance.search.pareto import pareto_front
-from qbalance.strategies import StrategySpec
+from qbalance.strategies import StrategySpec, coerce_strategy_specs
+from qbalance.utils import validate_integral
 from tests.system_stubs import _Circ
+
+
+def test_coerce_strategy_specs_revalidates_existing_instances():
+    cutting = StrategySpec(cutting=True, max_subcircuit_qubits=2)
+    mixed = cutting.model_copy(update={"mthree": True})
+
+    with pytest.raises(ValueError, match="(?s)Invalid strategy entry 0.*mthree"):
+        coerce_strategy_specs([mixed])
+
+
+def test_coerce_strategy_specs_normalizes_copied_fields_before_deduplicating():
+    copied = StrategySpec().model_copy(update={"zne": True, "zne_factors": [1.0, 3.0]})
+    expected = StrategySpec(zne=True, zne_factors=(1.0, 3.0))
+
+    assert coerce_strategy_specs([copied, expected]) == [expected]
+    assert coerce_strategy_specs([copied, expected], deduplicate=False) == [
+        expected,
+        expected,
+    ]
+
+
+@pytest.mark.parametrize("action", ["observe", "propose"])
+def test_bandit_rejects_unchecked_invalid_strategy_instances(action):
+    valid = StrategySpec(measurement_twirling=True, num_twirls=4)
+    invalid = valid.model_copy(update={"num_twirls": 0})
+    searcher = BanditSearcher()
+    rng = np.random.default_rng(7)
+    before = rng.bit_generator.state
+
+    with pytest.raises(ValueError, match="num_twirls"):
+        if action == "observe":
+            searcher.observe(invalid, 1.0)
+        else:
+            searcher.propose([valid, invalid], rng)
+
+    assert searcher._X == [] and searcher._y == []
+    assert rng.bit_generator.state == before
+
+
+def test_bandit_proposes_the_original_candidate_from_a_valid_list():
+    candidates = [StrategySpec(seed_transpiler=1), StrategySpec(seed_transpiler=2)]
+    searcher = BanditSearcher()
+    searcher.observe(candidates[1], 1.0)
+
+    assert searcher.propose(candidates, np.random.default_rng(7)) is candidates[0]
+
+
+@pytest.mark.parametrize("backends", [None, 3])
+def test_run_matrix_rejects_non_iterable_backend_specs(tmp_path, backends):
+    with pytest.raises(ValueError, match="backend_specs must be a sequence"):
+        run_matrix(tmp_path, backends, [StrategySpec()], tmp_path / "matrix.json")
 
 
 def test_metrics_objective_search_and_runtime_options():
@@ -411,6 +466,18 @@ def test_default_candidate_strategies_rejects_non_integer_seed():
         default_candidate_strategies(seed=False)
 
 
+@pytest.mark.parametrize("unit", ["ns", "D"])
+def test_integral_options_reject_numpy_timedeltas(unit):
+    with pytest.raises(ValueError, match="seed must be a non-negative integer"):
+        validate_integral("seed", np.timedelta64(2, unit), non_negative=True)
+
+
+def test_default_candidate_strategies_accepts_numpy_integer_options():
+    assert default_candidate_strategies(np.uint64(5), np.int64(-7)) == (
+        default_candidate_strategies(5, -7)
+    )
+
+
 def test_default_candidate_strategies_non_positive_limit_returns_empty():
 
     assert default_candidate_strategies(max_candidates=0) == []
@@ -667,6 +734,48 @@ def test_bandit_keeps_first_candidate_when_all_features_match():
     assert searcher.propose(candidates, rng=np.random.default_rng(0)) == candidates[0]
 
 
+def test_bandit_proposal_ranks_close_candidates_independently_of_pool_order():
+    high = StrategySpec(optimization_level=3)
+    plain = StrategySpec(optimization_level=0)
+    sabre = StrategySpec(optimization_level=0, routing_method="sabre")
+    searcher = BanditSearcher()
+    searcher.observe(high, 1e20)
+
+    # The posterior draw prefers low optimization and gives SABRE a small bonus.
+    for pool in permutations((high, plain, sabre)):
+        assert searcher.propose(pool, rng=np.random.default_rng(2)) is sabre
+
+
+@pytest.mark.parametrize("routing_sign", [-1, 0, 1])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_bandit_proposal_orders_sampled_scores_with_extreme_cancellation(
+    routing_sign, reverse
+):
+    plain = StrategySpec(optimization_level=0)
+    sabre = StrategySpec(
+        optimization_level=1, routing_method="sabre", layout_method="sabre"
+    )
+    high = StrategySpec(optimization_level=3)
+
+    class FixedRng:
+        def standard_normal(self, size):
+            draw = np.zeros(size)
+            draw[1:4] = (
+                1e308,
+                routing_sign * float(np.finfo(float).smallest_subnormal),
+                -1e308,
+            )
+            return draw
+
+    # The two largest terms cancel in SABRE's score. A subnormal third term
+    # decides the winner, while a zero leaves the strategies exactly tied.
+    pair = (sabre, plain) if reverse else (plain, sabre)
+    expected = {-1: sabre, 0: pair[0], 1: plain}[routing_sign]
+    with np.errstate(all="raise"):
+        actual = BanditSearcher().propose([high, *pair], rng=FixedRng())
+    assert actual is expected
+
+
 @pytest.mark.parametrize("underflow", ["raise", "warn"])
 def test_bandit_proposes_with_strict_numpy_underflow_settings(underflow):
     candidates = [StrategySpec(optimization_level=level) for level in (0, 3)]
@@ -798,6 +907,16 @@ def test_bandit_noise_variance_can_track_the_observed_scores():
     for level in range(3):
         flat.observe(StrategySpec(optimization_level=level), 0.5)
     assert flat._noise_variance() > 0.0
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_bandit_noise_variance_preserves_nearby_large_scores(sign):
+    searcher = BanditSearcher(sigma2=None)
+    spec = StrategySpec()
+    searcher.observe(spec, sign * (2**53 - 1))
+    searcher.observe(spec, sign * 2**53)
+
+    assert searcher._noise_variance() == pytest.approx(0.5)
 
 
 def test_default_twirl_candidates_average_over_several_instances():

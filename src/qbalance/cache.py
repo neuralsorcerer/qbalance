@@ -8,24 +8,31 @@ from __future__ import annotations
 
 import io
 import json
-import threading
+import os
+import shutil
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from qbalance._qpy import dump_qpy, fingerprint_qpy_bytes, load_qpy
 from qbalance.errors import OptionalDependencyError
-from qbalance.transpile.suppression import restore_measurement_flip_maps
+from qbalance.transpile.suppression import (
+    normalize_measurement_flip_map,
+    restore_measurement_flip_maps,
+)
 from qbalance.utils import (
     _circuit_schedule,
+    _directory_write_lock,
+    _grant_directory_owner_access,
+    _replace_with_retry,
     atomic_write_bytes,
     default_cache_dir,
     restore_circuit_schedule,
     stable_hash_bytes,
     strict_json_value,
 )
-
-# Only publication is serialized. Circuit serialization can run concurrently.
-_CACHE_WRITE_LOCK = threading.Lock()
 
 
 @dataclass
@@ -42,7 +49,7 @@ class CacheEntry:
 
 
 def fingerprint_circuit(circuit: Any) -> str:
-    """Return the SHA-256 hex digest of ``circuit``'s QPY serialization.
+    """Return the SHA-256 hex digest of normalized QPY fingerprint data.
 
     Raises:
         OptionalDependencyError: If qiskit is not installed.
@@ -54,9 +61,7 @@ def fingerprint_circuit(circuit: Any) -> str:
             "qiskit is required for circuit fingerprinting"
         ) from e
 
-    buf = io.BytesIO()
-    qpy.dump(circuit, buf)
-    return stable_hash_bytes(buf.getvalue())
+    return stable_hash_bytes(fingerprint_qpy_bytes(qpy, circuit))
 
 
 def cache_dir(root: Optional[Path] = None) -> Path:
@@ -118,8 +123,9 @@ def _validate_flip_map(flip_map: Any, circuit: Any) -> None:
 
 
 def _validate_flip_maps(metrics: dict[str, Any], circuits: Sequence[Any]) -> None:
+    first = metrics.get("measurement_flip_map")
     if "measurement_flip_map" in metrics:
-        _validate_flip_map(metrics["measurement_flip_map"], circuits[0])
+        _validate_flip_map(first, circuits[0])
     if "measurement_flip_maps" in metrics:
         maps = metrics["measurement_flip_maps"]
         if not isinstance(maps, list) or len(maps) != len(circuits):
@@ -128,6 +134,13 @@ def _validate_flip_maps(metrics: dict[str, Any], circuits: Sequence[Any]) -> Non
             )
         for flip_map, circuit in zip(maps, circuits, strict=True):
             _validate_flip_map(flip_map, circuit)
+        if first is not None and normalize_measurement_flip_map(
+            first
+        ) != normalize_measurement_flip_map(maps[0]):
+            raise ValueError(
+                "Invalid cache measurement flip maps: the first map disagrees with "
+                "measurement_flip_map"
+            )
 
 
 def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]]:
@@ -173,7 +186,7 @@ def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]
                 raise ValueError(f"Invalid cache schedules in {meta}")
     elif not isinstance(stored, dict):
         raise ValueError(f"Invalid cache metadata in {meta}")
-    circuits = list(qpy.load(io.BytesIO(payload)))
+    circuits = load_qpy(qpy, io.BytesIO(payload))
     if not circuits:
         raise ValueError(f"Cache entry {entry.dir} holds no circuit")
     _validate_flip_maps(stored, circuits)
@@ -202,12 +215,58 @@ def load_compiled(entry: CacheEntry) -> Optional[Tuple[Any, Dict]]:
     return circuits[0], m
 
 
+def _retain_cache_metadata(source: Path, backup: Path) -> None:
+    if not source.is_symlink():
+        try:
+            os.link(source, backup)
+            return
+        except OSError:
+            # A shared cache can be on a filesystem without hard links.
+            pass
+    shutil.copy2(source, backup, follow_symlinks=False)
+
+
+def _publish_compiled(directory: Path, payload: bytes, metadata: bytes) -> None:
+    """Publish under the writer lock and retain prior metadata on failure."""
+    meta_path = directory / "meta.json"
+    recovery = None
+    backup = None
+    preserve_backup = False
+    try:
+        if os.path.lexists(meta_path):
+            recovery = Path(mkdtemp(prefix=".qbalance-cache-", dir=directory))
+            _grant_directory_owner_access(recovery)
+            backup = recovery / meta_path.name
+            _retain_cache_metadata(meta_path, backup)
+        atomic_write_bytes(meta_path, metadata)
+        try:
+            atomic_write_bytes(directory / "compiled.qpy", payload)
+        except BaseException as error:
+            try:
+                if backup is None:
+                    meta_path.unlink(missing_ok=True)
+                else:
+                    _replace_with_retry(backup, meta_path)
+            except OSError as restore_error:
+                detail = f"Restoring cache metadata failed ({restore_error})."
+                if backup is not None:
+                    preserve_backup = True
+                    detail += f" The previous cache metadata remains at {backup}."
+                error.add_note(detail)
+            raise
+    finally:
+        if recovery is not None and not preserve_backup:
+            with suppress(OSError):
+                shutil.rmtree(recovery, ignore_errors=True)
+
+
 def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
     """Persist a compiled circuit, or a list of them, with its metadata.
 
     Both files are serialized before publication. The metadata records circuit
     schedules and the digest of the circuit bytes, so a reader that observes
-    an interrupted or overlapping update treats the entry as a miss.
+    mismatched files during an update treats the entry as a miss. A failed QPY
+    write restores the previous metadata when possible.
 
     Args:
         entry: Where to store the circuits.
@@ -235,7 +294,7 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
         raise OptionalDependencyError("qiskit is required for cache save") from e
 
     buffer = io.BytesIO()
-    qpy.dump(circuit, buffer)
+    dump_qpy(qpy, circuit, buffer)
     payload = buffer.getvalue()
     stored = [stable_hash_bytes(payload), metadata_values]
     schedules = [_circuit_schedule(instance) for instance in circuits]
@@ -243,6 +302,7 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
         stored.append(schedules)
     metadata = json.dumps(stored, indent=2, sort_keys=True, allow_nan=False)
 
-    with _CACHE_WRITE_LOCK:
-        atomic_write_bytes(entry.dir / "meta.json", metadata.encode("utf-8"))
-        atomic_write_bytes(entry.dir / "compiled.qpy", payload)
+    # Serialize publication only. QPY and metadata encoding can run concurrently.
+    entry.dir.mkdir(parents=True, exist_ok=True)
+    with _directory_write_lock(entry.dir):
+        _publish_compiled(entry.dir, payload, metadata.encode("utf-8"))

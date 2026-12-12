@@ -60,6 +60,17 @@ def test_run_counts_validates_inputs():
         runner.run_counts(b, _Circ(), shots=1, seed_transpiler=True)
 
 
+@pytest.mark.parametrize("option", ["shots", "seed_simulator", "seed_transpiler"])
+@pytest.mark.parametrize("unit", ["ns", "D"])
+def test_run_counts_rejects_numpy_timedeltas_before_submission(option, unit):
+    def run(circuit, **options):
+        pytest.fail("execution received a time duration for an integer option")
+
+    backend = types.SimpleNamespace(run=run)
+    with pytest.raises(ValueError, match=option):
+        runner.run_counts(backend, _Circ(), **{option: np.timedelta64(4, unit)})
+
+
 def test_run_counts_passes_seed_transpiler_and_filters_unsupported_seed_kwargs():
 
     seen = {}
@@ -87,6 +98,18 @@ def test_run_counts_passes_seed_transpiler_and_filters_unsupported_seed_kwargs()
         BackendNoSeeds(), _Circ(), shots=2, seed_transpiler=9, seed_simulator=3
     )
     assert out2 == {"11": 2}
+
+
+def test_run_counts_does_not_pass_a_positional_only_seed_as_a_keyword():
+    class Backend:
+        options = {"shots": 1024}
+
+        def run(self, circuit, seed_simulator=None, /, **options):
+            assert seed_simulator is None
+            assert options == {"shots": 3}
+            return _Job({"0": options["shots"]})
+
+    assert runner.run_counts(Backend(), _Circ(), shots=3, seed_simulator=7) == {"0": 3}
 
 
 def test_run_counts_does_not_swallow_backend_type_errors():
@@ -187,6 +210,128 @@ def test_run_counts_executes_a_circuit_that_measures_inside_a_loop():
     assert counts == {"1": 50}
 
 
+@pytest.mark.parametrize(
+    "backend_kind, selector_value, expected",
+    [
+        ("aer", 0, "0 1"),
+        ("aer", 1, "1 0"),
+        ("qasm", 0, "0 1"),
+        ("generic", 0, "0 1"),
+        ("ibm", 0, "0 1"),
+    ],
+)
+def test_aer_executes_conditionals_on_otherwise_unused_qubits(
+    backend_kind, selector_value, expected
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+
+    if backend_kind == "aer":
+        backend = aer.AerSimulator()
+    elif backend_kind == "qasm":
+        constructor = getattr(aer, "QasmSimulator", None)
+        if constructor is None:
+            pytest.skip("Aer no longer provides QasmSimulator")
+        with pytest.warns(
+            PendingDeprecationWarning,
+            match="`QasmSimulator` backend will be deprecated",
+        ):
+            backend = constructor()
+    elif backend_kind == "generic":
+        from qiskit.providers.fake_provider import GenericBackendV2
+
+        backend = GenericBackendV2(
+            3, basis_gates=["cx", "x", "z"], control_flow=True, seed=11
+        )
+    else:
+        fake_provider = pytest.importorskip("qiskit_ibm_runtime.fake_provider")
+        backend = fake_provider.FakeManilaV2()
+    backend.set_options(enable_truncation=True, max_parallel_threads=1)
+
+    readout = ClassicalRegister(1, "out")
+    selector = ClassicalRegister(1, "selector")
+    circuit = QuantumCircuit(QuantumRegister(3, "q"), readout, selector)
+    if selector_value:
+        circuit.x(1)
+    circuit.measure(1, selector[0])
+    with circuit.if_test((selector[0], 0)):
+        circuit.x(2)
+    with circuit.if_test((selector[0], 1)):
+        circuit.z(0)
+    circuit.measure(2, readout[0])
+    original = circuit.copy()
+    counts = runner.run_counts(backend, circuit, shots=8, seed_simulator=13)
+
+    assert counts == {expected: 8}
+    assert backend.options.enable_truncation is True
+    assert circuit == original
+
+
+@pytest.mark.parametrize("noise_wire, expected", [(2, "0 1"), (3, "0 0")])
+def test_aer_retries_control_flow_without_allocating_idle_trailing_wires(
+    monkeypatch, noise_wire, expected
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.library import XGate
+    from qiskit_aer.jobs import AerJob
+    from qiskit_aer.noise import NoiseModel, pauli_error
+
+    readout = ClassicalRegister(1, "out")
+    selector = ClassicalRegister(1, "selector")
+    circuit = QuantumCircuit(QuantumRegister(22, "physical"), readout, selector)
+    circuit.measure(1, selector[0])
+    with circuit.if_test((selector[0], 0)):
+        circuit.append(XGate(label="calibrated_x"), [3])
+    with circuit.if_test((selector[0], 1)):
+        circuit.z(0)
+    circuit.measure(3, readout[0])
+    original = circuit.copy()
+    noise = NoiseModel(basis_gates=["x", "z"])
+    noise.add_quantum_error(pauli_error([("X", 1.0)]), "calibrated_x", [noise_wire])
+    backend = aer.AerSimulator(
+        method="statevector", max_memory_mb=1, max_parallel_threads=1, noise_model=noise
+    )
+    options = backend.options
+    get_result = AerJob.result
+    successful_metadata = []
+
+    def observe_result(job, *args, **kwargs):
+        result = get_result(job, *args, **kwargs)
+        if result.success:
+            successful_metadata.append(result.results[0].metadata)
+        return result
+
+    monkeypatch.setattr(AerJob, "result", observe_result)
+    counts = runner.run_counts(backend, circuit, shots=8, seed_simulator=13)
+
+    assert counts == {expected: 8}
+    (metadata,) = successful_metadata
+    assert metadata["num_qubits"] == 4
+    assert sorted(metadata["active_input_qubits"]) == [0, 1, 3]
+    assert backend.options is options
+    assert options.max_memory_mb == 1 and options.enable_truncation is True
+    assert options.noise_model is noise
+    assert circuit == original
+
+
+@pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
+def test_run_counts_rejects_circuit_with_only_unreachable_measurements(jump):
+    from qiskit import QuantumCircuit
+
+    class NoSubmissionBackend:
+        def run(self, *args, **kwargs):
+            pytest.fail("a circuit without reachable measurements reached the backend")
+
+    circuit = QuantumCircuit(1, 1)
+    with circuit.for_loop(range(2)):
+        getattr(circuit, jump)()
+        circuit.measure(0, 0)
+
+    with pytest.raises(ValueError, match="has no measurements"):
+        runner.run_counts(NoSubmissionBackend(), circuit, shots=8)
+
+
 def test_run_counts_recovers_loose_classical_slots():
     from qiskit import QuantumCircuit
     from qiskit.circuit import Clbit
@@ -221,6 +366,53 @@ def test_run_counts_selects_the_submitted_qiskit_experiment(batch_auxiliary_expe
     assert runner.run_counts(ProviderBackend(), circuit, shots=5) == {"1": 5}
 
 
+def test_run_counts_rejects_two_matching_qiskit_experiments():
+    from qiskit import QuantumCircuit
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    class AmbiguousBackend(BasicSimulator):
+        def run(self, run_input, **options):
+            auxiliary = QuantumCircuit(1, 1, name=run_input.name)
+            auxiliary.measure(0, 0)
+            return super().run([auxiliary, run_input], **options)
+
+    circuit = QuantumCircuit(1, 1, name="ambiguous")
+    circuit.x(0)
+    circuit.measure(0, 0)
+
+    with pytest.raises(ValueError, match="multiple experiments named 'ambiguous'"):
+        runner.run_counts(AmbiguousBackend(), circuit, shots=5)
+
+
+def test_run_counts_accepts_partial_shots_but_rejects_a_budget_overrun():
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(1, 1)
+    circuit.measure(0, 0)
+    backend = types.SimpleNamespace(run=lambda circuit, shots: _Job({"0": 3}))
+
+    assert runner.run_counts(backend, circuit, shots=4) == {"0": 3}
+    with pytest.raises(ValueError, match="3 counts.*2 requested shots"):
+        runner.run_counts(backend, circuit, shots=2)
+
+
+def test_run_counts_rejects_histograms_over_qiskit_reported_shots():
+    from qiskit import QuantumCircuit
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    class InconsistentBackend(BasicSimulator):
+        def run(self, run_input, **options):
+            result = super().run(run_input, **options).result()
+            result.results[0].shots = 2
+            return types.SimpleNamespace(result=lambda: result)
+
+    circuit = QuantumCircuit(1, 1)
+    circuit.measure(0, 0)
+
+    with pytest.raises(ValueError, match="3 counts.*2 reported shots"):
+        runner.run_counts(InconsistentBackend(), circuit, shots=3)
+
+
 def test_run_counts_formats_hardware_outcomes_and_unwraps_one_experiment():
     from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
 
@@ -238,12 +430,41 @@ def test_run_counts_formats_hardware_outcomes_and_unwraps_one_experiment():
     }
 
 
+@pytest.mark.parametrize("histogram", [{"0": 1, "00": 2}, {"0x0": 1, "0x00": 2}])
+def test_run_counts_aggregates_outcome_aliases_in_qiskit_counts(histogram):
+    from qiskit import QuantumCircuit
+    from qiskit.result import Counts
+
+    circuit = QuantumCircuit(1, 2)
+    circuit.measure(0, 0)
+    backend = types.SimpleNamespace(run=lambda circuit, shots: _Job(Counts(histogram)))
+
+    assert runner.run_counts(backend, circuit, shots=3) == {"00": 3}
+
+
+def test_run_counts_keeps_qiskit_dit_validation():
+    from qiskit import QuantumCircuit
+    from qiskit.exceptions import QiskitError
+    from qiskit.result import Counts
+
+    circuit = QuantumCircuit(1, 2)
+    circuit.measure(0, 0)
+    backend = types.SimpleNamespace(run=lambda circuit, shots: _Job(Counts({"02": 3})))
+
+    with pytest.raises(QiskitError, match="dit strings"):
+        runner.run_counts(backend, circuit, shots=3)
+
+
 @pytest.mark.parametrize(
     "histogram, message",
     [
         ([{"0": 3}, {"1": 2}], "one counts mapping"),
+        ({}, "at least one observed shot"),
+        ({"0": 0, "1": 0}, "at least one observed shot"),
         ({"0x4": 3}, "does not fit 2 bits"),
         ({"0b1": -3}, "non-negative integers"),
+        ({"0b1": np.timedelta64(3, "ns")}, "non-negative integers"),
+        ({np.timedelta64(1, "ns"): 3}, "Invalid backend count key"),
         ({"not-binary": 3}, "Invalid backend count key"),
     ],
 )
@@ -269,6 +490,26 @@ def test_run_counts_keeps_errors_from_result_accessor():
     backend = types.SimpleNamespace(run=lambda circuit, shots: job)
     with pytest.raises(TypeError, match="malformed experiment counts"):
         runner.run_counts(backend, _Circ(), shots=8)
+
+
+@pytest.mark.parametrize("accepts_positional_metadata", [False, True])
+def test_run_counts_selects_experiment_for_keyword_only_result_accessor(
+    accepts_positional_metadata,
+):
+    circuit = _Circ()
+
+    def get_counts(*, experiment=None):
+        return {"1": 8} if experiment is circuit else {"0": 8}
+
+    def get_counts_with_metadata(*metadata, experiment=None):
+        return get_counts(experiment=experiment)
+
+    accessor = get_counts_with_metadata if accepts_positional_metadata else get_counts
+    result = types.SimpleNamespace(get_counts=accessor)
+    job = types.SimpleNamespace(result=lambda: result)
+    backend = types.SimpleNamespace(run=lambda circuit, shots: job)
+
+    assert runner.run_counts(backend, circuit, shots=8) == {"1": 8}
 
 
 @pytest.mark.parametrize("backend_kind", ["aer", "generic", "ibm"])
@@ -328,6 +569,89 @@ def test_aer_allows_ordinary_classical_stores_and_write_only_standalone_uint():
     circuit.store(circuit.clbits[1], expr.logic_not(circuit.clbits[1]))
     circuit.measure(0, 0)
     assert runner.run_counts(aer.AerSimulator(), circuit, shots=4) == {"00": 4}
+
+
+@pytest.mark.parametrize("operand", ["store-target", "store-value", "condition"])
+def test_affected_aer_rejects_remapped_classical_block_operands(monkeypatch, operand):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(2, 3)
+    circuit.h(1)
+    circuit.measure(1, 2)
+    measured = QuantumCircuit(1, 3)
+    measured.measure(0, 1)
+    alternate = QuantumCircuit(1, 3)
+    if operand == "store-target":
+        alternate.store(alternate.clbits[0], True)
+    elif operand == "store-value":
+        alternate.store(alternate.clbits[2], alternate.clbits[0])
+    else:
+        with alternate.if_test((alternate.clbits[0], 1)):
+            alternate.x(0)
+    circuit.if_else((circuit.clbits[2], 1), measured, alternate, [0], [1, 0, 2])
+
+    def fail_if_submitted(*args, **kwargs):
+        pytest.fail("a remapped classical expression reached Aer")
+
+    backend = aer.AerSimulator()
+    monkeypatch.setattr(aer, "__version__", "0.18.4")
+    monkeypatch.setattr(backend, "run", fail_if_submitted)
+    with pytest.raises(ValueError, match="bits are remapped by an enclosing block"):
+        runner.run_counts(backend, circuit, shots=4)
+
+
+def test_aer_allows_remapped_measurements_and_ignores_dead_classical_operands():
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    circuit = QuantumCircuit(1, 3)
+    circuit.x(0)
+    measured = QuantumCircuit(1, 3)
+    measured.measure(0, 1)
+    inactive = QuantumCircuit(1, 3)
+    inactive.store(inactive.clbits[0], True)
+    circuit.if_else(expr.lift(True), measured, inactive, [0], [1, 0, 2])
+    circuit.measure(0, 2)
+
+    assert runner.run_counts(aer.AerSimulator(), circuit, shots=4) == {"101": 4}
+
+
+@pytest.mark.parametrize("value", [0, 2])
+@pytest.mark.parametrize("use", ["if", "store", "while"])
+def test_affected_aer_lowers_uint_to_bool_cast(monkeypatch, use, value):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr
+    from qiskit.circuit.classical import types as classical_types
+
+    integer = ClassicalRegister(2, "integer")
+    output = ClassicalRegister(1, "out")
+    circuit = QuantumCircuit(QuantumRegister(1, "q"), integer, output)
+    circuit.store(integer, value)
+    condition = expr.cast(integer, classical_types.Bool())
+    if use == "if":
+        with circuit.if_test(condition):
+            circuit.x(0)
+        circuit.measure(0, output[0])
+    elif use == "store":
+        circuit.measure(0, output[0])
+        with circuit.for_loop(range(1)):
+            circuit.store(output[0], expr.logic_not(condition))
+    else:
+        with circuit.while_loop(condition):
+            circuit.x(0)
+            circuit.break_loop()
+        circuit.measure(0, output[0])
+    original = circuit.copy()
+    monkeypatch.setattr(aer, "__version__", "0.18.4")
+
+    bit = int(not value) if use == "store" else int(bool(value))
+    assert runner.run_counts(aer.AerSimulator(), circuit, shots=4) == {
+        f"{bit} {value:02b}": 4
+    }
+    assert circuit == original
 
 
 @pytest.mark.parametrize("declared", ["unused", "write-only"])
@@ -501,6 +825,105 @@ def test_aer_ignores_unreachable_standalone_reads_in_empty_loops(adapt_declarati
     original = circuit.copy()
 
     assert runner.run_counts(aer.AerSimulator(), circuit, shots=4) == {"01": 4}
+    assert circuit == original
+
+
+@pytest.mark.parametrize("control", ["if", "false_if_else", "true_if_else", "while"])
+@pytest.mark.parametrize("standalone_read", [True, False])
+def test_affected_aer_skips_unsupported_inactive_classical_flow(
+    control, standalone_read, monkeypatch
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Instruction
+    from qiskit.circuit.classical import expr
+
+    monkeypatch.setattr(aer, "__version__", "0.18.4")
+    circuit = QuantumCircuit(2, 2)
+    value = circuit.add_var("flag", True) if standalone_read else None
+    circuit.x(1)
+
+    def inactive_body():
+        circuit.append(Instruction("unsupported_dead_operation", 1, 0, []), [0])
+        if value is not None:
+            circuit.store(circuit.clbits[0], value)
+
+    def active_body():
+        circuit.measure(1, 0)
+
+    if control in {"if", "while"}:
+        branch = circuit.if_test if control == "if" else circuit.while_loop
+        with branch(expr.lift(False)):
+            inactive_body()
+        active_body()
+    else:
+        true_arm = control == "true_if_else"
+        with circuit.if_test(expr.lift(true_arm)) as otherwise:
+            (active_body if true_arm else inactive_body)()
+        with otherwise:
+            (inactive_body if true_arm else active_body)()
+    circuit.measure(0, 1)
+    original = circuit.copy()
+
+    assert runner.run_counts(aer.AerSimulator(), circuit, shots=4) == {"01": 4}
+    assert circuit == original
+
+
+def test_affected_aer_still_rejects_a_standalone_read_in_a_selected_else(monkeypatch):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    monkeypatch.setattr(aer, "__version__", "0.18.4")
+    circuit = QuantumCircuit(1, 1)
+    value = circuit.add_var("flag", False)
+    circuit.measure(0, 0)
+    with circuit.if_test(expr.lift(False)) as otherwise:
+        circuit.x(0)
+    with otherwise:
+        circuit.store(circuit.clbits[0], value)
+    backend = aer.AerSimulator()
+
+    def run_unexpectedly(*args, **kwargs):
+        pytest.fail("a live standalone classical read reached Aer")
+
+    monkeypatch.setattr(backend, "run", run_unexpectedly)
+    with pytest.raises(ValueError, match="cannot safely execute reads of standalone"):
+        runner.run_counts(backend, circuit, shots=4)
+
+
+@pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
+@pytest.mark.parametrize("boolean", [False, True])
+@pytest.mark.parametrize("conditional", [False, True])
+def test_aer_ignores_standalone_reads_after_loop_jumps(jump, boolean, conditional):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+    from qiskit.circuit.classical import types as classical_types
+
+    circuit = QuantumCircuit(1, 2)
+    if boolean:
+        value = circuit.add_var("value", True)
+    else:
+        value = circuit.add_var("value", expr.lift(1, classical_types.Uint(2)))
+    with circuit.for_loop(range(2)):
+        circuit.x(0)
+        if conditional:
+            with circuit.if_test((circuit.clbits[0], 0)) as otherwise:
+                getattr(circuit, jump)()
+            with otherwise:
+                if jump == "break_loop":
+                    circuit.continue_loop()
+                else:
+                    circuit.break_loop()
+        else:
+            getattr(circuit, jump)()
+        circuit.store(circuit.clbits[1], value if boolean else expr.equal(value, 1))
+    circuit.measure(0, 0)
+    original = circuit.copy()
+
+    expected = "01" if jump == "break_loop" else "00"
+    assert runner.run_counts(aer.AerSimulator(), circuit, shots=4) == {expected: 4}
     assert circuit == original
 
 

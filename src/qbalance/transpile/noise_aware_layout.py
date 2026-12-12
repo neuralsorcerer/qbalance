@@ -8,11 +8,12 @@ from __future__ import annotations
 
 from collections import Counter
 from functools import lru_cache
-from itertools import combinations
-from math import expm1, log1p
+from itertools import combinations, islice
+from math import expm1, log1p, pi
 from typing import (
     Any,
     Callable,
+    Collection,
     Dict,
     Iterable,
     Iterator,
@@ -21,6 +22,7 @@ from typing import (
     Sequence,
     Set,
     Tuple,
+    TypeVar,
 )
 
 import numpy as np
@@ -175,18 +177,130 @@ def _registered_gate_names(target: Any) -> dict[str, list[str]]:
     }
 
 
+def _gate_registration_supported(
+    target: Any, name: str, instruction: Any, qubits: tuple[int, ...] | None
+) -> bool:
+    # Some Qiskit versions check parameters separately from physical support.
+    supports = target.instruction_supported
+    if not supports(operation_name=name, qargs=qubits):
+        return False
+    # An empty parameter list can be interpreted as skipping parameter checks.
+    get_operation = getattr(target, "operation_from_name", None)
+    if callable(get_operation):
+        from qbalance.transpile._target_operations import target_registration_matches
+
+        registered = get_operation(name)
+        if not target_registration_matches(instruction, name, registered):
+            return False
+        parameters = getattr(registered, "params", None)
+        if isinstance(parameters, (list, tuple)) and len(parameters) != len(
+            instruction.params
+        ):
+            return False
+    return bool(
+        not instruction.params
+        or supports(operation_name=name, qargs=qubits, parameters=instruction.params)
+    )
+
+
+def _target_gate_alias(
+    target: Any,
+    instruction: Any,
+    qubits: tuple[int, ...],
+    names: list[str],
+    *,
+    calibrate: bool = False,
+) -> str | None:
+    """Use an alias needed for support or prefer its calibration for scheduling."""
+    native = instruction.name
+    if not names or names == [native]:
+        return None
+    supported = [
+        name
+        for name in names
+        if _gate_registration_supported(target, name, instruction, qubits)
+    ]
+    if not supported:
+        return None
+
+    # Target durations are indexed by registration name and physical qubits.
+    # The registrations are sorted by specificity, with the canonical name
+    # first among otherwise equivalent registrations.
+    preferred = native if native in supported else supported[0]
+    if calibrate:
+        preferred = next(
+            (
+                name
+                for name in supported
+                if getattr(target[name].get(qubits), "duration", None) is not None
+            ),
+            preferred,
+        )
+    return preferred if preferred != native else None
+
+
+def _uses_canonical_u_registration(
+    target: Any, instruction: Any, qubits: tuple[int, ...]
+) -> bool:
+    """Check whether a literal U dispatches the canonical target registration."""
+    if getattr(instruction, "name", "") != "u" or not callable(
+        getattr(target, "instruction_supported", None)
+    ):
+        return False
+    from qiskit.circuit.library import UGate
+
+    return (
+        isinstance(instruction, UGate)
+        and instruction.base_class is UGate
+        and _gate_registration_supported(target, "u", instruction, qubits)
+    )
+
+
 def _matched_target_gate_error(
     target: Any, instruction: Any, qubits: tuple[int, ...], names: list[str] | None
 ) -> Optional[float]:
     """Resolve calibration by operation, parameters and ordered physical qubits."""
-    if not names:
-        return _target_instruction_error(
-            target, getattr(instruction, "name", ""), qubits
-        )
-    for name in names:
-        if target.instruction_supported(
-            operation_name=name, qargs=qubits, parameters=instruction.params
+    native = getattr(instruction, "name", "")
+    if names and _uses_canonical_u_registration(target, instruction, qubits):
+        return _target_instruction_error(target, native, qubits)
+    if (
+        names
+        and native in ("cx", "cx_o0", "swap")
+        and callable(getattr(target, "instruction_supported", None))
+    ):
+        from qiskit.circuit.library import CXGate, SwapGate
+
+        if (
+            isinstance(instruction, (CXGate, SwapGate))
+            and instruction.base_class in (CXGate, SwapGate)
+            and _gate_registration_supported(target, native, instruction, qubits)
         ):
+            return _target_instruction_error(target, native, qubits)
+    if not names:
+        if not callable(getattr(target, "operation_from_name", None)) or not callable(
+            getattr(target, "instruction_supported", None)
+        ):
+            return _target_instruction_error(target, native, qubits)
+        names = [native]
+    elif native not in names:
+        names = [native, *names]
+        registered_names = target.operation_names
+        if callable(registered_names):
+            registered_names = registered_names()
+        if native in registered_names:
+            from qbalance.transpile._target_operations import target_alias_source
+
+            if (
+                target_alias_source(
+                    instruction, native, target.operation_from_name(native)
+                )
+                is not None
+            ):
+                # The emitted gate dispatches this registration even when
+                # another spelling has a calibration and this one does not.
+                names = [native]
+    for name in names:
+        if _gate_registration_supported(target, name, instruction, qubits):
             error = _target_instruction_error(target, name, qubits)
             if error is not None:
                 return error
@@ -236,10 +350,11 @@ def estimate_circuit_error(backend: Any, circuit: Any) -> float:
     qubits.  An instruction without calibration data counts as 1e-3 (one
     qubit or three or more), 1e-2 (two qubits), or 2e-2 (a measurement).
     A control-flow instruction is priced by the
-    instructions its blocks run on the instruction's qubits: a ``for_loop``'s
-    body once per index, the costliest branch of an ``if_else`` or
-    ``switch_case``, and a ``while_loop``'s or ``box``'s body once.  Barriers
-    and other directives are not billed, and idle decoherence is not modelled.
+    instructions its blocks run on the instruction's qubits. Static loops may
+    stop on a guaranteed break. Literal conditions select a branch, and
+    dynamic branches use their costliest possible path. A reachable
+    ``while_loop`` or ``box`` body is priced once. Barriers and other
+    directives are not billed, and idle decoherence is not modelled.
 
     Args:
         backend: Backend whose calibration data prices the instructions.
@@ -287,7 +402,9 @@ def _log_survival(
     a control-flow block's qubits are its instruction's, in order.
     """
     total_log_survival = 0.0
-    for inst, qargs, _ in executable_instruction_parts(circuit.data):
+    for inst, qargs, _ in executable_instruction_parts(
+        circuit.data, resolve_literals=True
+    ):
         if not _is_operation(inst):
             continue
         name = getattr(inst, "name", "")
@@ -366,6 +483,7 @@ def _relative_to_median(values: list[Optional[float]]) -> np.ndarray:
 _SWAP_GATE_COUNT = 3.0
 # Compare up to this many reachable placements grown from promising starts.
 _MAX_REACHABLE_LAYOUTS = 24
+_MAX_CX_LAYOUT_STATES = 100_000
 _DEFAULT_EDGE_ERROR = 0.01
 # IBM calibration snapshots report an out-of-service coupler with error 1.0.
 _BROKEN_EDGE_ERROR = 1.0
@@ -489,6 +607,9 @@ def target_without_broken_couplers(backend: Any) -> Any:
     target = _backend_target(backend)
     if type(target) is not Target or target.num_qubits is None:
         return None
+    # Target exposes bound checks but no public way to read and copy the bounds.
+    if getattr(target, "has_angle_bounds", lambda: False)():
+        return None
     adjacency = _coupling_adjacency(backend, target.num_qubits)
     if adjacency is None:
         return None
@@ -531,22 +652,25 @@ def target_without_broken_couplers(backend: Any) -> Any:
     return filtered
 
 
+_WeightKey = TypeVar("_WeightKey")
+
+
 def _repeated_weights(
-    weights: Dict[Tuple[int, int], float], times: int
-) -> Dict[Tuple[int, int], float]:
+    weights: dict[_WeightKey, float], times: int
+) -> dict[_WeightKey, float]:
     """Pair weights of a block run ``times`` times."""
     return {pair: weight * times for pair, weight in weights.items() if times}
 
 
 def _heaviest_weights(
-    branches: Iterable[Dict[Tuple[int, int], float]],
-) -> Dict[Tuple[int, int], float]:
+    branches: Iterable[dict[_WeightKey, float]],
+) -> dict[_WeightKey, float]:
     """Per pair, the heaviest of several branches' weights.
 
     Whichever branch runs, its interactions must be accommodated, so every
     pair any branch uses keeps the largest weight a branch gives it.
     """
-    combined: Dict[Tuple[int, int], float] = {}
+    combined: dict[_WeightKey, float] = {}
     for weights in branches:
         for pair, weight in weights.items():
             combined[pair] = max(combined.get(pair, 0.0), weight)
@@ -562,7 +686,9 @@ def _pair_weights(
     control-flow block's qubits are its instruction's, in order.
     """
     weights: Dict[Tuple[int, int], float] = {}
-    for inst, qargs, _ in executable_instruction_parts(circuit.data):
+    for inst, qargs, _ in executable_instruction_parts(
+        circuit.data, resolve_literals=True
+    ):
         if not _is_operation(inst):
             continue
         outer = [logical(qubit) for qubit in qargs]
@@ -620,20 +746,21 @@ def _logical_interactions(
     return deg, weights
 
 
-def _local_operations(
-    circuit: Any, logical: Callable[[Any], int], names: dict[str, np.ndarray]
-) -> Iterator[tuple[str, int]]:
-    """Find operations with local support, mapping blocks into the parent."""
+def _logical_operations(
+    circuit: Any, logical: Callable[[Any], int], names: Collection[str]
+) -> Iterator[tuple[Any, tuple[int, ...]]]:
+    """Find named operations with their ordered operands in the parent circuit."""
     # Qiskit still translates the body of a static loop that never executes.
     for entry in circuit.data:
         instruction, qargs, _ = instruction_parts(entry)
-        name = getattr(instruction, "name", "")
-        if name in names:
-            for qubit in qargs:
-                yield name, logical(qubit)
+        matches = getattr(instruction, "name", "") in names
         blocks = getattr(instruction, "blocks", None)
+        if not matches and not blocks:
+            continue
+        outer = tuple(logical(qubit) for qubit in qargs)
+        if matches:
+            yield instruction, outer
         if blocks:
-            outer = tuple(logical(qubit) for qubit in qargs)
             for block in blocks:
 
                 def block_logical(
@@ -641,16 +768,28 @@ def _local_operations(
                 ) -> int:
                     return outer[bit_index(block, qubit)]
 
-                yield from _local_operations(block, block_logical, names)
+                yield from _logical_operations(block, block_logical, names)
+
+
+def _local_operations(
+    circuit: Any, logical: Callable[[Any], int], names: Collection[str]
+) -> Iterator[tuple[Any, int]]:
+    for operation, qubits in _logical_operations(circuit, logical, names):
+        for qubit in qubits:
+            yield operation, qubit
 
 
 def _qubit_eligibility(
-    target: Any, circuit: Any, num_physical: int
+    target: Any,
+    circuit: Any,
+    num_physical: int,
+    *,
+    aliases: dict[int, np.ndarray] | None = None,
 ) -> dict[int, np.ndarray]:
-    """Restrict measurements and native resets to suitable physical qubits."""
+    """Restrict physical wires for measurements, native resets, and aliases."""
     supports = getattr(target, "instruction_supported", None)
     if not callable(supports):
-        return {}
+        return aliases or {}
     masks = {}
     for name in ("measure", "reset"):
         supported = np.asarray(
@@ -661,16 +800,351 @@ def _qubit_eligibility(
         if not supported.all() and (name == "measure" or supported.any()):
             masks[name] = supported
     if not masks:
-        return {}
+        return aliases or {}
 
     eligible: dict[int, np.ndarray] = {}
-    for name, qubit in _local_operations(
+    for operation, qubit in _local_operations(
         circuit, lambda bit: bit_index(circuit, bit), masks
     ):
         previous = eligible.get(qubit)
-        allowed = masks[name]
+        allowed = masks[operation.name]
+        eligible[qubit] = allowed if previous is None else previous & allowed
+    for qubit, allowed in (aliases or {}).items():
+        previous = eligible.get(qubit)
         eligible[qubit] = allowed if previous is None else previous & allowed
     return eligible
+
+
+def _fixed_x_eligibility(
+    target: Any,
+    operation: Any,
+    size: int,
+    registrations: dict[str, list[str]],
+    *,
+    canonical_for_x: bool,
+) -> np.ndarray:
+    """Find wires where the fixed-pulse retry can realize a standard X."""
+    from qiskit.circuit.library import RXGate
+
+    from qbalance.transpile.suppression import _fixed_rx_x_pulses, _native_pulse
+
+    x_names = registrations.get("x", [])
+    rx_names = registrations.get("rx", [])
+    pulse_names = (
+        rx_names if canonical_for_x else [name for name in rx_names if name != "rx"]
+    )
+    full = RXGate(pi)
+    return np.asarray(
+        [
+            _native_pulse(target, operation, (wire,), x_names) is not None
+            or (
+                "rx" in rx_names
+                and _gate_registration_supported(target, "rx", full, (wire,))
+            )
+            or _fixed_rx_x_pulses(target, operation, (wire,), pulse_names) is not None
+            for wire in range(size)
+        ],
+        dtype=bool,
+    )
+
+
+def _local_alias_eligibility(
+    target: Any,
+    circuit: Any,
+    size: int,
+    *,
+    named_only: bool,
+    realize_fixed_x: bool = False,
+    allow_canonical_rx: bool = False,
+) -> dict[int, np.ndarray]:
+    """Find suitable wires for local aliases and verified named pulses."""
+    registrations = _registered_gate_names(target)
+    aliases = {
+        native: names
+        for native, names in registrations.items()
+        if any(name != native for name in names)
+    }
+    named = {
+        name
+        for pulse in ("x", "rx")
+        for name in aliases.get(pulse, ())
+        if name != pulse
+    }
+    intrinsic = {} if named_only else aliases
+    canonical_for_x = False
+    if realize_fixed_x and allow_canonical_rx and "rx" in registrations.get("rx", []):
+        from qbalance.transpile._target_rx import (
+            _is_finite_fixed_rx,
+            has_canonical_rx_for_x,
+        )
+
+        if _is_finite_fixed_rx(target.operation_from_name("rx")):
+            # An already-native RX may itself need relocation on a fixed target.
+            intrinsic = {**intrinsic, "rx": registrations["rx"]}
+            canonical_for_x = has_canonical_rx_for_x(target)
+    candidates = named | intrinsic.keys()
+    fixed_x = realize_fixed_x and ("rx" in aliases or canonical_for_x)
+    if fixed_x:
+        candidates.add("x")
+    if not candidates:
+        return {}
+
+    from qiskit.circuit.library import RXGate, XGate
+
+    from qbalance.transpile._target_operations import target_alias_source
+
+    eligible: dict[int, np.ndarray] = {}
+    x_mask = None
+    for operation, logical in _local_operations(
+        circuit, lambda bit: bit_index(circuit, bit), candidates
+    ):
+        if operation.num_qubits != 1:
+            continue
+        name = operation.name
+        names: Sequence[str] = intrinsic.get(name, [])
+        if name in named:
+            native = target.operation_from_name(name)
+            if getattr(native, "base_class", None) in (XGate, RXGate) and (
+                target_alias_source(operation, name, native) is not None
+            ):
+                names = (name,)
+        if fixed_x and isinstance(operation, XGate) and operation.base_class is XGate:
+            if x_mask is None:
+                x_mask = _fixed_x_eligibility(
+                    target,
+                    operation,
+                    size,
+                    registrations,
+                    canonical_for_x=canonical_for_x,
+                )
+            allowed = x_mask
+        elif names:
+            allowed = np.asarray(
+                [
+                    any(
+                        _gate_registration_supported(
+                            target, name, operation, (physical,)
+                        )
+                        for name in names
+                    )
+                    for physical in range(size)
+                ],
+                dtype=bool,
+            )
+        else:
+            continue
+        if not allowed.any() or allowed.all():
+            continue
+        previous = eligible.get(logical)
+        eligible[logical] = allowed if previous is None else previous & allowed
+    return eligible
+
+
+def sparse_alias_initial_layout(
+    backend: Any,
+    circuit: Any,
+    *,
+    realize_fixed_x: bool = False,
+    allow_canonical_rx: bool = False,
+) -> Any:
+    """Find distinct physical wires with the circuit's local native aliases."""
+    target = _backend_target(backend)
+    size = getattr(target, "num_qubits", None)
+    if size is None or circuit.num_qubits > size:
+        return None
+    aliases = _local_alias_eligibility(
+        target,
+        circuit,
+        size,
+        named_only=False,
+        realize_fixed_x=realize_fixed_x,
+        allow_canonical_rx=allow_canonical_rx,
+    )
+    if not aliases:
+        return None
+    eligible = _qubit_eligibility(target, circuit, size, aliases=aliases)
+    return _sparse_layout(backend, circuit, size, eligible)
+
+
+def _sparse_layout(
+    backend: Any, circuit: Any, size: int, eligible: dict[int, np.ndarray]
+) -> Any:
+    from qiskit.transpiler import Layout
+
+    degree, interactions = _logical_interactions(circuit, circuit.num_qubits)
+    adjacency = _coupling_adjacency(backend, size) if interactions else None
+    if adjacency is not None:
+        placement = _connected_placement(
+            circuit.num_qubits,
+            degree,
+            interactions,
+            node_error=np.zeros(size),
+            adjacency=adjacency,
+            edge_errors=_edge_errors(backend, adjacency),
+            eligible=eligible,
+            direction_penalty=lambda placement: 0.0,
+        )
+        if placement is None:
+            return None
+        return Layout(dict(zip(circuit.qubits, placement, strict=True)))
+
+    matched = _match_restricted_qubits(eligible, np.ones(size, dtype=bool))
+    if matched is None:
+        return None
+    layout = {
+        circuit.qubits[logical]: physical for physical, logical in matched.items()
+    }
+    free = iter(physical for physical in range(size) if physical not in matched)
+    for qubit in circuit.qubits:
+        if qubit not in layout:
+            layout[qubit] = next(free)
+    return Layout(layout)
+
+
+def _cx_alias_edges(
+    target: Any,
+) -> tuple[dict[str, frozenset[str]], dict[str, Any], dict[tuple[int, int], set[str]]]:
+    """Collect exact ordered CX registrations for states with a sparse safe alias."""
+    from qiskit.circuit.library import CXGate
+
+    from qbalance.transpile._target_operations import target_alias_name_is_safe
+
+    registrations = _registered_gate_names(target)
+    intrinsic: dict[str, frozenset[str]] = {}
+    aliases: dict[str, Any] = {}
+    edges: dict[tuple[int, int], set[str]] = {}
+    for gate in (CXGate(), CXGate(ctrl_state=0)):
+        native = {gate.name, "cx"}
+        names = [
+            name
+            for name in registrations.get(gate.name, ())
+            if (name in native or target_alias_name_is_safe(name, gate))
+            and _gate_registration_supported(target, name, gate, None)
+        ]
+        local = [name for name in names if None not in target[name]]
+        if not any(name not in native for name in local):
+            continue
+        if len(local) == len(names):
+            intrinsic[gate.name] = frozenset(local)
+        for name in local:
+            if name not in native:
+                aliases[name] = target.operation_from_name(name)
+            for pair in target[name]:
+                if pair is not None and _gate_registration_supported(
+                    target, name, gate, pair
+                ):
+                    edges.setdefault(pair, set()).add(name)
+    return intrinsic, aliases, edges
+
+
+def _sparse_cx_alias_layouts(
+    backend: Any, circuit: Any, *, allow_canonical_rx: bool
+) -> Iterator[Any]:
+    """Match ordered calibrated CX edges, then place the unconstrained wires."""
+    target = _backend_target(backend)
+    size = getattr(target, "num_qubits", None)
+    if size is None or circuit.num_qubits > size:
+        return
+    intrinsic, named_aliases, edges = _cx_alias_edges(target)
+    if not edges:
+        return
+
+    from qiskit.circuit.library import CXGate
+    from qiskit.transpiler import Layout
+    from rustworkx import PyDiGraph, digraph_vf2_mapping
+
+    from qbalance.transpile._target_operations import target_alias_source
+
+    required: dict[tuple[int, ...], set[frozenset[str]]] = {}
+    for operation, pair in _logical_operations(
+        circuit,
+        lambda bit: bit_index(circuit, bit),
+        intrinsic.keys() | named_aliases.keys(),
+    ):
+        name = operation.name
+        if isinstance(operation, CXGate) and operation.base_class is CXGate:
+            candidates = intrinsic.get(name)
+        elif (
+            name in named_aliases
+            and target_alias_source(operation, name, named_aliases[name]) is not None
+        ):
+            candidates = frozenset({name})
+        else:
+            continue
+        if candidates:
+            required.setdefault(pair, set()).add(candidates)
+    if not required:
+        return
+
+    aliases = _local_alias_eligibility(
+        target,
+        circuit,
+        size,
+        named_only=False,
+        realize_fixed_x=True,
+        allow_canonical_rx=allow_canonical_rx,
+    )
+    eligible = _qubit_eligibility(target, circuit, size, aliases=aliases)
+
+    logical = PyDiGraph(multigraph=False)
+    indices = {
+        qubit: logical.add_node(qubit)
+        for qubit in sorted({qubit for pair in required for qubit in pair})
+    }
+    for (control, target_qubit), options in required.items():
+        logical.add_edge(indices[control], indices[target_qubit], tuple(options))
+    physical = PyDiGraph(multigraph=False)
+    physical.add_nodes_from(range(size))
+    for (control, target_qubit), registered in sorted(edges.items()):
+        physical.add_edge(control, target_qubit, registered)
+
+    def edge_supports(left: Any, right: Any) -> bool:
+        options, registered = (
+            (left, right) if isinstance(left, tuple) else (right, left)
+        )
+        return all(not registered.isdisjoint(names) for names in options)
+
+    unrestricted = np.ones(size, dtype=bool)
+    matches = digraph_vf2_mapping(
+        physical,
+        logical,
+        node_matcher=lambda wire, qubit: bool(eligible.get(qubit, unrestricted)[wire]),
+        edge_matcher=edge_supports,
+        subgraph=True,
+        induced=False,
+        id_order=False,
+        call_limit=_MAX_CX_LAYOUT_STATES,
+    )
+    wires = np.arange(size)
+    for match in islice(matches, _MAX_REACHABLE_LAYOUTS):
+        placed = {logical[node]: wire for wire, node in match.items()}
+        if len(placed) == circuit.num_qubits:
+            yield Layout({circuit.qubits[q]: wire for q, wire in placed.items()})
+            continue
+        masks = {**eligible, **{q: wires == wire for q, wire in placed.items()}}
+        layout = _sparse_layout(backend, circuit, size, masks)
+        if layout is not None:
+            yield layout
+
+
+def _match_restricted_qubits(
+    eligible: dict[int, np.ndarray], available: np.ndarray
+) -> dict[int, int] | None:
+    # Match the restricted logical wires first. Reassign previous choices
+    # when two gates compete for the same native physical wire.
+    matched: dict[int, int] = {}
+
+    def place(logical: int, seen: set[int]) -> bool:
+        for physical in map(int, np.flatnonzero(eligible[logical] & available)):
+            if physical in seen:
+                continue
+            seen.add(physical)
+            if physical not in matched or place(matched[physical], seen):
+                matched[physical] = logical
+                return True
+        return False
+
+    return matched if all(place(logical, set()) for logical in eligible) else None
 
 
 def _placement_reservations(
@@ -722,6 +1196,29 @@ def _available_placements(
     return choices
 
 
+def _placement_options(
+    order: list[int], eligible: dict[int, np.ndarray]
+) -> Callable[[np.ndarray, int], np.ndarray]:
+    """Keep room for remaining wires without enumerating many alias masks."""
+    if len({mask.tobytes() for mask in eligible.values()}) <= 3:
+        reservations = _placement_reservations(order, eligible)
+        return lambda available, index: _available_placements(
+            available, eligible.get(order[index]), reservations[index]
+        )
+
+    def options(available: np.ndarray, index: int) -> np.ndarray:
+        remaining = {q: eligible[q] for q in order[index + 1 :] if q in eligible}
+        allowed = eligible.get(order[index])
+        choices = available.copy() if allowed is None else available & allowed
+        for physical in np.flatnonzero(choices):
+            free = available.copy()
+            free[physical] = False
+            choices[physical] = _match_restricted_qubits(remaining, free) is not None
+        return choices
+
+    return options
+
+
 def _placement_order(
     n: int,
     deg: np.ndarray,
@@ -755,17 +1252,38 @@ def _native_direction_penalty(
     target: Any, circuit: Any, adjacency: List[Set[int]]
 ) -> Callable[[dict[int, int]], float]:
     """Price asymmetric calibrations for native, parameter-free two-qubit gates."""
-    gates = Counter(
-        (
-            getattr(operation, "name", ""),
-            bit_index(circuit, qubits[0]),
-            bit_index(circuit, qubits[1]),
-        )
-        for operation, qubits, _ in executable_instruction_parts(circuit.data)
-        if len(qubits) == 2
-        and _is_operation(operation)
-        and not getattr(operation, "params", ())
-    )
+
+    def native_weights(
+        block: Any, logical: Callable[[Any], int]
+    ) -> dict[tuple[str, int, int], float]:
+        weights: dict[tuple[str, int, int], float] = {}
+        for operation, qubits, _ in executable_instruction_parts(
+            block.data, resolve_literals=True
+        ):
+            if not _is_operation(operation):
+                continue
+            outer = tuple(logical(qubit) for qubit in qubits)
+
+            def block_weights(
+                child: Any, outer: tuple[int, ...] = outer
+            ) -> dict[tuple[str, int, int], float]:
+                return native_weights(child, lambda bit: outer[bit_index(child, bit)])
+
+            nested = control_flow_cost(
+                operation,
+                block_weights,
+                repeat=_repeated_weights,
+                worst=_heaviest_weights,
+            )
+            if nested is not None:
+                for pair, weight in nested.items():
+                    weights[pair] = weights.get(pair, 0.0) + weight
+            elif len(outer) == 2 and not getattr(operation, "params", ()):
+                pair = (getattr(operation, "name", ""), outer[0], outer[1])
+                weights[pair] = weights.get(pair, 0.0) + 1.0
+        return weights
+
+    gates = native_weights(circuit, lambda bit: bit_index(circuit, bit))
 
     def penalty(placement: dict[int, int]) -> float:
         cost = 0.0
@@ -861,7 +1379,7 @@ def _connected_placement(
         partners[a].append((b, weight))
         partners[b].append((a, weight))
     order = _placement_order(n, deg, weights, eligible)
-    reservations = _placement_reservations(order, eligible)
+    placement_options = _placement_options(order, eligible)
 
     def local_score(p: int) -> float:
         incident = sorted(
@@ -872,9 +1390,7 @@ def _connected_placement(
     starts = sorted(range(size), key=lambda p: (local_score(p), p))
     best: Optional[Tuple[float, List[int]]] = None
     reachable_layouts = 0
-    first_choices = _available_placements(
-        np.ones(size, dtype=bool), eligible.get(order[0]), reservations[0]
-    )
+    first_choices = placement_options(np.ones(size, dtype=bool), 0)
     for start in starts:
         if not first_choices[start]:
             continue
@@ -886,11 +1402,7 @@ def _connected_placement(
             placed_partners = [
                 (placement[k], w) for k, w in partners[logical] if k in placement
             ]
-            free = np.flatnonzero(
-                _available_placements(
-                    is_free, eligible.get(logical), reservations[index]
-                )
-            )
+            free = np.flatnonzero(placement_options(is_free, index))
             if free.size == 0:
                 break
             # Routing hops decide first, so the error cost -- the expensive
@@ -967,7 +1479,8 @@ def noise_aware_initial_layout(backend: Any, circuit: Any) -> Optional[Any]:
     best-scoring qubits are assigned to the busiest logical qubits. A
     measured logical qubit requires a physical qubit that supports readout.
     When native reset is available on only part of a target, reset operations
-    are placed on that part.
+    are placed on that part. Verified named X and RX pulses use wires that
+    support their specific target registration.
 
     Args:
         backend: Backend (or backend-like handle) providing calibration data.
@@ -1019,7 +1532,13 @@ def noise_aware_initial_layout(backend: Any, circuit: Any) -> Optional[Any]:
     # quality higher is better: readout fidelity first, coherence a tie-breaker
     qualities = (1.0 - ro) + _COHERENCE_WEIGHT * (t1 + t2)
 
-    eligible = _qubit_eligibility(_backend_target(backend), circuit, phys_n)
+    target = _backend_target(backend)
+    eligible = _qubit_eligibility(
+        target,
+        circuit,
+        phys_n,
+        aliases=_local_alias_eligibility(target, circuit, phys_n, named_only=True),
+    )
     adjacency = _coupling_adjacency(backend, phys_n) if weights else None
     if adjacency is not None:
         edge_errors = _edge_errors(backend, adjacency)
