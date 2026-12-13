@@ -63,6 +63,13 @@ def _standard_operations() -> dict[str, Any]:
     return dict(get_standard_gate_name_mapping())
 
 
+@cache
+def _standard_operation_classes() -> frozenset[type]:
+    return frozenset(
+        operation.base_class for operation in _standard_operations().values()
+    )
+
+
 def target_operation_matches(operation: Any, registered: Any) -> bool:
     """Check the identity of an operation independently of its target name."""
     if isinstance(registered, type):
@@ -77,18 +84,22 @@ def target_operation_matches(operation: Any, registered: Any) -> bool:
         or operation.ctrl_state != registered.ctrl_state
     ):
         return False
-    if registered_class is ControlledGate:
+    if registered_class in _standard_operation_classes():
+        return True
+    if isinstance(registered, ControlledGate):
         if (
-            type(operation) is not ControlledGate
-            or type(registered) is not ControlledGate
-            or not target_operation_matches(operation.base_gate, registered.base_gate)
-        ):
+            registered_class is ControlledGate
+            and (
+                type(operation) is not ControlledGate
+                or type(registered) is not ControlledGate
+            )
+        ) or not target_operation_matches(operation.base_gate, registered.base_gate):
             return False
         # Open controls generate a public definition containing a closed copy
         # of this operation. Compare the stored implementations directly.
         expected = registered._definition
         actual = operation._definition
-    elif registered_class in (Gate, Instruction):
+    elif isinstance(registered, Gate) or registered_class is Instruction:
         expected = registered.definition
         actual = operation.definition
     else:

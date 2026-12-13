@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from struct import Struct
 from typing import Any, Protocol
@@ -18,10 +19,14 @@ _INLINE_ELEMENT = Struct("!HQ16sQ")
 _INDEXED_ELEMENT = Struct("!HQ")
 _EXPRESSION = Struct("!QQ")
 _REPLAY = Struct("!Bc16sc16s")
+_REPLAY_LEFT = Struct("!Bc").size
+_REPLAY_RIGHT = Struct("!Bc16sc").size
 _REPLAY_OPCODES = frozenset((*range(15), *range(16, 21), 255))
 _REPLAY_OPERANDS = b"ifcpnse"
 _SYMBOL = Struct("!ccQ")
 _PARAMETER = Struct("!H16s")
+_U64 = Struct("!Q")
+_MAP_ITEM = Struct("!HcH")
 
 
 class _Cursor(Protocol):
@@ -159,3 +164,83 @@ def normalize_parameter(tag: bytes, payload: bytes, vectors: VectorMap | None) -
     if tag == b"e":
         return _normalize_expression(payload, vectors)
     return payload
+
+
+def visit_complex_replay_operands(
+    data: bytes, version: int, visit_operand: Callable[[int], None]
+) -> None:
+    """Locate complex operands inside a complete parameter expression."""
+
+    def advance(position: int, size: int, end: int) -> int:
+        if size > end - position:
+            raise ValueError("Truncated QPY parameter expression")
+        return position + size
+
+    def walk_mapping(position: int, end: int) -> None:
+        header_end = advance(position, _U64.size, end)
+        (count,) = _U64.unpack_from(data, position)
+        position = header_end
+        for _ in range(count):
+            header_end = advance(position, _MAP_ITEM.size, end)
+            key_size, tag, size = _MAP_ITEM.unpack_from(data, position)
+            position = advance(header_end, key_size, end)
+            stop = advance(position, size, end)
+            if tag == b"e" and walk_expression(position, stop) != stop:
+                raise ValueError("Unexpected data in QPY parameter binding")
+            position = stop
+        if position != end:
+            raise ValueError("Unexpected data in QPY parameter substitution")
+
+    def walk_expression(position: int, end: int) -> int:
+        replay_start = advance(position, _EXPRESSION.size, end)
+        symbol_count, replay_size = _EXPRESSION.unpack_from(data, position)
+        replay_end = advance(replay_start, replay_size, end)
+        position = replay_start
+        while position < replay_end:
+            stop = advance(position, _REPLAY.size, replay_end)
+            opcode, lhs, left, rhs, right = _REPLAY.unpack_from(data, position)
+            if lhs == b"u" and rhs == b"n" and opcode in (13, 15):
+                (size,) = _U64.unpack_from(left)
+                mapping_end = advance(stop, size, replay_end)
+                walk_mapping(stop, mapping_end)
+                position = mapping_end
+                continue
+            if (
+                opcode not in _REPLAY_OPCODES
+                or lhs not in _REPLAY_OPERANDS
+                or rhs not in _REPLAY_OPERANDS
+            ):
+                raise ValueError("Unsupported QPY parameter expression replay entry")
+            if lhs == b"c" and left[:8] != left[8:]:
+                visit_operand(position + _REPLAY_LEFT)
+            if rhs == b"c" and right[:8] != right[8:]:
+                visit_operand(position + _REPLAY_RIGHT)
+            position = stop
+
+        for _ in range(symbol_count):
+            header_end = advance(position, _SYMBOL.size, end)
+            symbol, value, value_size = _SYMBOL.unpack_from(data, position)
+            position = header_end
+            if symbol == b"p":
+                header_end = advance(position, _PARAMETER.size, end)
+                name_size, _ = _PARAMETER.unpack_from(data, position)
+                position = advance(header_end, name_size, end)
+            elif symbol == b"v":
+                if version >= 18:
+                    position = advance(position, _INDEXED_ELEMENT.size, end)
+                else:
+                    header_end = advance(position, _INLINE_ELEMENT.size, end)
+                    name_size, _, _, _ = _INLINE_ELEMENT.unpack_from(data, position)
+                    position = advance(header_end, name_size, end)
+            elif symbol == b"e":
+                position = walk_expression(position, end)
+            else:
+                raise ValueError("Unknown QPY parameter expression symbol")
+            stop = advance(position, value_size, end)
+            if value == b"e" and walk_expression(position, stop) != stop:
+                raise ValueError("Unexpected data in QPY parameter expression symbol")
+            position = stop
+        return position
+
+    if walk_expression(0, len(data)) != len(data):
+        raise ValueError("Unexpected data after QPY parameter expression")

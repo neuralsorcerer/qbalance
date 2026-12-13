@@ -294,13 +294,21 @@ def test_summary_keeps_comparison_when_delta_underflows(measured_workload):
             0.1,
         ),
         ("depth", 2**53, 2**53 + 1, 1.0),
+        ("estimated_error", Decimal("0.5"), Decimal("0.5000000000000000001"), 1.0),
+        ("estimated_error", Fraction(1, 2), Fraction(1, 2) + Fraction(1, 2**60), 1.0),
     ],
-    ids=["adjacent-floats", "large-integers"],
+    ids=[
+        "adjacent-floats",
+        "large-integers",
+        "decimals",
+        "fractions",
+    ],
 )
 def test_rounding_shared_weighted_terms_does_not_hide_a_regression(
     measured_workload, monkeypatch, allow_regression, key, baseline, candidate, weight
 ):
-    assert weight * baseline == weight * candidate
+    objective = Objective({key: weight})
+    assert objective.score({key: baseline}) == objective.score({key: candidate})
 
     baseline_spec = StrategySpec(optimization_level=1, routing_method="sabre")
     candidate_spec = StrategySpec(optimization_level=3)
@@ -313,7 +321,7 @@ def test_rounding_shared_weighted_terms_does_not_hide_a_regression(
 
     monkeypatch.setattr(workload, "_evaluate_candidate", evaluate)
     result = measured_workload.adjust(
-        objective={key: weight},
+        objective=objective,
         strategies=[candidate_spec],
         allow_regression=allow_regression,
     )
@@ -321,7 +329,7 @@ def test_rounding_shared_weighted_terms_does_not_hide_a_regression(
     if allow_regression:
         assert result.selections["trial"].spec == candidate_spec
         assert diagnostics["objective_improved"] is False
-        assert diagnostics["objective_delta"] == weight * (candidate - baseline)
+        assert diagnostics["objective_delta"] == weight * float(candidate - baseline)
     else:
         assert result.selections["trial"].spec == baseline_spec
         assert (
@@ -330,13 +338,21 @@ def test_rounding_shared_weighted_terms_does_not_hide_a_regression(
 
 
 @pytest.mark.parametrize("pareto", [False, True])
+@pytest.mark.parametrize(
+    "fast_time, slow_time, weight",
+    [
+        (0.010000000000000005, math.nextafter(0.010000000000000005, math.inf), 0.1),
+        (Decimal("0.5"), Decimal("0.5000000000000000001"), 1.0),
+    ],
+    ids=["adjacent-floats", "decimals"],
+)
 def test_candidate_selection_resolves_equal_rounded_scores(
-    measured_workload, monkeypatch, pareto
+    measured_workload, monkeypatch, pareto, fast_time, slow_time, weight
 ):
-    fast_time = 0.010000000000000005
-    slow_time = math.nextafter(fast_time, math.inf)
-    weight = 0.1
-    assert weight * fast_time == weight * slow_time
+    objective = Objective({"compile_time_s": weight})
+    assert objective.score({"compile_time_s": fast_time}) == objective.score(
+        {"compile_time_s": slow_time}
+    )
     slow = StrategySpec(optimization_level=0)
     fast = StrategySpec(optimization_level=3)
 
@@ -348,7 +364,7 @@ def test_candidate_selection_resolves_equal_rounded_scores(
 
     monkeypatch.setattr(workload, "_evaluate_candidate", evaluate)
     result = measured_workload.adjust(
-        objective={"compile_time_s": weight},
+        objective=objective,
         strategies=[slow, fast],
         pareto=pareto,
     )
@@ -452,6 +468,9 @@ def test_workload_distribution_reports_keep_exact_metric_values(
 
     assert result.covars()["estimated_error"] == {"emd": gap, "cvm": gap, "ks": 1.0}
     assert result.covars()["depth"] == {"emd": 1.0, "cvm": 1.0, "ks": 1.0}
+    deltas = result.selection_diagnostics()["trial"]["metric_deltas"]
+    assert deltas["estimated_error"]["delta"] == gap
+    assert deltas["depth"]["delta"] == 1.0
     assert "dist[depth]: EMD=1  CVM=1  KS=1" in result.summary()
 
 

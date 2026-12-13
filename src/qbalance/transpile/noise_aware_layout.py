@@ -483,7 +483,7 @@ def _relative_to_median(values: list[Optional[float]]) -> np.ndarray:
 _SWAP_GATE_COUNT = 3.0
 # Compare up to this many reachable placements grown from promising starts.
 _MAX_REACHABLE_LAYOUTS = 24
-_MAX_CX_LAYOUT_STATES = 100_000
+_MAX_ORDERED_LAYOUT_STATES = 100_000
 _DEFAULT_EDGE_ERROR = 0.01
 # IBM calibration snapshots report an out-of-service coupler with error 1.0.
 _BROKEN_EDGE_ERROR = 1.0
@@ -866,9 +866,9 @@ def _local_alias_eligibility(
     }
     named = {
         name
-        for pulse in ("x", "rx")
-        for name in aliases.get(pulse, ())
-        if name != pulse
+        for intrinsic, names in aliases.items()
+        for name in names
+        if name != intrinsic
     }
     intrinsic = {} if named_only else aliases
     canonical_for_x = False
@@ -889,7 +889,7 @@ def _local_alias_eligibility(
     if not candidates:
         return {}
 
-    from qiskit.circuit.library import RXGate, XGate
+    from qiskit.circuit.library import XGate
 
     from qbalance.transpile._target_operations import target_alias_source
 
@@ -904,9 +904,7 @@ def _local_alias_eligibility(
         names: Sequence[str] = intrinsic.get(name, [])
         if name in named:
             native = target.operation_from_name(name)
-            if getattr(native, "base_class", None) in (XGate, RXGate) and (
-                target_alias_source(operation, name, native) is not None
-            ):
+            if target_alias_source(operation, name, native) is not None:
                 names = (name,)
         if fixed_x and isinstance(operation, XGate) and operation.base_class is XGate:
             if x_mask is None:
@@ -947,7 +945,7 @@ def sparse_alias_initial_layout(
     realize_fixed_x: bool = False,
     allow_canonical_rx: bool = False,
 ) -> Any:
-    """Find distinct physical wires with the circuit's local native aliases."""
+    """Find distinct physical wires for local gates, measurements, and resets."""
     target = _backend_target(backend)
     size = getattr(target, "num_qubits", None)
     if size is None or circuit.num_qubits > size:
@@ -960,9 +958,9 @@ def sparse_alias_initial_layout(
         realize_fixed_x=realize_fixed_x,
         allow_canonical_rx=allow_canonical_rx,
     )
-    if not aliases:
-        return None
     eligible = _qubit_eligibility(target, circuit, size, aliases=aliases)
+    if not eligible:
+        return None
     return _sparse_layout(backend, circuit, size, eligible)
 
 
@@ -1001,80 +999,86 @@ def _sparse_layout(
     return Layout(layout)
 
 
-def _cx_alias_edges(
-    target: Any,
-) -> tuple[dict[str, frozenset[str]], dict[str, Any], dict[tuple[int, int], set[str]]]:
-    """Collect exact ordered CX registrations for states with a sparse safe alias."""
+def _ordered_alias_requirements(
+    target: Any, circuit: Any
+) -> tuple[dict[tuple[int, ...], set[frozenset[str]]], dict[tuple[int, int], set[str]]]:
+    """Match each two-qubit operation to its eligible registration names."""
+    from qiskit.circuit import Gate
     from qiskit.circuit.library import CXGate
 
-    from qbalance.transpile._target_operations import target_alias_name_is_safe
+    from qbalance.transpile._target_operations import (
+        target_alias_name_is_safe,
+        target_alias_source,
+    )
 
     registrations = _registered_gate_names(target)
-    intrinsic: dict[str, frozenset[str]] = {}
-    aliases: dict[str, Any] = {}
-    edges: dict[tuple[int, int], set[str]] = {}
-    for gate in (CXGate(), CXGate(ctrl_state=0)):
-        native = {gate.name, "cx"}
-        names = [
-            name
-            for name in registrations.get(gate.name, ())
-            if (name in native or target_alias_name_is_safe(name, gate))
-            and _gate_registration_supported(target, name, gate, None)
-        ]
-        local = [name for name in names if None not in target[name]]
-        if not any(name not in native for name in local):
+    aliases = {
+        intrinsic: names
+        for intrinsic, names in registrations.items()
+        if any(name != intrinsic for name in names)
+    }
+    if not aliases:
+        return {}, {}
+    named = {
+        name
+        for intrinsic, names in aliases.items()
+        for name in names
+        if name != intrinsic and None not in target[name]
+    }
+    required: dict[tuple[int, ...], set[frozenset[str]]] = {}
+    for operation, pair in _logical_operations(
+        circuit, lambda bit: bit_index(circuit, bit), aliases.keys() | named
+    ):
+        if len(pair) != 2 or not isinstance(operation, Gate):
             continue
-        if len(local) == len(names):
-            intrinsic[gate.name] = frozenset(local)
-        for name in local:
-            if name not in native:
-                aliases[name] = target.operation_from_name(name)
-            for pair in target[name]:
-                if pair is not None and _gate_registration_supported(
-                    target, name, gate, pair
-                ):
-                    edges.setdefault(pair, set()).add(name)
-    return intrinsic, aliases, edges
+        native = operation.name
+        if (
+            native in named
+            and target_alias_source(
+                operation, native, target.operation_from_name(native)
+            )
+            is not None
+        ):
+            candidates = frozenset({native})
+        else:
+            canonical = {native}
+            if operation.base_class is CXGate:
+                # Older Qiskit targets may register open CX as 'cx'.
+                canonical.add("cx")
+            candidates = frozenset(
+                name
+                for name in aliases.get(native, ())
+                if (name in canonical or target_alias_name_is_safe(name, operation))
+                and _gate_registration_supported(target, name, operation, None)
+            )
+            if candidates <= canonical or any(
+                None in target[name] for name in candidates
+            ):
+                continue
+        required.setdefault(pair, set()).add(candidates)
+
+    edges: dict[tuple[int, int], set[str]] = {}
+    names = {name for groups in required.values() for group in groups for name in group}
+    for name in names:
+        for pair in target[name]:
+            edges.setdefault(pair, set()).add(name)
+    return required, edges
 
 
-def _sparse_cx_alias_layouts(
+def _sparse_ordered_alias_layouts(
     backend: Any, circuit: Any, *, allow_canonical_rx: bool
 ) -> Iterator[Any]:
-    """Match ordered calibrated CX edges, then place the unconstrained wires."""
+    """Match ordered calibrated edges, then place the unconstrained wires."""
     target = _backend_target(backend)
     size = getattr(target, "num_qubits", None)
     if size is None or circuit.num_qubits > size:
         return
-    intrinsic, named_aliases, edges = _cx_alias_edges(target)
-    if not edges:
-        return
-
-    from qiskit.circuit.library import CXGate
-    from qiskit.transpiler import Layout
-    from rustworkx import PyDiGraph, digraph_vf2_mapping
-
-    from qbalance.transpile._target_operations import target_alias_source
-
-    required: dict[tuple[int, ...], set[frozenset[str]]] = {}
-    for operation, pair in _logical_operations(
-        circuit,
-        lambda bit: bit_index(circuit, bit),
-        intrinsic.keys() | named_aliases.keys(),
-    ):
-        name = operation.name
-        if isinstance(operation, CXGate) and operation.base_class is CXGate:
-            candidates = intrinsic.get(name)
-        elif (
-            name in named_aliases
-            and target_alias_source(operation, name, named_aliases[name]) is not None
-        ):
-            candidates = frozenset({name})
-        else:
-            continue
-        if candidates:
-            required.setdefault(pair, set()).add(candidates)
+    required, edges = _ordered_alias_requirements(target, circuit)
     if not required:
         return
+
+    from qiskit.transpiler import Layout
+    from rustworkx import PyDiGraph, digraph_vf2_mapping
 
     aliases = _local_alias_eligibility(
         target,
@@ -1091,12 +1095,12 @@ def _sparse_cx_alias_layouts(
         qubit: logical.add_node(qubit)
         for qubit in sorted({qubit for pair in required for qubit in pair})
     }
-    for (control, target_qubit), options in required.items():
-        logical.add_edge(indices[control], indices[target_qubit], tuple(options))
+    for (first, second), options in required.items():
+        logical.add_edge(indices[first], indices[second], tuple(options))
     physical = PyDiGraph(multigraph=False)
     physical.add_nodes_from(range(size))
-    for (control, target_qubit), registered in sorted(edges.items()):
-        physical.add_edge(control, target_qubit, registered)
+    for (first, second), registered in sorted(edges.items()):
+        physical.add_edge(first, second, registered)
 
     def edge_supports(left: Any, right: Any) -> bool:
         options, registered = (
@@ -1113,7 +1117,7 @@ def _sparse_cx_alias_layouts(
         subgraph=True,
         induced=False,
         id_order=False,
-        call_limit=_MAX_CX_LAYOUT_STATES,
+        call_limit=_MAX_ORDERED_LAYOUT_STATES,
     )
     wires = np.arange(size)
     for match in islice(matches, _MAX_REACHABLE_LAYOUTS):
@@ -1448,11 +1452,11 @@ def _uncoupled_placement(
         range(len(deg)), key=lambda q: (q not in eligible, -deg[q], q)
     )
     physical_order = np.argsort(-qualities, kind="stable")
-    reservations = _placement_reservations(logical_order, eligible)
+    placement_options = _placement_options(logical_order, eligible)
     available = np.ones(len(qualities), dtype=bool)
     placement = [0] * len(deg)
-    for logical, reserved in zip(logical_order, reservations, strict=True):
-        mask = _available_placements(available, eligible.get(logical), reserved)
+    for index, logical in enumerate(logical_order):
+        mask = placement_options(available, index)
         choices = physical_order[mask[physical_order]]
         if not choices.size:
             return None
@@ -1479,8 +1483,8 @@ def noise_aware_initial_layout(backend: Any, circuit: Any) -> Optional[Any]:
     best-scoring qubits are assigned to the busiest logical qubits. A
     measured logical qubit requires a physical qubit that supports readout.
     When native reset is available on only part of a target, reset operations
-    are placed on that part. Verified named X and RX pulses use wires that
-    support their specific target registration.
+    are placed on that part. Verified one-qubit aliases use wires that support
+    their specific target registration.
 
     Args:
         backend: Backend (or backend-like handle) providing calibration data.

@@ -315,6 +315,55 @@ def test_aer_retries_control_flow_without_allocating_idle_trailing_wires(
     assert circuit == original
 
 
+@pytest.mark.parametrize("memory", [False, True])
+def test_aer_batch_retry_preserves_shots_and_seeded_readout(memory):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+
+    def make_circuit(name):
+        return QuantumCircuit(
+            QuantumRegister(5, "q"),
+            ClassicalRegister(1, "out"),
+            ClassicalRegister(1, "selector"),
+            name=name,
+        )
+
+    before = make_circuit("before")
+    before.h(0)
+    before.measure([0, 1], [0, 1])
+    dynamic = make_circuit("dynamic")
+    dynamic.measure(1, 1)
+    with dynamic.if_test((dynamic.clbits[1], 0)):
+        dynamic.x(3)
+    with dynamic.if_test((dynamic.clbits[1], 1)):
+        dynamic.z(0)
+    dynamic.h(3)
+    dynamic.measure(3, 0)
+    after = make_circuit("after")
+    after.h(0)
+    after.x(1)
+    after.measure([0, 1], [0, 1])
+
+    backend = aer.AerSimulator(method="statevector", max_parallel_threads=1)
+    circuits = [before, dynamic, after]
+    options = {"shots": 301, "seed_simulator": 2**63 - 20, "memory": memory}
+    job = runner._submit_backend_job(backend.run, circuits, options)
+    result = runner._backend_job_result(job, backend.run, circuits, options)
+    reference = backend.run(circuits, enable_truncation=False, **options).result()
+
+    assert result.success
+    assert [entry.header["name"] for entry in result.results] == [
+        "before",
+        "dynamic",
+        "after",
+    ]
+    assert [entry.shots for entry in result.results] == [301] * 3
+    assert [entry.data.to_dict() for entry in result.results] == [
+        entry.data.to_dict() for entry in reference.results
+    ]
+    assert backend.options.enable_truncation is True
+
+
 @pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
 def test_run_counts_rejects_circuit_with_only_unreachable_measurements(jump):
     from qiskit import QuantumCircuit
@@ -466,6 +515,9 @@ def test_run_counts_keeps_qiskit_dit_validation():
         ({"0b1": np.timedelta64(3, "ns")}, "non-negative integers"),
         ({np.timedelta64(1, "ns"): 3}, "Invalid backend count key"),
         ({"not-binary": 3}, "Invalid backend count key"),
+        ({"+1": 3}, "Invalid backend count key"),
+        ({"-0": 3}, "Invalid backend count key"),
+        ({"1\t": 3}, "Invalid backend count key"),
     ],
 )
 def test_run_counts_rejects_invalid_backend_histograms(histogram, message):
@@ -619,7 +671,7 @@ def test_aer_allows_remapped_measurements_and_ignores_dead_classical_operands():
 
 
 @pytest.mark.parametrize("value", [0, 2])
-@pytest.mark.parametrize("use", ["if", "store", "while"])
+@pytest.mark.parametrize("use", ["if", "store", "switch", "while"])
 def test_affected_aer_lowers_uint_to_bool_cast(monkeypatch, use, value):
     aer = pytest.importorskip("qiskit_aer")
     from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
@@ -639,6 +691,13 @@ def test_affected_aer_lowers_uint_to_bool_cast(monkeypatch, use, value):
         circuit.measure(0, output[0])
         with circuit.for_loop(range(1)):
             circuit.store(output[0], expr.logic_not(condition))
+    elif use == "switch":
+        with circuit.switch(condition) as case:
+            with case(1):
+                circuit.x(0)
+            with case(case.DEFAULT):
+                circuit.id(0)
+        circuit.measure(0, output[0])
     else:
         with circuit.while_loop(condition):
             circuit.x(0)
@@ -650,6 +709,29 @@ def test_affected_aer_lowers_uint_to_bool_cast(monkeypatch, use, value):
     bit = int(not value) if use == "store" else int(bool(value))
     assert runner.run_counts(aer.AerSimulator(), circuit, shots=4) == {
         f"{bit} {value:02b}": 4
+    }
+    assert circuit == original
+
+
+@pytest.mark.parametrize("selector", [False, True])
+def test_affected_aer_lowers_boolean_switch_with_only_a_false_case(selector):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    circuit = QuantumCircuit(2, 2)
+    if selector:
+        circuit.x(0)
+    circuit.measure(0, 0)
+    with circuit.for_loop(range(1)):
+        with circuit.switch(expr.logic_not(circuit.clbits[0])) as case:
+            with case(0):
+                circuit.x(1)
+    circuit.measure(1, 1)
+    original = circuit.copy()
+
+    assert runner.run_counts(aer.AerSimulator(), circuit, shots=8) == {
+        ("11" if selector else "00"): 8
     }
     assert circuit == original
 
@@ -933,6 +1015,11 @@ def test_aer_ignores_standalone_reads_after_loop_jumps(jump, boolean, conditiona
         ((1.0, 2.0, 3.0), [1.0, 3.0, 3.0], [1, 3, 3]),
         ((1.0, 3.0, 5.0), [1.0, 3.0, 5.0], [1, 3, 5]),
         ((5.0, 1.0, 2.0, 1.0, 3.0), [5.0, 1.0, 3.0, 1.0, 3.0], [1, 5, 3, 3]),
+        (
+            (2**53 + 3, 2**53 + 5),
+            [2**53 + 3, 2**53 + 5],
+            [1, 2**53 + 3, 2**53 + 5],
+        ),
     ],
 )
 def test_zne_folded_runs_use_separate_seeds(monkeypatch, factors, realized, executed):

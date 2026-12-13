@@ -11,7 +11,8 @@ from __future__ import annotations
 from functools import cache
 from typing import Any
 
-from qbalance._qpy import _uses_rust_qpy
+from qbalance._qpy import _has_unsafe_complex_replay, _uses_rust_qpy
+from qbalance._qpy_library_instructions import needs_library_transport
 
 
 @cache
@@ -116,6 +117,10 @@ def cache_safe_circuit(circuit: Any, *, for_storage: bool = False) -> bool:
         # Simplification and gradients can change the replay's symbol set.
         return replay_parameters != parameters
 
+    unsafe_expression = (
+        _has_unsafe_complex_replay if rust_writer else unsafe_python_expression
+    )
+
     def visit_circuit(value: Any, rewritten: bool, repairs_annotations: bool) -> bool:
         identity = id(value)
         if type(value) is not QuantumCircuit or identity in visiting:
@@ -126,7 +131,7 @@ def cache_safe_circuit(circuit: Any, *, for_storage: bool = False) -> bool:
             register.name.startswith("\x00") for register in value.cregs
         ):
             return False
-        if not rust_writer and unsafe_python_expression(value.global_phase):
+        if unsafe_expression(value.global_phase):
             return False
         if not rust_writer and value.parameters:
             # The circuit can still track symbols that were discarded when
@@ -159,8 +164,8 @@ def cache_safe_circuit(circuit: Any, *, for_storage: bool = False) -> bool:
             return False
         visiting.add(identity)
         try:
-            if not rust_writer and any(
-                unsafe_python_expression(parameter)
+            if any(
+                unsafe_expression(parameter)
                 for parameter in getattr(operation, "params", ())
             ):
                 return False
@@ -234,7 +239,9 @@ def cache_safe_circuit(circuit: Any, *, for_storage: bool = False) -> bool:
                     ),
                 ):
                     return False
-            if kind in (Gate, Instruction, ControlledGate):
+            if kind in (Gate, Instruction, ControlledGate) or needs_library_transport(
+                operation
+            ):
                 # QPY archives these definitions. Do not expand the lazy
                 # definitions of standard gates which QPY stores by name.
                 definition = operation._definition

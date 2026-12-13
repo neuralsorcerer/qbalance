@@ -32,6 +32,7 @@ from qbalance.transpile.pipeline import _backend_basis_gates
 from qbalance.transpile.suppression import apply_measurement_untwirl_counts
 from qbalance.utils import atomic_write_bytes, dump_json
 from qbalance.workflow.workload import _entropy_from_counts
+from tests.circuit_comparison import without_final_measurements
 
 
 def test_backend_basis_gates_reads_the_target_operation_names():
@@ -346,7 +347,7 @@ def test_rebase_translates_a_narrower_circuit_without_relaying_it_out():
     assert rebased.find_bit(measurement.clbits[0]).index == 0
 
     def probabilities(circuit):
-        unmeasured = circuit.remove_final_measurements(inplace=False)
+        unmeasured = without_final_measurements(circuit)
         return Statevector.from_instruction(unmeasured).probabilities_dict()
 
     expected, actual = probabilities(narrow), probabilities(rebased)

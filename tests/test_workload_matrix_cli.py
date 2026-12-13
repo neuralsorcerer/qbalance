@@ -42,8 +42,10 @@ def test_cutting_and_workload_and_matrix_and_cli(monkeypatch, tmp_path):
     cutting_mod.DeviceConstraints = lambda qubits_per_subcircuit: types.SimpleNamespace(
         qubits_per_subcircuit=qubits_per_subcircuit
     )
-    cutting_mod.OptimizationParameters = lambda max_backjumps, max_gamma: (
-        types.SimpleNamespace(max_backjumps=max_backjumps, max_gamma=max_gamma)
+    cutting_mod.OptimizationParameters = lambda seed, max_backjumps, max_gamma: (
+        types.SimpleNamespace(
+            seed=seed, max_backjumps=max_backjumps, max_gamma=max_gamma
+        )
     )
     cutting_mod.find_cuts = lambda circuit, optimization, constraints: (
         circuit,
@@ -2991,6 +2993,43 @@ def test_matrix_output_is_written_atomically(tmp_path, monkeypatch):
     # The previous file is untouched and no partial artifact is left beside it.
     assert out_json.read_text(encoding="utf-8") == "previous results"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["ds_atomic", "matrix.json"]
+
+
+@pytest.mark.parametrize("redirect_output", [False, True])
+def test_matrix_checks_source_generation_for_output_in_a_subdirectory(
+    tmp_path, monkeypatch, redirect_output
+):
+    from qiskit import QuantumCircuit
+
+    from qbalance.dataset import save_dataset
+
+    root = tmp_path / "dataset"
+    save_dataset(root, [QuantumCircuit(1, name="before")])
+    output = root / "reports" / "matrix.json"
+    replacement_output = (
+        tmp_path / "other_results" / "matrix.json" if redirect_output else output
+    )
+
+    def replace_dataset(*args, **kwargs):
+        save_dataset(root, [QuantumCircuit(1, name="after")], overwrite=True)
+        replacement_output.parent.mkdir()
+        replacement_output.write_text("replacement result", encoding="utf-8")
+        if redirect_output:
+            try:
+                output.parent.symlink_to(
+                    replacement_output.parent, target_is_directory=True
+                )
+            except OSError:
+                pytest.skip("directory symlinks are unavailable")
+        return {"depth": 1}
+
+    monkeypatch.setattr(matrix_mod, "resolve_backend", lambda spec: object())
+    monkeypatch.setattr(matrix_mod, "_evaluate_trial", replace_dataset)
+
+    with pytest.raises(ValueError, match=r"Dataset directory .* changed"):
+        matrix_mod.run_matrix(root, ["b"], [StrategySpec()], output)
+
+    assert replacement_output.read_text(encoding="utf-8") == "replacement result"
 
 
 def test_documented_adjust_parameters_match_the_signature():

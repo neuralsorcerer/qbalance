@@ -4,9 +4,10 @@ from math import atan2, cos, inf, isnan, nan, nextafter, pi, sin, tau, ulp
 from types import MethodType, SimpleNamespace
 
 import pytest
-from qiskit import QuantumCircuit
+from qiskit import ClassicalRegister, QuantumCircuit
 from qiskit.circuit import (
     AnnotatedOperation,
+    Clbit,
     ControlledGate,
     ControlModifier,
     Delay,
@@ -57,6 +58,46 @@ from qbalance.transpile.suppression import (
     build_dd_pass_manager,
     build_timing_pass_manager,
 )
+from tests.circuit_comparison import without_final_measurements
+
+
+@pytest.mark.parametrize("layout_method", [None, "qbalance_noise_aware"])
+def test_compile_stock_aer_builds_one_target_per_call(monkeypatch, layout_method):
+    aer_simulator = pytest.importorskip("qiskit_aer").AerSimulator
+    backend = aer_simulator()
+    backend.set_max_qubits(2)
+    configuration = aer_simulator.configuration
+    builds = 0
+
+    def count_configuration(simulator):
+        nonlocal builds
+        builds += 1
+        return configuration(simulator)
+
+    monkeypatch.setattr(aer_simulator, "configuration", count_configuration)
+    circuit = QuantumCircuit(2, global_phase=0.37)
+    circuit.h(0)
+    circuit.cx(0, 1)
+    spec = StrategySpec(optimization_level=0, layout_method=layout_method)
+
+    first, _ = pipeline.compile_one(circuit, backend, spec)
+
+    assert builds == 1
+    assert first.count_ops()["h"] == 1
+    backend.set_options(method="statevector", basis_gates=["u", "cx"])
+    backend.set_max_qubits(2)
+    before_second = builds
+
+    second, _ = pipeline.compile_one(circuit, backend, spec)
+
+    assert builds == before_second + 1
+    assert second.count_ops()["u"] == 1
+    expected = Operator(circuit).data
+    for compiled in (first, second):
+        assert compiled.num_qubits == circuit.num_qubits
+        assert Operator.from_circuit(compiled).data == pytest.approx(
+            expected, abs=1e-14
+        )
 
 
 @pytest.mark.parametrize("target_only", [False, True])
@@ -81,9 +122,7 @@ def test_measurement_flip_compiles_in_physical_basis(target_only, single_qubit_g
         )
     measured = next(e for e in compiled.data if e.operation.name == "measure")
     physical = compiled.find_bit(measured.qubits[0]).index
-    state = Statevector.from_instruction(
-        compiled.remove_final_measurements(inplace=False)
-    )
+    state = Statevector.from_instruction(without_final_measurements(compiled))
     assert state.probabilities([physical])[1] == pytest.approx(1.0)
 
 
@@ -207,9 +246,7 @@ def test_measurement_twirl_keeps_x_alias_on_its_registered_physical_wire(schedul
         ideal = QuantumCircuit(2, global_phase=circuit.global_phase)
         if flips:
             ideal.x(1)
-        actual = Operator.from_circuit(
-            compiled.remove_final_measurements(inplace=False)
-        )
+        actual = Operator.from_circuit(without_final_measurements(compiled))
         assert actual.data == pytest.approx(Operator(ideal).data, abs=1e-14)
         if scheduled:
             acquire = compiled.op_start_times[active[-1][0]]
@@ -285,8 +322,8 @@ def test_preset_synthesizes_x_with_exact_fixed_rx_registrations(
     labels = [None] * (pulse_count - 1) + ["preparation"]
     assert [entry.operation.label for _, entry in active[:-1]] == labels
     assert all(compiled.find_bit(entry.qubits[0]).index == 1 for _, entry in active)
-    actual = Operator.from_circuit(compiled.remove_final_measurements(inplace=False))
-    ideal = Operator(circuit.remove_final_measurements(inplace=False))
+    actual = Operator.from_circuit(without_final_measurements(compiled))
+    ideal = Operator(without_final_measurements(circuit))
     assert actual.data == pytest.approx(ideal.data, abs=1e-14)
     if scheduled:
         starts = [compiled.op_start_times[index] for index, _ in active]
@@ -356,7 +393,7 @@ def test_default_layout_retries_x_on_a_wire_with_a_canonical_fixed_rx():
     assert compiled.layout.final_index_layout() == [1]
     assert compiled.count_ops().get("rx") == 2
     assert _counts_from_target_registrations(compiled, target) == {"1": 8}
-    actual = Operator.from_circuit(compiled.remove_final_measurements(inplace=False))
+    actual = Operator.from_circuit(without_final_measurements(compiled))
     ideal = QuantumCircuit(2, global_phase=circuit.global_phase)
     ideal.x(0)
     assert actual.data == pytest.approx(Operator(ideal).data, abs=1e-14)
@@ -448,8 +485,8 @@ def test_preset_preserves_fixed_rx_pulses_while_translating_another_wire(
         for entry in compiled.data
         if entry.operation.name != "delay" and entry.qubits == (compiled.qubits[1],)
     ] == ["u"]
-    actual = Operator.from_circuit(compiled.remove_final_measurements(inplace=False))
-    ideal = Operator(circuit.remove_final_measurements(inplace=False))
+    actual = Operator.from_circuit(without_final_measurements(compiled))
+    ideal = Operator(without_final_measurements(circuit))
     assert actual.data == pytest.approx(ideal.data, abs=1e-14)
     if scheduled:
         first, second, acquire = (
@@ -511,8 +548,8 @@ def test_preset_translates_bound_rx_to_a_physical_u_without_error_metadata(
         assert [pulse.name for pulse in pulses] == ["rx", "rx"]
         assert [pulse.params for pulse in pulses] == [[pi / 2], [pi / 2]]
         assert [pulse.label for pulse in pulses] == [None, "prepare"]
-    actual = Operator.from_circuit(compiled.remove_final_measurements(inplace=False))
-    ideal = Operator(circuit.remove_final_measurements(inplace=False))
+    actual = Operator.from_circuit(without_final_measurements(compiled))
+    ideal = Operator(without_final_measurements(circuit))
     assert actual.data == pytest.approx(ideal.data, abs=1e-14)
 
 
@@ -577,8 +614,8 @@ def test_preset_reflects_negative_rx_only_when_the_physical_u_accepts_it(
     assert pulse.operation.label == "reflected_rotation"
     assert readout.operation.name == "measure"
     assert sum(_counts_from_target_registrations(compiled, target).values()) == 8
-    actual = Operator.from_circuit(compiled.remove_final_measurements(inplace=False))
-    ideal = Operator(circuit.remove_final_measurements(inplace=False))
+    actual = Operator.from_circuit(without_final_measurements(compiled))
+    ideal = Operator(without_final_measurements(circuit))
     assert actual.data == pytest.approx(ideal.data, abs=1e-14)
 
 
@@ -900,7 +937,7 @@ def test_preset_keeps_a_supported_u_sequence_when_optimization_changes_fixed_par
                 layout.index(compiled.find_bit(bit).index) for bit in entry.qubits
             ]
             implementation.append(entry.operation, logical_wires)
-    ideal = Operator(circuit.remove_final_measurements(inplace=False))
+    ideal = Operator(without_final_measurements(circuit))
     assert Operator(implementation).data == pytest.approx(ideal.data, abs=1e-14)
 
 
@@ -990,7 +1027,7 @@ def test_preset_preserves_native_u_when_optimization_exceeds_free_theta_bound(
                 layout.index(compiled.find_bit(bit).index) for bit in entry.qubits
             ]
             implementation.append(entry.operation, logical_wires)
-    ideal = Operator(circuit.remove_final_measurements(inplace=False))
+    ideal = Operator(without_final_measurements(circuit))
     assert Operator(implementation).data == pytest.approx(ideal.data, abs=1e-14)
 
 
@@ -1292,8 +1329,8 @@ def test_preset_wraps_rx_for_the_physical_u_with_the_exact_turn_phase(
     assert readout.operation.name == "measure"
     assert sum(_counts_from_target_registrations(compiled, target).values()) == 8
     assert compiled.global_phase == pytest.approx(circuit.global_phase + extra_phase)
-    actual = Operator.from_circuit(compiled.remove_final_measurements(inplace=False))
-    ideal = Operator(circuit.remove_final_measurements(inplace=False))
+    actual = Operator.from_circuit(without_final_measurements(compiled))
+    ideal = Operator(without_final_measurements(circuit))
     assert actual.data == pytest.approx(ideal.data, abs=1e-14)
 
 
@@ -1525,7 +1562,7 @@ def test_measurement_twirl_preserves_x_phase_on_a_fixed_angle_rx_target(
     ideal = QuantumCircuit(compiled.num_qubits, global_phase=circuit.global_phase)
     assert compiled.find_bit(compiled.data[-1].qubits[0]).index == 0
     ideal.x(0)
-    actual = Operator(compiled.remove_final_measurements(inplace=False))
+    actual = Operator(without_final_measurements(compiled))
     assert actual.data == pytest.approx(Operator(ideal).data, abs=1e-14)
 
     counts = _counts_from_target_registrations(compiled, target)
@@ -1575,7 +1612,7 @@ def test_measurement_twirl_uses_native_rx_when_an_alias_conflicts(angle, pulse_c
     assert all(entry.operation.params == [angle] for entry in compiled.data[:-1])
     ideal = QuantumCircuit(2)
     ideal.x(0)
-    unitary = Operator(compiled.remove_final_measurements(inplace=False))
+    unitary = Operator(without_final_measurements(compiled))
     assert unitary.data == pytest.approx(Operator(ideal).data, abs=1e-14)
 
 
@@ -1605,7 +1642,7 @@ def test_measurement_twirl_combines_aliased_rx_and_translated_sx(angle, pulse_co
         )
     ideal = QuantumCircuit(2, global_phase=circuit.global_phase)
     ideal.x(range(2))
-    actual = Operator(compiled.remove_final_measurements(inplace=False))
+    actual = Operator(without_final_measurements(compiled))
     assert actual.data == pytest.approx(Operator(ideal).data, abs=1e-14)
     simulated = compiled.decompose(gates_to_decompose="rx_fixed")
     counts = BasicSimulator().run(simulated, shots=8).result().get_counts()
@@ -2260,9 +2297,7 @@ def test_noise_aware_compile_retries_a_target_rejected_placement():
             operation_name=entry.operation.name,
             qargs=tuple(compiled.find_bit(qubit).index for qubit in entry.qubits),
         )
-    state = Statevector.from_instruction(
-        compiled.remove_final_measurements(inplace=False)
-    )
+    state = Statevector.from_instruction(without_final_measurements(compiled))
     assert state.probabilities(compiled.layout.final_index_layout()) == pytest.approx(
         [0.5, 0.0, 0.0, 0.5]
     )
@@ -2535,6 +2570,27 @@ def test_compile_keeps_valid_backend_preset_schedules(monkeypatch):
     }
 
 
+def test_compile_repairs_overlapping_preset_schedule_without_alignment(monkeypatch):
+    target = _target_for_classical_writes(1, alignment=1, measurement_duration=16)
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    preset_output = circuit.copy()
+    preset_output._op_start_times = [0, 8]
+    preset_output._unit = "dt"
+    preset_output._duration = 24
+    monkeypatch.setattr(
+        pipeline, "_compile_with_gate_retries", lambda *args: (preset_output, 0, None)
+    )
+
+    compiled, _ = pipeline.compile_one(
+        circuit, SimpleNamespace(target=target), StrategySpec(optimization_level=0)
+    )
+
+    assert compiled.op_start_times == [0, 16]
+    assert compiled._duration == 32
+
+
 def _target_for_classical_writes(num_qubits, alignment, measurement_duration):
     target = Target(
         num_qubits=num_qubits,
@@ -2550,6 +2606,49 @@ def _target_for_classical_writes(num_qubits, alignment, measurement_duration):
     )
     target.add_instruction(Measure(), {(q,): result for q in range(num_qubits)})
     return target
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["loose", "reordered"])
+@pytest.mark.parametrize("mode", ["alap", "measurement-twirl", "dd"])
+def test_scheduling_preserves_flat_classical_slots(registered, mode):
+    target = _target_for_classical_writes(1, alignment=16, measurement_duration=16)
+    circuit = QuantumCircuit(1, global_phase=0.23)
+    bits = [Clbit(), Clbit()]
+    circuit.add_bits(bits)
+    if registered:
+        circuit.add_register(ClassicalRegister(name="reversed", bits=bits[::-1]))
+    circuit.x(0)
+    circuit.delay(128, 0)
+    circuit.measure(0, bits[0])
+    backend = (
+        SimpleNamespace(target=target)
+        if mode == "dd"
+        else _AlapScheduledBackend(target)
+    )
+    spec = StrategySpec(
+        optimization_level=0,
+        dynamical_decoupling=mode == "dd",
+        dd_sequence="XX",
+        measurement_twirling=mode == "measurement-twirl",
+        seed_suppression=0,
+    )
+
+    compiled, metrics = pipeline.compile_one(circuit, backend, spec)
+
+    assert compiled.clbits == circuit.clbits
+    assert compiled.cregs == circuit.cregs
+    assert compiled.global_phase == pytest.approx(circuit.global_phase)
+    ((measurement, start),) = [
+        (entry, start)
+        for entry, start in zip(compiled.data, compiled.op_start_times, strict=True)
+        if entry.operation.name == "measure"
+    ]
+    assert compiled.find_bit(measurement.clbits[0]).index == 0
+    assert start == (160 if mode == "measurement-twirl" else 144)
+    assert metrics["measurement_flip_map"] == (
+        {0: 1} if mode == "measurement-twirl" else {}
+    )
+    assert metrics["dd_applied"] is (mode == "dd")
 
 
 def test_compile_preserves_measurement_write_order_on_a_shared_classical_bit():
@@ -2979,8 +3078,8 @@ def test_preset_compiles_an_input_gate_under_a_native_target_alias(
     assert compiled.find_bit(readout.qubits[0]).index == 1
     assert pulse_start % 16 == acquire_start % 32 == 0
     assert acquire_start >= pulse_start + duration
-    actual = Operator.from_circuit(compiled.remove_final_measurements(inplace=False))
-    ideal = Operator(circuit.remove_final_measurements(inplace=False))
+    actual = Operator.from_circuit(without_final_measurements(compiled))
+    ideal = Operator(without_final_measurements(circuit))
     assert actual.data == pytest.approx(ideal.data, abs=1e-14)
 
 
@@ -3034,10 +3133,39 @@ def test_preset_scheduling_prefers_the_most_specific_timed_registration(
         assert getattr(compiled, "op_start_times", None) is None
     else:
         assert compiled.op_start_times == [0, acquire_start]
-    actual = Operator(compiled.remove_final_measurements(inplace=False))
-    ideal = Operator(circuit.remove_final_measurements(inplace=False))
+    actual = Operator(without_final_measurements(compiled))
+    ideal = Operator(without_final_measurements(circuit))
     assert actual.data == pytest.approx(ideal.data, abs=1e-14)
     assert _counts_from_target_registrations(compiled, target) == {"1": 8}
+
+
+def test_preset_keeps_the_registration_used_to_schedule_rz():
+    target = Target(num_qubits=1, dt=1e-9, pulse_alignment=16, acquire_alignment=16)
+    target.add_instruction(
+        RZGate(Parameter("angle")),
+        {(0,): InstructionProperties(duration=64e-9, error=0.2)},
+    )
+    target.add_instruction(
+        RZGate(0.2),
+        {(0,): InstructionProperties(duration=16e-9, error=0.01)},
+        name="rz_calibrated",
+    )
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=16e-9)})
+    circuit = QuantumCircuit(1, 1, global_phase=0.3)
+    circuit.append(RZGate(0.2, label="fixed phase"), [0])
+    circuit.measure(0, 0)
+
+    compiled, metrics = pipeline.compile_one(
+        circuit, _AlapScheduledBackend(target), StrategySpec(optimization_level=0)
+    )
+
+    pulse, readout = compiled.data
+    assert pulse.operation.name == "rz_calibrated"
+    assert pulse.operation.label == "fixed phase"
+    assert readout.operation.name == "measure"
+    assert compiled.op_start_times == [0, 16]
+    assert Operator(pulse.operation).data == pytest.approx(Operator(RZGate(0.2)).data)
+    assert metrics["estimated_error"] == pytest.approx(1 - 0.99 * 0.98)
 
 
 @pytest.mark.parametrize(
@@ -3094,8 +3222,8 @@ def test_preset_schedules_the_dispatched_u_registration_for_a_lowered_rx(dd, ref
     assert compiled.op_start_times == [0, 48]
     assert sum(_counts_from_target_registrations(compiled, target).values()) == 8
     assert metrics["estimated_error"] == pytest.approx(1 - (1 - 0.2) * (1 - 0.05))
-    actual = Operator.from_circuit(compiled.remove_final_measurements(inplace=False))
-    ideal = Operator(circuit.remove_final_measurements(inplace=False))
+    actual = Operator.from_circuit(without_final_measurements(compiled))
+    ideal = Operator(without_final_measurements(circuit))
     assert actual.data == pytest.approx(ideal.data, abs=1e-14)
 
 
@@ -3234,7 +3362,7 @@ def test_preset_keeps_the_calibrated_u_alias_after_optimized_angle_repair():
     assert metrics["estimated_error"] == pytest.approx(1 - (1 - 0.004) * (1 - 0.03))
     implementation = QuantumCircuit(1, global_phase=compiled.global_phase)
     implementation.append(pulse.operation, [0])
-    ideal = Operator(circuit.remove_final_measurements(inplace=False))
+    ideal = Operator(without_final_measurements(circuit))
     assert Operator(implementation).data == pytest.approx(ideal.data, abs=1e-14)
 
 
@@ -3299,7 +3427,7 @@ def test_preset_preserves_custom_gate_semantics_when_its_name_is_native(
     )
 
     assert compiled.layout is not None
-    unitary = Operator.from_circuit(compiled.remove_final_measurements(inplace=False))
+    unitary = Operator.from_circuit(without_final_measurements(compiled))
     ideal = QuantumCircuit(2, global_phase=definition.global_phase)
     ideal.x(0)
     assert unitary.data == pytest.approx(Operator(ideal).data, abs=1e-14)
@@ -3504,11 +3632,20 @@ def test_preset_expands_a_named_collision_inside_supported_control_flow():
 
 
 @pytest.mark.parametrize("same_definition", [False, True])
-def test_preset_checks_definitions_of_custom_gates_with_the_same_name(same_definition):
+@pytest.mark.parametrize("use_subclass", [False, True])
+def test_preset_checks_definitions_of_custom_gates_with_the_same_name(
+    same_definition, use_subclass
+):
+    class CalibratedGate(Gate):
+        def __init__(self, definition):
+            super().__init__(definition.name, definition.num_qubits, [])
+            self.definition = definition
+
+    gate_from_definition = CalibratedGate if use_subclass else QuantumCircuit.to_gate
     target = Target(num_qubits=2)
     native_definition = QuantumCircuit(1, name="calibrated")
     native_definition.x(0)
-    native = native_definition.to_gate()
+    native = gate_from_definition(native_definition)
     target.add_instruction(native, {(0,): None, (1,): None})
     target.add_instruction(ZGate(), {(0,): None, (1,): None})
     target.add_instruction(CXGate(), {(0, 1): None, (1, 0): None})
@@ -3518,7 +3655,7 @@ def test_preset_checks_definitions_of_custom_gates_with_the_same_name(same_defin
         definition.x(0)
     else:
         definition.z(0)
-    circuit.append(definition.to_gate(), [0])
+    circuit.append(gate_from_definition(definition), [0])
 
     compiled, _ = pipeline.compile_one(
         circuit, SimpleNamespace(target=target), StrategySpec(optimization_level=0)
@@ -4517,7 +4654,7 @@ def test_preset_resynthesizes_unsupported_rx_in_its_native_sx_basis(level, sched
         )
         if operation.name not in {"measure", "delay"}:
             unitary.append(operation, [0])
-    ideal = circuit.remove_final_measurements(inplace=False)
+    ideal = without_final_measurements(circuit)
     assert Operator(unitary).data == pytest.approx(Operator(ideal).data, abs=1e-14)
     if scheduled:
         end = 0
@@ -4579,8 +4716,8 @@ def test_preset_optimizes_rx_sequences_only_to_supported_canonical_angles(
     else:
         assert sum(counts.values()) == 8
     assert compiled.layout.final_index_layout() == [0, 1]
-    actual = Operator.from_circuit(compiled.remove_final_measurements(inplace=False))
-    ideal = Operator(circuit.remove_final_measurements(inplace=False))
+    actual = Operator.from_circuit(without_final_measurements(compiled))
+    ideal = Operator(without_final_measurements(circuit))
     assert actual.data == pytest.approx(ideal.data, abs=1e-14)
     other_ops = [
         entry.operation.name
@@ -4843,8 +4980,8 @@ def test_preset_translates_rx_beside_native_bounded_u_inside_a_sparse_loop(
                 qargs=(2,),
                 parameters=entry.operation.params,
             )
-        exact = Operator(original.remove_final_measurements(inplace=False))
-        actual = Operator(bound.remove_final_measurements(inplace=False))
+        exact = Operator(without_final_measurements(original))
+        actual = Operator(without_final_measurements(bound))
         assert actual.data == pytest.approx(exact.data, abs=1e-14)
 
 
@@ -5131,6 +5268,28 @@ def test_default_layout_retries_sparse_target_aliases_on_compatible_qubits():
     assert Operator(physical).data == pytest.approx(Operator(ideal).data, abs=1e-14)
 
 
+@pytest.mark.parametrize("native", [Measure(), Reset()], ids=["measure", "reset"])
+def test_default_layout_retries_sparse_measurement_and_reset(native):
+    target = Target(num_qubits=2)
+    target.add_instruction(CXGate(), {(0, 1): None})
+    target.add_instruction(native, {(1,): None})
+    circuit = QuantumCircuit(1, native.num_clbits)
+    circuit.append(native, [0], circuit.clbits)
+    backend = SimpleNamespace(target=target)
+    spec = StrategySpec(optimization_level=0)
+
+    compiled, _ = pipeline.compile_one(circuit, backend, spec)
+
+    assert compiled.layout.final_index_layout() == [1]
+    (entry,) = compiled.data
+    assert entry.operation == native
+    assert entry.qubits == (compiled.qubits[1],)
+    with pytest.raises(TranspilerError):
+        pipeline.compile_one(
+            circuit, backend, spec.model_copy(update={"layout_method": "trivial"})
+        )
+
+
 @pytest.mark.parametrize(
     ("layout_method", "routing_method"),
     [
@@ -5206,9 +5365,7 @@ def test_automatic_layout_finds_the_directed_cx_alias_calibration(
     assert compiled._duration == 97
     assert metrics["estimated_error"] == pytest.approx(0.018)
     ideal = QuantumCircuit(3)
-    ideal.compose(
-        circuit.remove_final_measurements(inplace=False), qubits=edge, inplace=True
-    )
+    ideal.compose(without_final_measurements(circuit), qubits=edge, inplace=True)
     assert Operator(physical).data == pytest.approx(Operator(ideal).data, abs=1e-14)
 
 
@@ -5235,6 +5392,48 @@ def test_sparse_alias_layout_keeps_interacting_logical_wires_adjacent():
     assert compiled.count_ops()["cx"] == 1
     assert compiled.count_ops()["rx_full"] == 1
     assert _counts_from_target_registrations(compiled, target) == {"01": 8}
+
+
+@pytest.mark.parametrize("gate_name", ["cz", "ecr", "iswap", "rxx"])
+@pytest.mark.parametrize("carried", [False, True])
+def test_default_layout_places_sparse_two_qubit_aliases(gate_name, carried):
+    from qiskit.circuit.library import ECRGate, RXXGate, iSwapGate
+
+    from qbalance.transpile._target_operations import make_target_alias_gate
+
+    gate = {
+        "cz": CZGate(label="entangler"),
+        "ecr": ECRGate(label="entangler"),
+        "iswap": iSwapGate(label="entangler"),
+        "rxx": RXXGate(0.26, label="entangler"),
+    }[gate_name]
+    wires = (2, 1)
+    target = Target(num_qubits=3)
+    target.add_instruction(CXGate(), dict.fromkeys(((0, 1), (1, 0), (1, 2), (2, 1))))
+    target.add_instruction(gate, {wires: None}, name="native_pulse")
+    if gate_name == "rxx":
+        target.add_instruction(RXXGate(0.31), {(0, 1): None}, name="other_angle")
+    circuit = QuantumCircuit(2, global_phase=0.37)
+    operation = make_target_alias_gate("native_pulse", gate) if carried else gate
+    circuit.append(operation, [0, 1])
+
+    compiled, _ = pipeline.compile_one(
+        circuit, SimpleNamespace(target=target), StrategySpec(optimization_level=0)
+    )
+
+    assert compiled.layout.final_index_layout() == list(wires)
+    (pulse,) = compiled.data
+    assert pulse.operation.name == "native_pulse"
+    assert pulse.operation.label == gate.label
+    assert tuple(compiled.find_bit(bit).index for bit in pulse.qubits) == wires
+    assert target.instruction_supported(
+        operation_name=pulse.operation.name,
+        qargs=wires,
+        parameters=pulse.operation.params,
+    )
+    ideal = QuantumCircuit(3, global_phase=circuit.global_phase)
+    ideal.append(gate, wires)
+    assert Operator(compiled).data == pytest.approx(Operator(ideal).data, abs=1e-14)
 
 
 def test_directed_cx_alias_layout_preserves_a_working_canonical_rx_layout():

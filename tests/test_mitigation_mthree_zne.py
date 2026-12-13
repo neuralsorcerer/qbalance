@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import sys
 import types
+from math import ulp
 
 import pytest
 
 from qbalance.mitigation import mthree as mthree_mod
 from qbalance.mitigation import zne
+from tests.circuit_comparison import without_final_measurements
 from tests.system_stubs import _Circ
 
 
@@ -313,10 +315,8 @@ def test_fold_global_folds_gates_listed_after_another_qubits_measurement():
         for i in folded.data
         if i.operation.name == "measure"
     ] == [(0, 0), (1, 1), (2, 2)]
-    unitary = qc.remove_final_measurements(inplace=False)
-    assert Operator(folded.remove_final_measurements(inplace=False)).equiv(
-        Operator(unitary)
-    )
+    unitary = without_final_measurements(qc)
+    assert Operator(without_final_measurements(folded)).equiv(Operator(unitary))
 
 
 def test_fold_global_still_rejects_post_measurement_computation():
@@ -556,8 +556,8 @@ def test_zne_folds_a_fixed_native_pi_rotation_with_supported_parameters(native_n
         )
         for entry in folded.data[:-1]
     )
-    expected = Operator(circuit.remove_final_measurements(inplace=False))
-    actual = Operator(folded.remove_final_measurements(inplace=False))
+    expected = Operator(without_final_measurements(circuit))
+    actual = Operator(without_final_measurements(folded))
     assert actual.data == pytest.approx(expected.data, abs=1e-14)
 
 
@@ -595,8 +595,8 @@ def test_zne_folds_a_named_rx_using_its_registered_inverse(angle_fraction):
         [-angle],
         [angle],
     ]
-    expected = Operator(circuit.remove_final_measurements(inplace=False))
-    actual = Operator(folded.remove_final_measurements(inplace=False))
+    expected = Operator(without_final_measurements(circuit))
+    actual = Operator(without_final_measurements(folded))
     assert actual.data == pytest.approx(expected.data, abs=1e-14)
 
 
@@ -627,8 +627,8 @@ def test_zne_reuses_the_same_registered_x_pulse_for_its_inverse(canonical_x):
         "measure"
     ]
     assert all(folded.find_bit(entry.qubits[0]).index == 1 for entry in folded.data)
-    expected = Operator(circuit.remove_final_measurements(inplace=False))
-    actual = Operator(folded.remove_final_measurements(inplace=False))
+    expected = Operator(without_final_measurements(circuit))
+    actual = Operator(without_final_measurements(folded))
     assert actual.data == pytest.approx(expected.data, abs=1e-14)
 
 
@@ -663,8 +663,8 @@ def test_zne_preserves_native_aliases_while_translating_other_inverses():
             qargs=qubits,
             parameters=entry.operation.params,
         )
-    expected = Operator(circuit.remove_final_measurements(inplace=False))
-    actual = Operator(folded.remove_final_measurements(inplace=False))
+    expected = Operator(without_final_measurements(circuit))
+    actual = Operator(without_final_measurements(folded))
     assert actual.data == pytest.approx(expected.data, abs=1e-14)
 
 
@@ -1185,6 +1185,16 @@ def test_zne_preserves_a_rare_parity_class_near_the_physical_boundary(
     assert zne.parity_expectation_value(extrapolated) == sign * (1.0 - 2.0**-53)
 
 
+def test_zne_rounds_each_subnormal_outcome_from_exact_probability():
+    counts = {"00": 15 << 1072, "01": 2, "10": 3}
+
+    assert zne.zne_extrapolate_counts([1], [counts], degree=0) == {
+        "00": 1.0,
+        "01": ulp(0.0),
+        "10": ulp(0.0),
+    }
+
+
 @pytest.mark.parametrize(("rare", "common"), [("1 1", "1 0"), ("1 0", "1 1")])
 @pytest.mark.parametrize("degree", [0, 1])
 def test_zne_preserves_constant_parity_mass_smaller_than_float_epsilon(
@@ -1386,7 +1396,7 @@ def test_fold_global_runs_leading_resets_once_ahead_of_the_folded_unitary():
     assert folded.global_phase == pytest.approx(qc.global_phase)
 
     def probabilities(circuit):
-        unmeasured = circuit.remove_final_measurements(inplace=False)
+        unmeasured = without_final_measurements(circuit)
         return DensityMatrix.from_instruction(unmeasured).probabilities_dict()
 
     expected, actual = probabilities(qc), probabilities(folded)
@@ -1521,7 +1531,7 @@ def test_zne_folds_run_on_an_unconstrained_aer_simulator():
     assert set(folded.count_ops()) <= set(backend.target.operation_names)
 
     def probabilities(circuit):
-        unmeasured = circuit.remove_final_measurements(inplace=False)
+        unmeasured = without_final_measurements(circuit)
         return Statevector.from_instruction(unmeasured).probabilities_dict()
 
     expected, actual = probabilities(qc), probabilities(folded)

@@ -12,9 +12,21 @@ from pathlib import Path
 from typing import Annotated, Any, Dict, Iterable, Mapping, Optional, cast
 
 import numpy as np
-from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
-from qbalance.utils import QISKIT_MAX_SEED, _has_numpy_mask, load_json
+from qbalance.utils import (
+    QISKIT_MAX_SEED,
+    _has_numpy_mask,
+    finite_float_or_none,
+    load_json,
+)
 
 # Dynamical-decoupling sequences qbalance knows how to build.
 _DD_SEQUENCES = frozenset({"XY4", "XX", "YY"})
@@ -25,10 +37,10 @@ def _validate_numeric_scalar(value: Any) -> Any:
     if (
         isinstance(value, np.ndarray)
         and value.ndim == 0
-        and value.dtype.kind in "biuO"
+        and value.dtype.kind in "bfiuO"
         and not _has_numpy_mask(value)
     ):
-        value = value.item()
+        value = value[()]
     if (
         _has_numpy_mask(value)
         or isinstance(
@@ -38,6 +50,23 @@ def _validate_numeric_scalar(value: Any) -> Any:
     ):
         raise ValueError("value must be a real numeric scalar")
     return value
+
+
+def _validate_zne_factor(value: Any, info: ValidationInfo) -> Any:
+    """Check that coercion to the strategy's stored float preserves the fold."""
+    scalar = _validate_numeric_scalar(value)
+    if not (info.data and info.data.get("zne")) or isinstance(scalar, float):
+        return scalar
+    narrowed = finite_float_or_none(scalar)
+    if narrowed is None or narrowed < 1.0:
+        return scalar  # The strategy's standard range validation handles these.
+
+    from qbalance.mitigation.zne import realized_fold_factor
+
+    original_fold = realized_fold_factor(scalar)
+    if original_fold != realized_fold_factor(narrowed):
+        raise ValueError("storing the ZNE factor as a float would change its fold")
+    return scalar
 
 
 class StrategySpec(BaseModel):
@@ -63,9 +92,7 @@ class StrategySpec(BaseModel):
     zne: bool = False
     # Global folding realizes odd factors only, so the default asks for three
     # distinct noise levels; (1, 2, 3) would run at (1, 3, 3).
-    zne_factors: tuple[
-        Annotated[float, BeforeValidator(_validate_numeric_scalar)], ...
-    ] = (
+    zne_factors: tuple[Annotated[float, BeforeValidator(_validate_zne_factor)], ...] = (
         1.0,
         3.0,
         5.0,
@@ -98,6 +125,10 @@ class StrategySpec(BaseModel):
         if type(scalar) is int or (
             isinstance(scalar, np.integer) and scalar.dtype.kind in "iu"
         ):
+            return int(scalar)
+        if isinstance(scalar, np.floating):
+            if not np.isfinite(scalar) or np.trunc(scalar) != scalar:
+                raise ValueError(f"{info.field_name} must be an integer")
             return int(scalar)
         return value
 
@@ -318,15 +349,21 @@ def coerce_strategy_specs(
             "strategies must be an iterable of strategies, not a single "
             "strategy; wrap it in a list"
         )
-    if isinstance(strategies, (str, bytes)) or not isinstance(strategies, Iterable):
+    if isinstance(strategies, (str, bytes)):
         raise ValueError(
             "strategies must be an iterable of StrategySpec or mapping objects"
         )
+    try:
+        iterator = iter(strategies)
+    except TypeError as exc:
+        raise ValueError(
+            "strategies must be an iterable of StrategySpec or mapping objects"
+        ) from exc
 
     specs: list[StrategySpec] = []
     seen: set[StrategySpec] = set()
     count = 0
-    for idx, spec in enumerate(strategies):
+    for idx, spec in enumerate(iterator):
         count += 1
         if not isinstance(spec, (StrategySpec, Mapping)):
             raise ValueError(f"Strategy entry {idx} must be a StrategySpec or mapping")

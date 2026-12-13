@@ -13,6 +13,7 @@ from qbalance.mitigation.zne import (
     zne_extrapolate_counts,
     zne_sampling_overhead,
 )
+from tests.circuit_comparison import without_final_measurements
 
 
 @pytest.mark.parametrize("addon_available", [True, False])
@@ -671,6 +672,205 @@ def test_aer_dispatches_a_cx_alias_with_its_ordered_noise_binding(
     assert entry.operation.label == "author"
     assert entry.qubits == (restored.qubits[1], restored.qubits[0])
     assert entry.operation.definition.data[0].operation.ctrl_state == control_state
+
+
+@pytest.mark.parametrize("registration", ["cx_o0", "bridge_cx"])
+@pytest.mark.parametrize("local", [False, True])
+def test_aer_applies_open_cx_noise_after_the_full_gate(registration, local):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import CXGate, XGate
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, amplitude_damping_error, pauli_error
+
+    from qbalance.execution.runner import run_counts
+    from qbalance.transpile._target_operations import make_target_alias_gate
+
+    gate = CXGate(ctrl_state=0)
+    target = Target(num_qubits=2)
+    target.add_instruction(gate, {(0, 1): None}, name=registration)
+    target.add_instruction(XGate(), {(0,): None, (1,): None})
+    target.add_instruction(Measure(), {(0,): None, (1,): None})
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.append(
+        (
+            gate
+            if registration == gate.name
+            else make_target_alias_gate(registration, gate)
+        ),
+        [0, 1],
+    )
+    circuit.measure(range(2), range(2))
+    original = circuit.copy()
+
+    noise = NoiseModel(basis_gates=["x", "cx"])
+    error = pauli_error([("I", 1.0)]).tensor(amplitude_damping_error(1.0))
+    if local:
+        noise.add_quantum_error(error, registration, [0, 1])
+    else:
+        noise.add_all_qubit_quantum_error(error, registration)
+    noise.add_quantum_error(pauli_error([("X", 1.0)]), "x", [1])
+    backend = aer.AerSimulator(target=target, noise_model=noise, max_parallel_threads=1)
+
+    # The open gate leaves |01> unchanged. Its own error then relaxes the
+    # control to zero, and the synthetic target correction has no X noise.
+    assert run_counts(backend, circuit, shots=8, seed_simulator=0) == {"00": 8}
+    assert circuit == original
+
+
+@pytest.mark.parametrize("alias", [False, True])
+@pytest.mark.parametrize("closed_name", ["cx", "cy", "cz"])
+def test_aer_open_control_uses_exact_unitary_when_correction_is_outside_basis(
+    alias, closed_name
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import CXGate, CYGate, CZGate, XGate
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, amplitude_damping_error, pauli_error
+
+    from qbalance.execution.runner import run_counts
+    from qbalance.transpile._target_operations import make_target_alias_gate
+
+    gate_type = {"cx": CXGate, "cy": CYGate, "cz": CZGate}[closed_name]
+    gate = gate_type(ctrl_state=0)
+    name = "open_drive" if alias else gate.name
+    target = Target(num_qubits=2)
+    target.add_instruction(gate, {(0, 1): None}, name=name)
+    target.add_instruction(Measure(), {(0,): None, (1,): None})
+    error = pauli_error([("I", 1.0)]).tensor(amplitude_damping_error(1.0))
+    noise = NoiseModel(basis_gates=[closed_name])
+    noise.add_quantum_error(error, name, [0, 1])
+    simulator = aer.AerSimulator(
+        target=target, noise_model=noise, max_parallel_threads=1
+    )
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.unitary(XGate().to_matrix(), [0])
+    circuit.append(make_target_alias_gate(name, gate) if alias else gate, [0, 1])
+    circuit.measure([0, 1], [0, 1])
+
+    # With the control high, the open gate leaves the target at zero.
+    # Relaxation then brings the control to zero as well.
+    assert run_counts(simulator, circuit, shots=8, seed_simulator=0) == {"00": 8}
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_aer_does_not_apply_x_noise_to_internal_open_cx_corrections(alias):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import CXGate
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, pauli_error
+
+    from qbalance.execution.runner import run_counts
+    from qbalance.transpile._target_operations import make_target_alias_gate
+
+    gate = CXGate(ctrl_state=0)
+    name = "open_drive" if alias else gate.name
+    target = Target(num_qubits=2)
+    target.add_instruction(gate, {(0, 1): None}, name=name)
+    target.add_instruction(Measure(), {(0,): None, (1,): None})
+    noise = NoiseModel(basis_gates=["x", "cx"])
+    noise.add_all_qubit_quantum_error(pauli_error([("X", 1.0)]), "x")
+    simulator = aer.AerSimulator(
+        target=target, noise_model=noise, max_parallel_threads=1
+    )
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.append(make_target_alias_gate(name, gate) if alias else gate, [0, 1])
+    circuit.measure([0, 1], [0, 1])
+
+    assert run_counts(simulator, circuit, shots=8, seed_simulator=0) == {"10": 8}
+
+
+@pytest.mark.parametrize("closed_name", ["cy", "cz"])
+def test_aer_open_control_pauli_accepts_native_stabilizer_execution(closed_name):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import CYGate, CZGate, XGate
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, pauli_error, reset_error
+
+    from qbalance.execution.runner import run_counts
+
+    gate_type = {"cy": CYGate, "cz": CZGate}[closed_name]
+    gate = gate_type(ctrl_state=0)
+    target = Target(num_qubits=2)
+    target.add_instruction(gate, {(0, 1): None})
+    target.add_instruction(XGate(), {(0,): None})
+    target.add_instruction(Measure(), {(0,): None, (1,): None})
+    error = pauli_error([("I", 1.0)]).tensor(reset_error(1.0))
+    noise = NoiseModel(basis_gates=["x", closed_name[1], closed_name])
+    noise.add_quantum_error(error, gate.name, [0, 1])
+    simulator = aer.AerSimulator(
+        target=target, noise_model=noise, method="stabilizer", max_parallel_threads=1
+    )
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.append(gate, [0, 1])
+    circuit.measure([0, 1], [0, 1])
+
+    assert run_counts(simulator, circuit, shots=8, seed_simulator=0) == {"00": 8}
+
+
+@pytest.mark.parametrize("gate_name", ["cz", "ecr", "iswap", "rz"])
+def test_aer_runs_exact_target_aliases_and_preserves_their_noise(gate_name):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import (
+        CZGate,
+        ECRGate,
+        RZGate,
+        UnitaryGate,
+        XGate,
+        iSwapGate,
+    )
+    from qiskit.quantum_info import Operator
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, QuantumError
+
+    from qbalance.execution.runner import run_counts
+    from qbalance.transpile._target_operations import make_target_alias_gate
+
+    gate = {"cz": CZGate(), "ecr": ECRGate(), "iswap": iSwapGate(), "rz": RZGate(0.3)}[
+        gate_name
+    ]
+    width = gate.num_qubits
+    qubits = tuple(range(width))
+    name = "calibrated_gate"
+    target = Target(num_qubits=width)
+    target.add_instruction(gate, {qubits: None}, name=name)
+    target.add_instruction(XGate(), {(qubit,): None for qubit in qubits})
+    target.add_instruction(Measure(), {(qubit,): None for qubit in qubits})
+
+    program = QuantumCircuit(width, width)
+    program.x(0)
+    program.append(make_target_alias_gate(name, gate), qubits)
+    clean_program = program.copy()
+    clean_program.append(UnitaryGate(Operator(gate).adjoint()), qubits)
+    clean_program.measure(qubits, qubits)
+    simulator = aer.AerSimulator(target=target, max_parallel_threads=1)
+    assert run_counts(simulator, clean_program, shots=8, seed_simulator=1) == {
+        "1".zfill(width): 8
+    }
+
+    reset = QuantumCircuit(width)
+    reset.reset(qubits)
+    noise = NoiseModel(basis_gates=["x", "cz", "ecr", "rz", "unitary"])
+    noise.add_quantum_error(QuantumError(reset), name, qubits)
+    noisy = aer.AerSimulator(target=target, noise_model=noise, max_parallel_threads=1)
+    program.measure(qubits, qubits)
+    original = program.copy()
+    assert run_counts(noisy, program, shots=8, seed_simulator=1) == {"0" * width: 8}
+    assert program == original
 
 
 def test_aer_dispatches_a_native_u_alias_inside_a_loop_with_its_noise_binding():
@@ -2169,7 +2369,7 @@ def test_zne_folds_durable_native_aliases_with_conflicting_canonical_names(
 
     def unitary_part(program):
         if not nested:
-            return program.remove_final_measurements(inplace=False)
+            return without_final_measurements(program)
         # Compose the body phases explicitly, since Qiskit 2.0's loop
         # unrolling pass does not preserve them.
         unrolled = QuantumCircuit(program.num_qubits, global_phase=program.global_phase)
@@ -2183,6 +2383,45 @@ def test_zne_folds_durable_native_aliases_with_conflicting_canonical_names(
     expected_operator = Operator(unitary_part(circuit))
     actual_operator = Operator(unitary_part(folded))
     assert actual_operator.data == pytest.approx(expected_operator.data, abs=1e-14)
+
+
+@pytest.mark.parametrize("gate_name", ["cz", "ecr", "rz"])
+def test_zne_rebases_an_inverse_with_an_alias_only_target(gate_name):
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import CZGate, ECRGate, RZGate
+    from qiskit.quantum_info import Operator
+    from qiskit.transpiler import Target
+
+    from qbalance.mitigation.zne import fold_global_for_backend
+    from qbalance.strategies import StrategySpec
+    from qbalance.transpile.pipeline import compile_one
+
+    native = {
+        "cz": CZGate(label="pulse"),
+        "ecr": ECRGate(label="pulse"),
+        "rz": RZGate(0.23, label="pulse"),
+    }[gate_name]
+    wires = tuple(range(native.num_qubits))
+    target = Target(num_qubits=native.num_qubits)
+    target.add_instruction(native, {wires: None}, name="native_pulse")
+    inverse_name = "native_pulse"
+    if gate_name == "rz":
+        inverse_name = "inverse_pulse"
+        target.add_instruction(native.inverse(), {wires: None}, name=inverse_name)
+    backend = SimpleNamespace(target=target)
+    circuit = QuantumCircuit(native.num_qubits, global_phase=0.42)
+    circuit.append(native, wires)
+    compiled, _ = compile_one(circuit, backend, StrategySpec(optimization_level=0))
+
+    folded = fold_global_for_backend(compiled, backend, 3)
+
+    assert [entry.operation.name for entry in folded.data] == [
+        "native_pulse",
+        inverse_name,
+        "native_pulse",
+    ]
+    assert all(entry.operation.label == "pulse" for entry in folded.data)
+    assert Operator(folded).data == pytest.approx(Operator(circuit).data, abs=1e-14)
 
 
 def test_zne_preserves_the_noise_label_of_a_fixed_rx_alias_inverse():

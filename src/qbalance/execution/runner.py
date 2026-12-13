@@ -47,6 +47,7 @@ _AER_TRUNCATION_ERRORS = (
     "ERROR: Failed to load circuits: unordered_map::at: key not found",
     "ERROR: Failed to load circuits: invalid unordered_map<K, T> key",
 )
+_COUNT_DIGITS = re.compile(r"[01]+|0[bB][01]+|0[xX][0-9a-fA-F]+")
 
 
 def _offset_simulator_seed(seed: int, offset: int) -> int:
@@ -100,14 +101,25 @@ def _is_stock_aer_simulator(backend: Any, *, include_qasm: bool = False) -> bool
 
 
 def _prepare_aer_pulse_aliases(backend: Any, circuits: Iterable[Any]) -> list[Any]:
-    """Expose verified X, RX, U, SWAP, and CX aliases to native Aer dispatch."""
+    """Expose verified pulse aliases and preserve open-control noise in Aer."""
     prepared = list(circuits)
     if not _is_stock_aer_simulator(backend):
         return prepared
 
     from qiskit import QuantumCircuit
-    from qiskit.circuit import CircuitInstruction, ControlFlowOp
-    from qiskit.circuit.library import CXGate, RXGate, SwapGate, UGate, XGate
+    from qiskit.circuit import CircuitInstruction, ControlFlowOp, ControlledGate
+    from qiskit.circuit.library import (
+        CXGate,
+        CYGate,
+        CZGate,
+        UnitaryGate,
+        XGate,
+        YGate,
+        ZGate,
+    )
+    from qiskit.exceptions import QiskitError
+    from qiskit.quantum_info import Operator
+    from qiskit_aer.backends.backend_utils import BASIS_GATES
 
     from qbalance.transpile._target_operations import target_alias_source
     from qbalance.transpile.noise_aware_layout import (
@@ -119,25 +131,51 @@ def _prepare_aer_pulse_aliases(backend: Any, circuits: Iterable[Any]) -> list[An
     aliases = _registered_gate_names(target)
     registered = {
         name: target.operation_from_name(name)
-        for intrinsic in ("x", "rx", "u", "swap", "cx", "cx_o0")
-        for name in aliases.get(intrinsic, ())
+        for intrinsic, names in aliases.items()
+        for name in names
         if name != intrinsic
     }
-    if not registered:
-        return prepared
     noise_model = getattr(backend.options, "noise_model", None)
     noise_instructions = set(getattr(noise_model, "noise_instructions", ()))
-    global_errors = getattr(noise_model, "_default_quantum_errors", {})
-    ideal_x_label = "qbalance_ideal_x"
-    while ideal_x_label in noise_instructions:
-        ideal_x_label += "_"
+    if not registered and not noise_instructions:
+        return prepared
+    method_basis = set(BASIS_GATES[backend.options.method])
+    native_basis = method_basis.intersection(backend.configuration().basis_gates)
+    ideal_label = "qbalance_ideal_correction"
+    while ideal_label in noise_instructions:
+        ideal_label += "_"
+    pauli_corrections = {
+        CXGate: XGate(label=ideal_label),
+        CYGate: YGate(label=ideal_label),
+        CZGate: ZGate(label=ideal_label),
+    }
+
+    def has_open_control(operation: Any) -> bool:
+        return (
+            isinstance(operation, ControlledGate)
+            and operation.ctrl_state.bit_count() != operation.num_ctrl_qubits
+        )
 
     def rewrite(block: QuantumCircuit, physical: tuple[int, ...]) -> QuantumCircuit:
         replacements: dict[int, tuple[CircuitInstruction, ...]] = {}
         for index, entry in enumerate(block.data):
             operation = entry.operation
             control_flow = isinstance(operation, ControlFlowOp)
-            if not control_flow and operation.name not in registered:
+            native_open_control = has_open_control(operation) and (
+                (operation.label or operation.name) in noise_instructions
+                or (
+                    operation.name in target.operation_names
+                    and (
+                        "x" in noise_instructions
+                        or operation.name.partition("_o")[0] in noise_instructions
+                    )
+                )
+            )
+            if (
+                not control_flow
+                and not native_open_control
+                and operation.name not in registered
+            ):
                 continue
             qubits = tuple(physical[block.find_bit(bit).index] for bit in entry.qubits)
             if control_flow:
@@ -151,43 +189,71 @@ def _prepare_aer_pulse_aliases(backend: Any, circuits: Iterable[Any]) -> list[An
                             operation=_replace_control_flow_blocks(operation, children)
                         ),
                     )
-            else:
-                native = target_alias_source(
+                continue
+
+            native = (
+                operation
+                if native_open_control
+                else target_alias_source(
                     operation, operation.name, registered[operation.name]
                 )
+            )
+            if native is None or (
+                not native_open_control
+                and not _gate_registration_supported(
+                    target, operation.name, native, qubits
+                )
+            ):
+                continue
+            label = operation.label if operation.label is not None else native.label
+            if label is None and operation.name in noise_instructions:
+                # Aer dispatches by the intrinsic name and applies
+                # any label-specific noise from the submitted gate.
+                label = operation.name
+            name = (
+                native.name.partition("_o")[0]
+                if isinstance(native, ControlledGate)
+                else native.name
+            )
+            open_control_noise = has_open_control(native) and (
+                (label or name) in noise_instructions or "x" in noise_instructions
+            )
+            if open_control_noise:
+                # Aer wraps its closed operation in X gates on the control.
+                # A target Pauli followed by its closed controlled gate moves
+                # the intended noise after the complete unitary.
+                pulse = pauli_corrections.get(native.base_class)
                 if (
-                    native is not None
-                    and native.base_class in (XGate, RXGate, UGate, SwapGate, CXGate)
-                    and _gate_registration_supported(
-                        target, operation.name, native, qubits
-                    )
+                    pulse is not None
+                    and pulse.name in native_basis
+                    and name in native_basis
                 ):
-                    label = (
-                        operation.label if operation.label is not None else native.label
+                    replacements[index] = (
+                        CircuitInstruction(pulse, (entry.qubits[1],)),
+                        entry.replace(operation=native.base_class(label=label)),
                     )
-                    if label is None and operation.name in noise_instructions:
-                        # Aer dispatches by the intrinsic name and applies
-                        # any label-specific noise from the submitted gate.
-                        label = operation.name
-                    if (
-                        native.base_class is CXGate
-                        and native.ctrl_state == 0
-                        and label in global_errors
-                    ):
-                        # X on the target followed by closed CX implements open CX.
-                        # Only the two-qubit operation carries the calibration label.
-                        correction = CircuitInstruction(
-                            XGate(label=ideal_x_label), (entry.qubits[1],)
-                        )
-                        replacements[index] = (
-                            correction,
-                            entry.replace(operation=CXGate(label=label)),
-                        )
+                    continue
+            if open_control_noise or name not in native_basis:
+                # Some target gates, such as iSWAP, have no Aer opcode. A
+                # single unitary keeps their exact action and noise label.
+                if "unitary" in method_basis and not native.is_parameterized():
+                    try:
+                        unitary = UnitaryGate(Operator(native), label=label or name)
+                    except (QiskitError, TypeError, ValueError):
+                        pass
+                    else:
+                        replacements[index] = (entry.replace(operation=unitary),)
                         continue
-                    if label != native.label:
-                        native = native.to_mutable()
-                        native.label = label
-                    replacements[index] = (entry.replace(operation=native),)
+                if open_control_noise:
+                    raise ValueError(
+                        f"Aer cannot preserve the noise of open-control gate "
+                        f"{operation.name!r} with its current method and basis."
+                    )
+                continue
+            elif label != native.label:
+                native = native.to_mutable()
+                native.label = label
+            replacements[index] = (entry.replace(operation=native),)
         if not replacements:
             return block
         # Rebuild the instruction data so Qiskit can register replacement
@@ -352,6 +418,8 @@ def _lower_aer_bool_casts(expression: Any) -> Any:
 def _lower_aer_classical_operation(operation: Any) -> Any:
     """Rewrite classical expressions for affected Aer versions."""
     from qiskit.circuit import IfElseOp, Store, SwitchCaseOp, WhileLoopOp
+    from qiskit.circuit.classical import expr, types
+    from qiskit.circuit.controlflow import CASE_DEFAULT
 
     def lower(expression: Any) -> Any:
         return _lower_aer_bool_casts(_lower_literal_clbit_indices(expression))
@@ -380,6 +448,26 @@ def _lower_aer_classical_operation(operation: Any) -> Any:
             return SwitchCaseOp(
                 target, operation.cases_specifier(), label=operation.label
             )
+        target = operation.target
+        if (
+            isinstance(target, expr.Expr)
+            and not isinstance(target, expr.Var)
+            and isinstance(target.type, types.Bool)
+        ):
+            # The switch assembler only accepts direct bit/register reads.
+            # A Boolean selector needs at most two bodies, so the same
+            # branches can run under the expression-aware conditional path.
+            cases = operation.cases()
+            default = cases.get(CASE_DEFAULT)
+            true_body, false_body = cases.get(1, default), cases.get(0, default)
+            if true_body is None and false_body is None:
+                return operation
+            condition = lower(target)
+            if true_body is None:
+                return IfElseOp(
+                    expr.logic_not(condition), false_body, label=operation.label
+                )
+            return IfElseOp(condition, true_body, false_body, label=operation.label)
     return operation
 
 
@@ -702,11 +790,10 @@ def _count_outcomes(counts: Mapping[Any, Any], width: int) -> dict[int, int]:
             outcome = int(key)
         elif isinstance(key, str):
             digits = key.replace(" ", "").replace("_", "")
+            if _COUNT_DIGITS.fullmatch(digits) is None:
+                raise ValueError(f"Invalid backend count key {key!r}.")
             base = 0 if digits.lower().startswith(("0b", "0x")) else 2
-            try:
-                outcome = int(digits, base)
-            except ValueError as e:
-                raise ValueError(f"Invalid backend count key {key!r}.") from e
+            outcome = int(digits, base)
         else:
             raise ValueError(f"Invalid backend count key {key!r}.")
         if outcome < 0 or outcome.bit_length() > width:

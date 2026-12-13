@@ -1,7 +1,12 @@
+from decimal import Decimal
+from fractions import Fraction
+from sys import maxsize
+
 import numpy as np
 import pytest
 
 from qbalance.mitigation.zne import (
+    fold_global,
     realized_fold_factor,
     zne_extrapolate_counts,
     zne_sampling_overhead,
@@ -77,3 +82,63 @@ def test_zne_uses_distinct_integer_scales_above_float_precision():
         "1": 3 / 32,
     }
     assert zne_sampling_overhead([first, second]) == 3 * (first**2 + second**2) / 4
+
+
+@pytest.mark.parametrize(
+    ("above", "below"),
+    [
+        (1 + Fraction(1, 2**54), 1 - Fraction(1, 2**54)),
+        (Decimal("1.000000000000000001"), Decimal("0.999999999999999999")),
+        (
+            np.nextafter(np.longdouble(1), np.longdouble(2)),
+            np.nextafter(np.longdouble(1), np.longdouble(0)),
+        ),
+        (
+            np.array(np.nextafter(np.longdouble(1), np.longdouble(2))),
+            np.array(np.nextafter(np.longdouble(1), np.longdouble(0))),
+        ),
+    ],
+)
+def test_zne_validates_the_exact_side_of_the_folding_boundary(above, below):
+    assert realized_fold_factor(above) == 3
+    with pytest.raises(ValueError, match="finite real value >= 1.0"):
+        realized_fold_factor(below)
+    with pytest.raises(ValueError, match="factors must be >= 1.0"):
+        zne_extrapolate_counts([below, 5], _COUNTS)
+
+
+def test_zne_preserves_fractional_scale_distinctions_when_fitting():
+    denominator = 2**55
+    total = 4 * denominator
+    scales = [1 + Fraction(offset, denominator) for offset in (1, 2)]
+    odd_counts = [2 * denominator + offset for offset in (1, 2)]
+    counts = [{"0": total - odd, "1": odd} for odd in odd_counts]
+
+    assert zne_extrapolate_counts(scales, counts) == {"0": 0.75, "1": 0.25}
+
+
+@pytest.mark.parametrize(("gates", "scale"), [(1, maxsize + 2), (2, maxsize // 2 + 2)])
+def test_global_fold_rejects_an_unrepresentable_instruction_count(
+    monkeypatch, gates, scale
+):
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(1, 1)
+    for _ in range(gates):
+        circuit.x(0)
+    circuit.measure(0, 0)
+
+    original_append = QuantumCircuit.append
+    calls = 0
+
+    def bound_append(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls > 2 * len(circuit.data):
+            pytest.fail("attempted to materialize an unrepresentably large fold")
+        return original_append(self, *args, **kwargs)
+
+    monkeypatch.setattr(QuantumCircuit, "append", bound_append)
+    assert realized_fold_factor(scale) >= scale
+    with pytest.raises(ValueError, match="Folded circuit instruction count"):
+        fold_global(circuit, scale)

@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal
+from fractions import Fraction
 
 import numpy as np
 import pydantic
@@ -80,6 +82,27 @@ def test_strategy_numeric_field_validation_applies_to_unchecked_copies():
         coerce_strategy_specs([invalid])
 
 
+@pytest.mark.parametrize(
+    "factor",
+    [1 + Fraction(1, 2**55), Decimal("1.0000000000000000001"), 2**53 + 3],
+)
+def test_enabled_zne_rejects_a_factor_whose_float_changes_the_fold(factor):
+    with pytest.raises(ValueError, match="storing the ZNE factor as a float.*change"):
+        StrategySpec(zne=True, zne_factors=(1, factor))
+
+
+def test_enabled_zne_rejects_a_factor_rounded_up_to_the_lower_bound():
+    with pytest.raises(ValueError, match=">= 1.0"):
+        StrategySpec(zne=True, zne_factors=(1 - Fraction(1, 2**55), 1, 5))
+
+
+def test_enabled_zne_keeps_the_float_schema_for_preserved_folds():
+    strategy = StrategySpec(zne=True, zne_factors=(1, Fraction(10, 3), 7))
+
+    assert strategy.zne_factors == (1.0, 10 / 3, 7.0)
+    assert json.loads(strategy.model_dump_json())["zne_factors"] == [1.0, 10 / 3, 7.0]
+
+
 @pytest.mark.parametrize("field", ["seed_transpiler", "seed_suppression"])
 @pytest.mark.parametrize("wrap", [np.int64, np.uint64, np.array])
 def test_strategy_seeds_preserve_large_numpy_integers(field, wrap):
@@ -93,6 +116,22 @@ def test_transpiler_seed_accepts_numpy_unsigned_64_bit_limit(wrap):
     seed = 2**64 - 1
 
     assert StrategySpec(seed_transpiler=wrap(seed)).seed_transpiler == seed
+
+
+@pytest.mark.parametrize("boxed", [False, True])
+def test_strategy_integer_fields_use_the_original_numpy_float_precision(boxed):
+    if np.finfo(np.longdouble).nmant <= np.finfo(float).nmant:
+        pytest.skip("longdouble has the same precision as float")
+
+    def wrap(value):
+        return np.array(value) if boxed else value
+
+    seed = np.longdouble(2**53 + 1)
+    assert StrategySpec(seed_transpiler=wrap(seed)).seed_transpiler == int(seed)
+
+    fractional_level = np.nextafter(np.longdouble(1), np.longdouble(2))
+    with pytest.raises(ValueError, match="optimization_level must be an integer"):
+        StrategySpec(optimization_level=wrap(fractional_level))
 
 
 @pytest.mark.parametrize(

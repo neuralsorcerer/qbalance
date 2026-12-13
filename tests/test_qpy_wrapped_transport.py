@@ -3,12 +3,14 @@
 #
 # This source code is licensed under the MIT license found in the root directory of this source tree.
 
+import pytest
 from qiskit import QuantumCircuit
 from qiskit.circuit import (
     AncillaQubit,
     AncillaRegister,
     AnnotatedOperation,
     ControlledGate,
+    Delay,
     Gate,
     Instruction,
     ParameterVector,
@@ -108,3 +110,78 @@ def test_standalone_qpy_preserves_open_control_and_both_definition_paths(tmp_pat
         assert base_definition.data[0].qubits == tuple(base_definition.qubits)
         assert stored.metadata == {"scope": "stored"}
         assert base_definition.metadata == {"scope": "base"}
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["circuit_only", "mixed"])
+def test_dataset_preserves_circuit_argument_semantics(tmp_path, mixed):
+    time = ParameterVector("time", 1)[0]
+    argument = QuantumCircuit(1, name="duration_argument", metadata={"kind": "body"})
+    delay = Delay(time, "ns")
+    delay.label = "wait"
+    argument.append(delay, [0])
+    literal = QuantumCircuit(1, name="literal_argument", metadata={"kind": "tuple"})
+    literal.x(0)
+    parameters = [None, argument, (literal,)] if mixed else [None, argument]
+    source = QuantumCircuit(1, 1, name="argument_source")
+    source.append(Instruction("ordinary_instruction", 1, 0, parameters), [0])
+    with source.if_test((source.clbits[0], True)):
+        source.h(0)
+
+    saved = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = saved.load_circuits()
+    (standalone,) = load_qpy_circuits(saved.root / saved.records[0].artifact)
+    for program in (restored, standalone):
+        operation = program.data[0].operation
+        assert operation.params[0] is None
+        body = operation.params[1]
+        assert type(body) is QuantumCircuit
+        assert body.name == argument.name
+        assert body.metadata == argument.metadata
+        assert (body.data[0].operation.unit, body.data[0].operation.label) == (
+            "ns",
+            "wait",
+        )
+        assert set(program.parameters) == {time}
+        bound = program.assign_parameters({time: 1.25})
+        assert bound.data[0].operation.params[1].data[0].operation.duration == 1.25
+        assert program.data[1].operation.blocks[0].data[0].operation.name == "h"
+        if mixed:
+            (child,) = operation.params[2]
+            assert child.name == literal.name
+            assert child.metadata == literal.metadata
+            assert child.data[0].operation.name == "x"
+    assert source.data[0].operation.params[1] is argument
+
+
+def test_dataset_preserves_retained_loop_binder_in_circuit_argument(tmp_path):
+    vector = ParameterVector("index", 2)
+    binder = vector[1]
+    vector.resize(1)
+    argument = QuantumCircuit(1, name="bound_argument")
+    argument.rx(2 * binder, 0)
+    source = QuantumCircuit(1, name="loop_source")
+    with source.for_loop(range(2), binder):
+        source.append(Instruction("ordinary_argument", 1, 0, [argument]), [0])
+        source.append(Instruction("opaque_tuple", 1, 0, [(argument,)]), [0])
+
+    saved = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = saved.load_circuits()
+    unrolled = PassManager(UnrollForLoops()).run(restored)
+    assert [
+        entry.operation.params[0].data[0].operation.params[0]
+        for entry in unrolled.data[::2]
+    ] == [0, 2]
+    for entry in unrolled.data[1::2]:
+        ((literal,),) = entry.operation.params
+        assert set(literal.parameters) == {binder}
+
+
+def test_dataset_rejects_cyclic_circuit_arguments(tmp_path):
+    source = QuantumCircuit(1, name="cyclic_argument")
+    instruction = Instruction("cycle", 1, 0, [(source,)])
+    source.append(instruction, [0], copy=False)
+    destination = tmp_path / "dataset"
+
+    with pytest.raises(ValueError, match="cyclic QPY circuit graph"):
+        save_dataset(destination, [source])
+    assert not destination.exists()

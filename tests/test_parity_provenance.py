@@ -178,6 +178,40 @@ def test_boolean_switch_target_refines_the_default_arm():
     assert measurement_parity_slots(circuit) == ((0,), ())
 
 
+def test_boolean_switch_default_preserves_correlated_bits():
+    circuit = QuantumCircuit(2, 3)
+    output, selector, flag = circuit.clbits
+    circuit.measure(1, selector)
+    with circuit.switch(selector) as case:
+        with case(case.DEFAULT):
+            with circuit.if_test((selector, 1)):
+                circuit.store(flag, True)
+            with circuit.if_test((flag, 1)) as otherwise:
+                circuit.measure(0, output)
+            with otherwise:
+                circuit.store(output, selector)
+    circuit.store(selector, False)
+    circuit.store(flag, False)
+
+    assert measurement_parity_slots(circuit) == ((0,), ())
+
+
+@pytest.mark.parametrize("default", [False, True])
+def test_register_switch_skips_cases_excluded_by_a_known_bit(default):
+    output = ClassicalRegister(1, "out")
+    selector = ClassicalRegister(2, "selector")
+    circuit = QuantumCircuit(QuantumRegister(2), output, selector)
+    circuit.measure(1, selector[0])
+    with circuit.switch(selector) as case:
+        with case(0, 1):
+            circuit.measure(0, output[0])
+        with case(*((case.DEFAULT,) if default else (2, 3))):
+            circuit.store(output[0], True)
+    circuit.store(selector, 0)
+
+    assert measurement_parity_slots(circuit) == ((0,), ())
+
+
 @pytest.mark.parametrize("value", [False, True])
 def test_unknown_index_preserves_both_possible_original_readouts(value):
     output = ClassicalRegister(2, "out")
@@ -230,6 +264,22 @@ def test_provenance_survives_continue_then_break(alternate):
     circuit.store(selector, False)
 
     assert measurement_parity_slots(circuit) == ((0,), (0,) if alternate else ())
+
+
+@pytest.mark.parametrize("periods", [2, 5000])
+@pytest.mark.parametrize("extra_iteration", [0, 1])
+def test_static_loop_uses_the_readout_from_its_last_iteration(periods, extra_iteration):
+    circuit = QuantumCircuit(1, 2)
+    output, selector = circuit.clbits
+    with circuit.for_loop(range(2 * periods + extra_iteration)):
+        with circuit.if_test((selector, 1)) as otherwise:
+            circuit.measure(0, output)
+        with otherwise:
+            circuit.store(output, True)
+        circuit.store(selector, expr.logic_not(selector))
+
+    expected = () if extra_iteration else (0,)
+    assert measurement_parity_slots(circuit) == (expected, ())
 
 
 def test_measurement_overwrites_unsafe_classical_history():

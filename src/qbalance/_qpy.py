@@ -14,7 +14,7 @@ import uuid
 import warnings
 from collections.abc import Callable
 from copy import copy
-from functools import partial
+from functools import cache, partial
 from io import BytesIO
 from itertools import count
 from numbers import Integral
@@ -23,7 +23,16 @@ from threading import Lock
 from types import FunctionType, SimpleNamespace
 from typing import Any, BinaryIO
 
-from qbalance._qpy_loop_parameters import encode_loop_parameter, restore_loop_parameter
+from qbalance._qpy_library_instructions import (
+    decode_library_instruction,
+    encode_library_instruction,
+    needs_library_transport,
+)
+from qbalance._qpy_loop_parameters import (
+    encode_loop_parameter,
+    parameter_vector,
+    restore_loop_parameter,
+)
 from qbalance._qpy_open_controls import (
     GateLabels,
     controlled_gate_readable_payload,
@@ -31,8 +40,15 @@ from qbalance._qpy_open_controls import (
     labeled_native_control,
     native_control_template,
     native_gate_label_key,
+    native_qpy_readable_payload,
     python_variable_control_header,
     restore_native_gate,
+)
+from qbalance._qpy_vector_parameters import (
+    is_retained_vector_parameter,
+    remap_operation,
+    vector_parameter_decoder,
+    vector_parameter_encoder,
 )
 from qbalance.utils import _replace_control_flow_blocks
 
@@ -47,6 +63,72 @@ _MCX_CONSTRUCTION_WARNING_LOCK = Lock()
 
 def _is_encoding(value: Any) -> bool:
     return isinstance(value, dict) and value.get("format") == _ENCODING
+
+
+def _has_unsafe_complex_replay(value: Any, visiting: set[int] | None = None) -> bool:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        Instruction,
+        Parameter,
+        ParameterExpression,
+    )
+
+    if isinstance(value, tuple):
+        return any(_has_unsafe_complex_replay(item, visiting) for item in value)
+    if isinstance(value, (QuantumCircuit, AnnotatedOperation, Instruction)):
+        return _has_unsafe_complex_graph(value, set() if visiting is None else visiting)
+    if not isinstance(value, ParameterExpression) or isinstance(value, Parameter):
+        return False
+    # The Rust QPY reader reverses the components of complex replay operands.
+    # Plain complex instruction arguments use a separate representation.
+    return any(
+        (isinstance(operand, complex) and operand.real != operand.imag)
+        or _has_unsafe_complex_replay(operand, visiting)
+        for entry in value._qpy_replay
+        for operand in (entry.lhs, entry.rhs)
+    )
+
+
+def _has_unsafe_complex_graph(value: Any, visiting: set[int]) -> bool:
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import (
+        AnnotatedOperation,
+        ControlFlowOp,
+        ControlledGate,
+        Gate,
+        Instruction,
+    )
+
+    identity = id(value)
+    if identity in visiting:
+        return False
+    visiting.add(identity)
+    try:
+        contains_replay = partial(_has_unsafe_complex_replay, visiting=visiting)
+        if isinstance(value, QuantumCircuit):
+            return contains_replay(value.global_phase) or any(
+                contains_replay(entry.operation) for entry in value.data
+            )
+        if isinstance(value, AnnotatedOperation):
+            return contains_replay(value.base_op)
+        if isinstance(value, ControlFlowOp):
+            return any(contains_replay(block) for block in value.blocks)
+        if any(contains_replay(parameter) for parameter in value.params):
+            return True
+        if isinstance(value, ControlledGate) and contains_replay(value.base_gate):
+            return True
+        # Inspect definitions saved by QPY without expanding the lazy
+        # decompositions of standard gates that are serialized by name.
+        definition = (
+            value.definition
+            if type(value) in (Gate, Instruction)
+            or not value.base_class.__module__.startswith("qiskit.")
+            else value._definition
+        )
+        return contains_replay(definition)
+    finally:
+        visiting.remove(identity)
 
 
 def _rewrite_definition(
@@ -102,6 +184,10 @@ def _rewrite_operation(
                 for old, new in zip(blocks, rewritten_blocks, strict=True)
             ):
                 operation = _replace_control_flow_blocks(operation, rewritten_blocks)
+    elif needs_library_transport(operation):
+        operation = _rewrite_definition(
+            operation, partial(recurse, f"{path}.definition"), stored=True
+        )
     elif kind in (Gate, Instruction) or (
         isinstance(operation, Instruction)
         and not operation.base_class.__module__.startswith("qiskit.")
@@ -116,6 +202,8 @@ def _rewrite_operations(
     circuit: Any,
     recurse: Callable[[str, Any], Any],
     transform: Callable[[str, Any], Any],
+    *,
+    remap_phase: Callable[[Any], Any] | None = None,
 ) -> Any:
     rewritten_entries = []
     changed = False
@@ -126,11 +214,15 @@ def _rewrite_operations(
             changed = True
             entry = entry.replace(operation=operation)
         rewritten_entries.append(entry)
-    if not changed:
+    phase = circuit.global_phase if remap_phase is not None else None
+    rewritten_phase = remap_phase(phase) if remap_phase is not None else phase
+    if not changed and rewritten_phase is phase:
         return circuit
     # Rebuild the operation list instead of replacing a Qiskit control-flow
     # entry in place. Its circuit data maintains a separate block table.
     result = circuit.copy_empty_like()
+    if rewritten_phase is not phase:
+        result.global_phase = rewritten_phase
     for entry in rewritten_entries:
         result.append(entry, copy=False)
     return result
@@ -155,8 +247,42 @@ def _duration_expression(magnitude: float, unit: str) -> Any:
     return expr.mul(expr.mul(Duration.ns(1), magnitude), _NANOSECONDS_PER_UNIT[unit])
 
 
+def _rewrite_literal_circuits(
+    value: Any, path: str, rewrite_circuit: Callable[[str, Any], Any]
+) -> Any:
+    from qiskit import QuantumCircuit
+
+    if isinstance(value, QuantumCircuit):
+        return rewrite_circuit(path, value)
+    if isinstance(value, tuple):
+        rewritten = tuple(
+            _rewrite_literal_circuits(item, f"{path}.{index}", rewrite_circuit)
+            for index, item in enumerate(value)
+        )
+        if any(a is not b for a, b in zip(value, rewritten, strict=True)):
+            return rewritten
+    return value
+
+
+def _rewrite_instruction_circuits(
+    operation: Any, path: str, rewrite_circuit: Callable[[str, Any], Any]
+) -> Any:
+    positions = count()
+    return remap_operation(
+        operation,
+        lambda value: _rewrite_literal_circuits(
+            value, f"{path}.params.{next(positions)}", rewrite_circuit
+        ),
+    )
+
+
 def _encode_operations(
-    circuit: Any, fingerprint: bool, native_version: int | None
+    circuit: Any,
+    fingerprint: bool,
+    native_version: int | None,
+    *,
+    loop_binders: frozenset[Any] = frozenset(),
+    ancestors: frozenset[int] = frozenset(),
 ) -> tuple[Any, dict[str, Any]]:
     from qiskit import QuantumCircuit
     from qiskit.circuit import (
@@ -171,23 +297,104 @@ def _encode_operations(
 
     from qbalance._qpy_ancillas import encode_ancillas
 
+    if id(circuit) in ancestors:
+        raise ValueError("Cannot export a cyclic QPY circuit graph")
+    ancestors = ancestors | {id(circuit)}
     records: dict[str, Any] = {}
     open_cx_labels: dict[str, str] = {}
     control_labels: dict[str, dict[str, str | int]] = {}
     loops: dict[str, Any] = {}
+    library_instructions: dict[str, Any] = {}
+    circuit_arguments: list[str] = []
     children: dict[str, Any] = {}
+    remap_vector_parameter, vector_parameters = vector_parameter_encoder(loop_binders)
+    native_loops = native_version in (17, 18)
+    validate_replay = native_loops and not fingerprint
 
-    def encode_child(key: str, child: Any) -> Any:
-        rewritten, details = _encode_operations(child, fingerprint, native_version)
+    def remap_parameter(value: Any) -> Any:
+        if validate_replay and _has_unsafe_complex_replay(value):
+            raise ValueError(
+                "Cannot export a complex parameter expression with native QPY "
+                "because the reader swaps its real and imaginary components"
+            )
+        return remap_vector_parameter(value)
+
+    def uses_loop_carrier(operation: Any) -> bool:
+        return type(operation) is ForLoopOp and (
+            native_loops or is_retained_vector_parameter(operation.params[1])
+        )
+
+    def encode_child(key: str, child: Any, *, opaque_argument: bool = False) -> Any:
+        child_binders = loop_binders
+        literal_argument = ".params." in key
+        index, _, path = key.partition(".")
+        if opaque_argument:
+            # A circuit argument can be wrapped in a literal tuple before
+            # the loop writer substitutes its binder. Transport retained
+            # vector elements inside that argument independently.
+            child_binders = frozenset()
+        elif path == "0":
+            parent = circuit.data[int(index)].operation
+            if uses_loop_carrier(parent):
+                child_binders = child_binders | {parent.params[1]}
+        rewritten, details = _encode_operations(
+            child,
+            fingerprint,
+            native_version,
+            loop_binders=child_binders,
+            ancestors=ancestors,
+        )
         # Qiskit's Rust QPY writer does not keep metadata on control-flow
         # block bodies. Put the restoration data in the parent program.
         if child.metadata:
             details["metadata"] = child.metadata
+        if literal_argument:
+            details["name"] = child.name
         if details:
             children[key] = details
         return rewritten
 
     def encode(index: str, operation: Any) -> Any:
+        if isinstance(operation, Instruction) and not isinstance(
+            operation, ControlFlowOp
+        ):
+            parameters = operation.params
+            wrap_circuits = (
+                native_loops
+                and not fingerprint
+                and parameters
+                and all(
+                    parameter is None or isinstance(parameter, QuantumCircuit)
+                    for parameter in parameters
+                )
+            )
+            positions = count()
+
+            def encode_argument(value: Any) -> Any:
+                key = f"{index}.params.{next(positions)}"
+
+                def encode_literal(child_key: str, child: Any) -> Any:
+                    return encode_child(
+                        child_key,
+                        child,
+                        opaque_argument=bool(wrap_circuits) or child_key != key,
+                    )
+
+                value = _rewrite_literal_circuits(
+                    remap_parameter(value), key, encode_literal
+                )
+                if wrap_circuits and isinstance(value, QuantumCircuit):
+                    # Rust otherwise loads the entire list as control-flow blocks.
+                    circuit_arguments.append(key)
+                    return (value,)
+                return value
+
+            operation = remap_operation(operation, encode_argument)
+        if needs_library_transport(operation):
+            carrier, record = encode_library_instruction(operation)
+            library_instructions[index] = record
+            carrier.definition = operation._definition
+            return carrier
         wrapped = index.endswith(".base")
         if wrapped and isinstance(operation, ControlFlowOp):
             if native_version is not None:
@@ -195,13 +402,11 @@ def _encode_operations(
                     "Rust QPY cannot serialize a wrapped control-flow operation"
                 )
             return operation
-        if (
-            not fingerprint
-            and native_version in (17, 18)
-            and isinstance(operation, ForLoopOp)
-        ):
+        if not fingerprint and uses_loop_carrier(operation):
             operation, loop = encode_loop_parameter(operation)
             if loop is not None:
+                if not native_loops:
+                    loop["python_writer"] = True
                 loops[index] = loop
             return operation
         if (
@@ -268,7 +473,9 @@ def _encode_operations(
             records[index] = {"unit": unit, "label": label}
         return operation
 
-    rewritten = _rewrite_operations(circuit, encode_child, encode)
+    rewritten = _rewrite_operations(
+        circuit, encode_child, encode, remap_phase=remap_parameter
+    )
     encoded, ancillas = encode_ancillas(
         rewritten, native_registers=native_version is not None and native_version >= 18
     )
@@ -283,6 +490,12 @@ def _encode_operations(
         details["control_labels"] = control_labels
     if loops:
         details["loop_parameters"] = loops
+    if library_instructions:
+        details["library_instructions"] = library_instructions
+    if circuit_arguments:
+        details["circuit_arguments"] = circuit_arguments
+    if vector_parameters:
+        details["vector_parameters"] = dict(sorted(vector_parameters.items()))
     if children:
         details["children"] = children
     return encoded, details
@@ -311,7 +524,8 @@ def _encode_circuit(
 
 
 def _decode_operations(circuit: Any, encoding: Any, restore_loops: bool) -> Any:
-    from qiskit.circuit import Delay, Instruction
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import ControlFlowOp, Delay, Instruction
 
     if not isinstance(encoding, dict):
         raise ValueError("Invalid QBalance QPY delay encoding")
@@ -320,10 +534,21 @@ def _decode_operations(circuit: Any, encoding: Any, restore_loops: bool) -> Any:
     loops = encoding.get("loop_parameters", {})
     open_cx_labels = encoding.get("open_cx_labels", {})
     control_labels = encoding.get("control_labels", {})
+    library_instructions = encoding.get("library_instructions", {})
+    circuit_arguments = encoding.get("circuit_arguments", [])
+    vector_parameters = encoding.get("vector_parameters", {})
     if not isinstance(records, dict) or not isinstance(children, dict):
         raise ValueError("Invalid QBalance QPY delay instructions")
     if not isinstance(loops, dict):
         raise ValueError("Invalid QBalance QPY loop parameters")
+    if not isinstance(library_instructions, dict):
+        raise ValueError("Invalid QBalance QPY library instructions")
+    if (
+        not isinstance(circuit_arguments, list)
+        or not all(isinstance(path, str) for path in circuit_arguments)
+        or len(circuit_arguments) != len(set(circuit_arguments))
+    ):
+        raise ValueError("Invalid QBalance QPY circuit arguments")
     if not isinstance(open_cx_labels, dict):
         raise ValueError("Invalid QBalance QPY open CX labels")
     if not isinstance(control_labels, dict) or control_labels.keys() & open_cx_labels:
@@ -339,6 +564,11 @@ def _decode_operations(circuit: Any, encoding: Any, restore_loops: bool) -> Any:
     missing_children = set(children)
     unrestored_loops = set(loops)
     unrestored_controls = set(native_labels)
+    unrestored_library = set(library_instructions)
+    unrestored_circuits = set(circuit_arguments)
+    remap_parameter, unrestored_parameters = vector_parameter_decoder(
+        vector_parameters, circuit.parameters if vector_parameters else ()
+    )
 
     def decode_child(key: str, child: Any) -> Any:
         if key not in children:
@@ -347,10 +577,41 @@ def _decode_operations(circuit: Any, encoding: Any, restore_loops: bool) -> Any:
         return _decode_operations(child, children[key], restore_loops)
 
     def decode(index: str, operation: Any) -> Any:
+        if isinstance(operation, Instruction) and not isinstance(
+            operation, ControlFlowOp
+        ):
+            positions = count()
+
+            def decode_argument(value: Any) -> Any:
+                key = f"{index}.params.{next(positions)}"
+                if key in unrestored_circuits:
+                    if (
+                        not isinstance(value, tuple)
+                        or len(value) != 1
+                        or not isinstance(value[0], QuantumCircuit)
+                    ):
+                        raise ValueError(
+                            "QBalance QPY circuit argument does not match its instruction"
+                        )
+                    value = value[0]
+                    unrestored_circuits.remove(key)
+                return _rewrite_literal_circuits(
+                    remap_parameter(value) if vector_parameters else value,
+                    key,
+                    decode_child,
+                )
+
+            operation = remap_operation(operation, decode_argument)
+        if index in library_instructions:
+            unrestored_library.remove(index)
+            return decode_library_instruction(operation, library_instructions[index])
         if index in loops:
             unrestored_loops.remove(index)
-            if restore_loops:
-                operation = restore_loop_parameter(operation, loops[index])
+            loop = loops[index]
+            if restore_loops or (
+                isinstance(loop, dict) and loop.get("python_writer") is True
+            ):
+                operation = restore_loop_parameter(operation, loop)
         if index in native_labels:
             record = native_labels[index]
             template = native_control_template(operation)
@@ -418,19 +679,38 @@ def _decode_operations(circuit: Any, encoding: Any, restore_loops: bool) -> Any:
         from qbalance._qpy_ancillas import decode_ancillas
 
         restored = decode_ancillas(circuit, encoding["ancillas"])
-    decoded = _rewrite_operations(restored, decode_child, decode)
+    decoded = _rewrite_operations(
+        restored,
+        decode_child,
+        decode,
+        remap_phase=remap_parameter if vector_parameters else None,
+    )
     if unrestored or missing_children:
         raise ValueError("QBalance QPY delay record refers to a missing instruction")
     if unrestored_loops:
         raise ValueError("QBalance QPY loop record refers to a missing instruction")
+    if unrestored_library:
+        raise ValueError("QBalance QPY library record refers to a missing instruction")
+    if unrestored_circuits:
+        raise ValueError(
+            "QBalance QPY circuit argument refers to a missing instruction"
+        )
     if unrestored_controls:
         raise ValueError(
             "QBalance QPY controlled gate label refers to a missing instruction"
         )
-    if "metadata" in encoding:
+    if unrestored_parameters:
+        raise ValueError("QBalance QPY parameter record refers to a missing parameter")
+    if "metadata" in encoding or "name" in encoding:
         if decoded is circuit:
             decoded = circuit.copy()
-        decoded.metadata = encoding["metadata"]
+        if "metadata" in encoding:
+            decoded.metadata = encoding["metadata"]
+        if "name" in encoding:
+            name = encoding["name"]
+            if not isinstance(name, str):
+                raise ValueError("Invalid QBalance QPY circuit argument name")
+            decoded.name = name
     return decoded
 
 
@@ -446,6 +726,7 @@ def _restore_delay_labels(circuit: Any, encoding: dict[str, Any]) -> None:
         return child
 
     def restore_label(path: str, operation: Any) -> Any:
+        operation = _rewrite_instruction_circuits(operation, path, restore_child)
         label = records.get(path, {}).get("label")
         if label is not None and operation.label != label:
             operation = operation.copy()
@@ -499,10 +780,12 @@ def _restore_annotated_parameters(circuit: Any) -> Any:
         return _restore_annotated_parameters(child)
 
     def restore_entry(index: str, operation: Any) -> Any:
+        operation = _rewrite_instruction_circuits(operation, index, restore_child)
         if index.endswith(".base") or not isinstance(operation, AnnotatedOperation):
             return operation
         if not any(
-            isinstance(parameter, ParameterExpression) and parameter.parameters
+            isinstance(parameter, (ParameterExpression, QuantumCircuit))
+            and parameter.parameters
             for parameter in operation.params
         ):
             return operation
@@ -522,6 +805,7 @@ def _restore_native_gate_labels(circuits: list[Any], labels: GateLabels) -> list
 
     def restore_child(_key: str, circuit: Any) -> Any:
         def restore_entry(index: str, operation: Any) -> Any:
+            operation = _rewrite_instruction_circuits(operation, index, restore_child)
             key = native_gate_label_key(operation)
             if key is None or key not in labels:
                 return operation
@@ -767,16 +1051,31 @@ def fingerprint_qpy_bytes(qpy: Any, circuit: Any) -> bytes:
     return payload
 
 
-def _legacy_qpy_loader(qpy: Any) -> Callable[[BinaryIO], list[Any]]:
-    """Use vector roots when loading modern QPY with the Python reader."""
+def _legacy_qpy_loader(
+    qpy: Any, version: int | None
+) -> Callable[[BinaryIO], list[Any]]:
+    """Load affected QPY records with the compatible Python reader."""
     load: Callable[[BinaryIO], list[Any]] = qpy.load
     if (
-        getattr(qpy, "QPY_VERSION", None) not in (13, 14, 15, 16, 17)
-        or getattr(getattr(qpy, "common", None), "QPY_RUST_READ_MIN_VERSION", None)
-        is not None
+        getattr(qpy, "QPY_VERSION", None) not in (13, 14, 15, 16, 17, 18)
         or not isinstance(load, FunctionType)
         or load.__module__ != "qiskit.qpy.interface"
     ):
+        return load
+    has_rust_reader = (
+        getattr(getattr(qpy, "common", None), "QPY_RUST_READ_MIN_VERSION", None)
+        is not None
+    )
+    # Qiskit 2.4's Rust reader cannot reconstruct the roots of sparse inline
+    # vectors and warns about missing elements. Later Rust readers repair them.
+    sparse_inline_vectors = str(load.__globals__.get("__version__", "")).startswith(
+        "2.4."
+    )
+    # The Rust reader swaps the real and imaginary components of complex
+    # replay operands written by the Python QPY v14 through v16 writer.
+    legacy_replay = has_rust_reader and version in (14, 15, 16)
+    use_python = has_rust_reader and (sparse_inline_vectors or legacy_replay)
+    if has_rust_reader and not use_python:
         return load
 
     binary_io = load.__globals__.get("binary_io")
@@ -791,7 +1090,6 @@ def _legacy_qpy_loader(qpy: Any) -> Callable[[BinaryIO], list[Any]]:
     values = _copy_writer_globals(read_vector)
     formats = values["formats"]
     vector_header = struct.Struct(formats.PARAMETER_VECTOR_ELEMENT_PACK)
-    vector_type = values["ParameterVector"]
     invalid_qpy = values["exceptions"].QpyError
 
     def read_rooted_vector(file_obj: BinaryIO, vectors: dict[Any, Any]) -> Any:
@@ -809,9 +1107,7 @@ def _legacy_qpy_loader(qpy: Any) -> Callable[[BinaryIO], list[Any]]:
         key = (root, name, size)
         entry = vectors.get(key)
         if entry is None:
-            vector = vector_type(name)
-            vector._root_uuid = root
-            vector.resize(size)
+            vector = parameter_vector(name, size, root)
             # The reader checks this collection's length at the end of the
             # circuit. Every element was reconstructed from the recorded root.
             vectors[key] = (vector, range(size))
@@ -822,6 +1118,12 @@ def _legacy_qpy_loader(qpy: Any) -> Callable[[BinaryIO], list[Any]]:
     values["_read_parameter_vec"] = read_rooted_vector
     circuits = _copy_writer_globals(read_circuit)
     circuits["value"] = SimpleNamespace(**values)
+    if legacy_replay:
+        # Modern Qiskit dispatches to Rust before its per-circuit reader. Use
+        # the same scoped threshold in the interface and in nested reads.
+        circuits["common"] = SimpleNamespace(
+            **{**vars(circuits["common"]), "QPY_RUST_READ_MIN_VERSION": 17}
+        )
     read_instruction = circuits.get("_read_instruction")
     if isinstance(read_instruction, FunctionType):
 
@@ -887,13 +1189,90 @@ def _legacy_qpy_loader(qpy: Any) -> Callable[[BinaryIO], list[Any]]:
         # Historical QPY producers could assign unrelated IDs to the vector's
         # elements. Preserve the older reader's behavior for those formats.
         reader = read_modern_circuit if 13 <= version <= 17 else read_circuit
+        if reader is read_modern_circuit and use_python:
+            kwargs["use_rust"] = False
         return reader(file_obj, version, **kwargs)
 
+    if use_python:
+        # Nested instruction definitions and control-flow bodies call the
+        # circuit reader directly through its module globals.
+        circuits["read_circuit"] = read_by_version
+
     interface = dict(load.__globals__)
+    if legacy_replay:
+        interface["common"] = circuits["common"]
     interface["binary_io"] = SimpleNamespace(
         **{**vars(binary_io), "read_circuit": read_by_version}
     )
     return _copy_writer_function(load, interface)
+
+
+@cache
+def _rust_reader_reverses_complex_replay(
+    dump: Callable[..., Any], load: Callable[..., Any], version: int
+) -> bool:
+    """Check the installed reader before compensating for byte order."""
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Instruction, Parameter
+
+    parameter = Parameter("probe")
+    circuit = QuantumCircuit(1, name="qbalance_complex_replay_probe")
+    circuit.append(Instruction("probe", 1, 0, [(2 + 3j) * parameter]), [0])
+    payload = BytesIO()
+    dump(circuit, payload, version=version)
+    payload.seek(0)
+    (restored,) = load(payload)
+    expression = restored.data[0].operation.params[0]
+    return bool(expression.bind({parameter: 1}).numeric() == 3 + 2j)
+
+
+def _restore_detached_arguments(
+    qpy: Any, circuits: list[Any], detached: dict[str, bytes]
+) -> list[Any]:
+    from qiskit import QuantumCircuit
+
+    restored_arguments: dict[str, Any] = {}
+
+    def restore_value(value: Any) -> Any:
+        if isinstance(value, str) and value in detached:
+            if value not in restored_arguments:
+                (child,) = load_qpy(qpy, BytesIO(detached[value]))
+                restored_arguments[value] = child
+            return restored_arguments[value]
+        if isinstance(value, QuantumCircuit):
+            return restore_child("", value)
+        if isinstance(value, tuple):
+            rewritten = tuple(restore_value(item) for item in value)
+            if any(a is not b for a, b in zip(value, rewritten, strict=True)):
+                return rewritten
+        return value
+
+    def restore_entry(_index: str, operation: Any) -> Any:
+        return remap_operation(operation, restore_value)
+
+    def restore_child(_path: str, circuit: Any) -> Any:
+        return _rewrite_operations(circuit, restore_child, restore_entry)
+
+    restored = [restore_child("", circuit) for circuit in circuits]
+    if restored_arguments.keys() != detached.keys():
+        raise ValueError("Cannot locate a temporary QPY circuit argument")
+    return restored
+
+
+def _read_qpy_programs(load: Callable[..., list[Any]], handle: BinaryIO) -> list[Any]:
+    try:
+        return load(handle)
+    except BaseException as error:
+        kind = type(error)
+        if (
+            kind.__module__ == "pyo3_runtime"
+            and kind.__name__ == "PanicException"
+            and str(error) == "all instructions with blocks should be control flow"
+        ):
+            raise ValueError(
+                "Cannot safely recover direct QPY circuit arguments"
+            ) from error
+        raise
 
 
 def load_qpy(qpy: Any, handle: BinaryIO) -> list[Any]:
@@ -903,10 +1282,29 @@ def load_qpy(qpy: Any, handle: BinaryIO) -> list[Any]:
     get_version = getattr(qpy, "get_qpy_version", None)
     version = None
     repair_annotations = False
+    check_unrecognized_replay = False
     if isinstance(rust_minimum, int) and callable(get_version):
         version = get_version(handle)
         repair_annotations = version >= rust_minimum
-    load = _legacy_qpy_loader(qpy)
+    load = _legacy_qpy_loader(qpy, version)
+    detached: dict[str, bytes] = {}
+    if (
+        version in (13, 17, 18)
+        and version <= qpy.QPY_VERSION
+        and repair_annotations
+        and load is qpy.load
+        and isinstance(load, FunctionType)
+        and load.__module__ == "qiskit.qpy.interface"
+    ):
+        data = handle.read()
+        handle.seek(0)
+        reverse_complex = _rust_reader_reverses_complex_replay(qpy.dump, load, version)
+        readable, detached = native_qpy_readable_payload(
+            data, reverse_complex=reverse_complex
+        )
+        check_unrecognized_replay = reverse_complex and readable is None
+        if readable is not None and readable is not data:
+            handle = BytesIO(readable)
     recovered = None
     if version in (None, 13):
         prefix = handle.read(8)
@@ -922,10 +1320,11 @@ def load_qpy(qpy: Any, handle: BinaryIO) -> list[Any]:
             handle.seek(0)
     try:
         if recovered is None:
-            circuits = load(handle)
+            circuits = _read_qpy_programs(load, handle)
         else:
             payload, labels = recovered
-            circuits = _restore_native_gate_labels(load(BytesIO(payload)), labels)
+            loaded = _read_qpy_programs(load, BytesIO(payload))
+            circuits = _restore_native_gate_labels(loaded, labels)
     except TypeError as error:
         if (
             recovered is not None
@@ -939,9 +1338,16 @@ def load_qpy(qpy: Any, handle: BinaryIO) -> list[Any]:
             raise
         payload, labels = recovered
         try:
-            circuits = _restore_native_gate_labels(load(BytesIO(payload)), labels)
+            loaded = _read_qpy_programs(load, BytesIO(payload))
+            circuits = _restore_native_gate_labels(loaded, labels)
         except Exception:
             raise error from None
+    if check_unrecognized_replay and any(
+        _has_unsafe_complex_replay(circuit) for circuit in circuits
+    ):
+        raise ValueError("Cannot safely repair complex QPY replay operands")
+    if detached:
+        circuits = _restore_detached_arguments(qpy, circuits, detached)
     if repair_annotations:
         # Restoring a loop index assigns parameters in its body. Register
         # annotated operations with the circuit binder before that assignment.

@@ -8,10 +8,12 @@ import errno
 import json
 import os
 import stat
+import subprocess
 import sys
 from importlib.metadata import entry_points
 from math import pi
 from operator import add, sub
+from textwrap import dedent
 from types import ModuleType, SimpleNamespace
 from zipfile import ZipFile
 
@@ -49,6 +51,30 @@ def test_empty_workload_does_not_warn_about_the_default_objective(tmp_path, capl
 
     assert balanced.selections == {}
     assert "Objective term" not in caplog.text
+
+
+def test_adjust_accepts_sequence_protocol_for_explicit_strategies(tmp_path):
+    candidate = StrategySpec(optimization_level=0)
+
+    class StrategySequence:
+        def __getitem__(self, index):
+            return (candidate,)[index]
+
+    circuit = QuantumCircuit(1, name="probe")
+    circuit.x(0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    work = workload.Workload.from_dataset(dataset).set_target("fake:generic:2")
+    result = work.adjust(
+        strategies=StrategySequence(), objective={"depth": 1}, cache_root=tmp_path
+    )
+    assert result.selections["probe"].spec == candidate
+
+
+def test_adjust_reports_an_invalid_unhashable_search_mode(tmp_path):
+    dataset = save_dataset(tmp_path / "dataset", [])
+    work = workload.Workload.from_dataset(dataset).set_target("fake:generic:2")
+    with pytest.raises(ValueError, match="search must be"):
+        work.adjust(search=["grid"])
 
 
 @pytest.mark.parametrize("which_file", ["index", "circuit"])
@@ -1533,6 +1559,56 @@ def test_transpiler_plugin_upgrade_invalidates_workload_cache(tmp_path, monkeypa
     assert upgrade_passes != original_passes
     assert [p["name"] for p in first_upgrade["passes"]] == upgrade_passes
     assert adjust(*new_plugin, "shared") == first_upgrade
+
+
+def test_workload_cache_bypasses_custom_session_equivalences(tmp_path):
+    # Qiskit's global library is shared and adding/removing rules can alter
+    # its graph order. Run the public API in an isolated session.
+    script = dedent("""
+        import sys
+        from pathlib import Path
+
+        from qiskit import QuantumCircuit
+        from qiskit.circuit import Gate, SessionEquivalenceLibrary
+
+        from qbalance.dataset import save_dataset
+        from qbalance.strategies import StrategySpec
+        from qbalance.workflow.workload import Workload
+
+        root = Path(sys.argv[1])
+        gate = Gate("qbalance_session_cache_probe", 1, [])
+        circuit = QuantumCircuit(1, 1, name="probe")
+        circuit.append(gate, [0])
+        circuit.measure(0, 0)
+        source = save_dataset(root / "dataset", [circuit])
+        work = Workload.from_dataset(source).set_target("fake:generic:2")
+        spec = StrategySpec(optimization_level=0)
+
+        def depth(cache_root):
+            result = work.adjust(
+                strategies=[spec], objective={"depth": 1}, cache_root=cache_root
+            )
+            return result.selections["probe"].metrics["depth"]
+
+        one = QuantumCircuit(1)
+        one.x(0)
+        SessionEquivalenceLibrary.set_entry(gate, [one])
+        assert depth(root / "shared") == 2
+
+        two = QuantumCircuit(1)
+        two.sx(0)
+        two.sx(0)
+        SessionEquivalenceLibrary.set_entry(gate, [two])
+        assert depth(root / "fresh") == 3
+        assert depth(root / "shared") == 3
+        """)
+    result = subprocess.run(
+        [sys.executable, "-W", "error", "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_workload_passes_the_same_schedule_to_execution_on_cache_hits(

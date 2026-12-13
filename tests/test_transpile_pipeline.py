@@ -14,10 +14,11 @@ import pytest
 from qbalance.strategies import StrategySpec
 from qbalance.transpile import noise_aware_layout as nal
 from qbalance.transpile import pipeline, suppression
+from tests.circuit_comparison import without_final_measurements
 from tests.system_stubs import _PM, _Circ
 
 
-@pytest.mark.parametrize("gate_name", ["x", "rx"])
+@pytest.mark.parametrize("gate_name", ["x", "rx", "rz"])
 @pytest.mark.parametrize("layout_method", [None, "qbalance_noise_aware"])
 def test_compile_places_existing_pulse_carrier_on_its_registered_wire(
     gate_name, layout_method
@@ -26,13 +27,17 @@ def test_compile_places_existing_pulse_carrier_on_its_registered_wire(
 
     from qiskit import QuantumCircuit
     from qiskit.circuit import Measure
-    from qiskit.circuit.library import RXGate, XGate
+    from qiskit.circuit.library import RXGate, RZGate, XGate
     from qiskit.transpiler import InstructionProperties, Target
 
     from qbalance.transpile._target_operations import make_target_alias_gate
 
     name = f"drive_{gate_name}"
-    native = XGate(label="pulse") if gate_name == "x" else RXGate(pi, label="pulse")
+    native = {
+        "x": XGate(label="pulse"),
+        "rx": RXGate(pi, label="pulse"),
+        "rz": RZGate(0.26, label="pulse"),
+    }[gate_name]
     target = Target(num_qubits=2)
     target.add_instruction(native, {(1,): None}, name=name)
     target.add_instruction(
@@ -95,6 +100,35 @@ def test_layout_constrains_only_verified_named_pulse_carriers():
     assert nal.noise_aware_initial_layout(backend, carrier)[carrier.qubits[0]] == 1
     assert nal.sparse_alias_initial_layout(backend, lookalike) is None
     assert nal.noise_aware_initial_layout(backend, lookalike)[lookalike.qubits[0]] == 0
+
+
+def test_uncoupled_layout_matches_distinct_pulse_masks_without_enumerating_subsets(
+    monkeypatch,
+):
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import XGate
+    from qiskit.transpiler import Target
+
+    from qbalance.transpile._target_operations import make_target_alias_gate
+
+    wire_choices = [(0, 1), (0,), (1, 2), (2, 3), (3, 4)]
+    target = Target(num_qubits=len(wire_choices))
+    circuit = QuantumCircuit(len(wire_choices))
+    for logical, choices in enumerate(wire_choices):
+        name = f"drive_{logical}"
+        pulse = XGate()
+        target.add_instruction(pulse, {(wire,): None for wire in choices}, name=name)
+        circuit.append(make_target_alias_gate(name, pulse), [logical])
+
+    def unexpected_enumeration(*args):
+        pytest.fail("uncoupled layout enumerated the subsets of distinct pulse masks")
+
+    monkeypatch.setattr(nal, "_placement_reservations", unexpected_enumeration)
+    layout = nal.noise_aware_initial_layout(
+        types.SimpleNamespace(target=target), circuit
+    )
+
+    assert [layout[qubit] for qubit in circuit.qubits] == [1, 0, 2, 3, 4]
 
 
 @pytest.mark.parametrize("native_name", ["drive_rx", "rx"])
@@ -207,7 +241,7 @@ def test_compile_retries_on_a_wire_with_fixed_rx_pulses(layout_method, native_na
     ]
     expected = QuantumCircuit(2, global_phase=0.37)
     expected.x(1)
-    actual = Operator(compiled.remove_final_measurements(inplace=False))
+    actual = Operator(without_final_measurements(compiled))
     assert actual.data == pytest.approx(Operator(expected).data, abs=1e-14)
 
 
@@ -279,7 +313,7 @@ def test_compile_tries_ordinary_sparse_placement_before_fixed_rx_retry():
     expected = QuantumCircuit(3)
     expected.x(0)
     expected.ry(pi / 2, 2)
-    actual = Operator(compiled.remove_final_measurements(inplace=False))
+    actual = Operator(without_final_measurements(compiled))
     assert actual.data == pytest.approx(Operator(expected).data, abs=1e-14)
 
 
@@ -1528,14 +1562,12 @@ def test_pauli_twirling_is_applied_to_the_compiled_circuit():
     assert len(instances) == 4
     assert metrics["twirl_instances"] == 4
     supported = set(backend.target.operation_names)
-    reference = Operator(plain[0].remove_final_measurements(inplace=False))
+    reference = Operator(without_final_measurements(plain[0]))
     for instance in instances:
         assert set(instance.count_ops()) <= supported
         assert instance.count_ops()["cx"] == plain[0].count_ops()["cx"]
         assert instance.layout is not None
-        assert Operator(instance.remove_final_measurements(inplace=False)).equiv(
-            reference
-        )
+        assert Operator(without_final_measurements(instance)).equiv(reference)
     # The instances really are different random twirls.
     assert len({str(instance.data) for instance in instances}) > 1
 

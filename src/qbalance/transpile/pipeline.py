@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterator
+from copy import copy
 from importlib import import_module
 from typing import Any, Dict, List, Literal, Tuple, cast
 
@@ -17,7 +18,7 @@ from qbalance.mitigation.zne import zne_sampling_overhead
 from qbalance.strategies import StrategySpec, _validate_strategy_spec
 from qbalance.transpile.noise_aware_layout import (
     _registered_gate_names,
-    _sparse_cx_alias_layouts,
+    _sparse_ordered_alias_layouts,
     estimate_circuit_error,
     noise_aware_initial_layout,
     sparse_alias_initial_layout,
@@ -112,6 +113,29 @@ def _preset_layout_method(spec: StrategySpec) -> str | None:
     if spec.layout_method in (None, NOISE_AWARE_LAYOUT):
         return None
     return spec.layout_method
+
+
+def _aer_compile_backend(backend: Any) -> Any:
+    """Reuse stock Aer's generated Target for one compilation."""
+    if type(backend).__module__ != "qiskit_aer.backends.aer_simulator":
+        return backend
+
+    from qiskit_aer import AerSimulator
+
+    if (
+        type(backend) is not AerSimulator
+        or getattr(backend, "_from_backend", None) is not False
+    ):
+        return backend
+
+    # Aer's calibrated backend path returns its stored Target. Use that path
+    # on a local copy so Qiskit's preset can read the same simulator settings
+    # and Target without rebuilding its calibration model for each gate name.
+    target = backend.target
+    snapshot = copy(backend)
+    snapshot._target = target
+    snapshot._from_backend = True
+    return snapshot if snapshot.target is target else backend
 
 
 def _preset_target(backend: Any) -> dict[str, Any] | None:
@@ -281,6 +305,9 @@ def _generate_pm(
         preset = generate_preset_pass_manager(
             optimization_level=spec.optimization_level, **preset_options
         )
+        from qbalance.transpile._dd_padding import preserve_padding_clbits
+
+        preserve_padding_clbits(preset.scheduling)
         routing = getattr(preset, "routing", None)
         if routing is not None:
             from qbalance.transpile._basic_swap import preserve_basic_swap_phase
@@ -298,7 +325,9 @@ def _generate_pm(
             )
             preset.init = level_zero.init
             preset.optimization = level_zero.optimization
-        target = preset_target.get("target", getattr(backend, "target", None))
+        target = preset_target.get("target")
+        if target is None:
+            target = getattr(backend, "target", None)
         from qbalance.transpile._target_operations import (
             ExpandConflictingDefinitions,
             target_alias_name_is_safe,
@@ -573,10 +602,6 @@ def _run_compilation(
                 compiled,
                 target,
                 _registered_gate_names(target),
-                require_named_x=True,
-                require_named_rx=True,
-                require_named_swap=True,
-                require_named_cx=True,
             )
             if unsupported is not None:
                 from qbalance.transpile._target_operations import (
@@ -800,7 +825,7 @@ def _compile_with_gate_retries(
             raise exc from None
 
 
-def _retry_ordered_cx_layouts(
+def _retry_ordered_alias_layouts(
     circuit: Any,
     backend: Any,
     spec: StrategySpec,
@@ -824,7 +849,7 @@ def _retry_ordered_cx_layouts(
     ):
         return None
     try:
-        for layout in _sparse_cx_alias_layouts(
+        for layout in _sparse_ordered_alias_layouts(
             backend, circuit, allow_canonical_rx=True
         ):
             if layout == initial_layout:
@@ -976,6 +1001,7 @@ def compile_ensemble(
         raise OptionalDependencyError("qiskit required") from e
 
     t0 = time.perf_counter()
+    backend = _aer_compile_backend(backend)
     profile_report = ProfileReport()
     initial_layout = None
     if spec.layout_method == NOISE_AWARE_LAYOUT:
@@ -994,7 +1020,7 @@ def compile_ensemble(
             circuit, backend, spec, initial_layout, profile_report, run_options
         )
     except Exception as exc:
-        recovered = _retry_ordered_cx_layouts(
+        recovered = _retry_ordered_alias_layouts(
             circuit, backend, spec, initial_layout, profile_report, run_options, exc
         )
         if recovered is None:

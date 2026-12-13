@@ -139,6 +139,9 @@ def run_matrix(
     # A bad spec late in the list can otherwise waste earlier hardware runs.
     backend_entries = [(spec, resolve_backend(spec)) for spec in backend_specs]
     out_json.parent.mkdir(parents=True, exist_ok=True)
+    source_root = dataset_path.resolve()
+    # A replacement dataset may redirect a nested output through a symlink.
+    initially_in_source = _inside_source(out_json.parent.resolve(), source_root)
 
     # Strategy serialization is pure; compute once and reuse in inner loops.
     strategy_entries = tuple(
@@ -195,13 +198,8 @@ def run_matrix(
     output = json.dumps(strict_json_value(payload), indent=2, allow_nan=False).encode(
         "utf-8"
     )
-    source_root = dataset_path.resolve()
     output_parent = out_json.parent.resolve()
-    in_source = output_parent == source_root
-    if not in_source:
-        # The filesystem can expose one directory under several spellings.
-        with suppress(FileNotFoundError):
-            in_source = output_parent.samefile(source_root)
+    in_source = initially_in_source or _inside_source(output_parent, source_root)
     destination = output_parent / out_json.name if in_source else out_json
     publication = _matrix_source_write_lock(source_root) if in_source else nullcontext()
     with publication:
@@ -210,10 +208,21 @@ def run_matrix(
         check_dataset_output_file(ds, destination)
         if in_source and source_identity is not None:
             _verify_directory_identity(
-                source_root, DATASET_INDEX, source_identity, "Dataset"
+                dataset_path, DATASET_INDEX, source_identity, "Dataset"
             )
         atomic_write_bytes(destination, output)
     return out_json
+
+
+def _inside_source(parent: Path, source: Path) -> bool:
+    if parent.is_relative_to(source):
+        return True
+    # The filesystem can expose one directory under several spellings.
+    for ancestor in (parent, *parent.parents):
+        with suppress(FileNotFoundError):
+            if ancestor.samefile(source):
+                return True
+    return False
 
 
 @contextmanager

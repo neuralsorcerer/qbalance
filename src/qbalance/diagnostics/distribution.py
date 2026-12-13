@@ -300,24 +300,22 @@ def weighted_cdf(
     Raises:
         ValueError: If the samples or weights are invalid.
     """
-    xs, weights = _weighted_support(x, w, preserve_weight_precision=True)
+    xs, weights = _weighted_support(x, w)
     return xs, _normalized_cumsum(weights)
 
 
 def _weighted_support(
     x: Iterable[SupportsFloat],
     w: Iterable[SupportsFloat] | None,
-    *,
-    preserve_weight_precision: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Return the ordered distinct sample values and the mass at each one."""
+    """Return the ordered distinct sample values and the exact mass at each one."""
     if w is None:
         # Sum exact counts before normalizing so replicating a sample cannot
         # change its CDF through repeated additions of rounded probabilities.
         values, counts = np.unique(_sample_array(x), return_counts=True)
         return values, counts
 
-    values, weights = _to_np(x, w, preserve_weight_precision=preserve_weight_precision)
+    values, weights = _to_np(x, w, preserve_weight_precision=True)
     if weights.dtype != _FLOAT_DTYPE:
         weights = np.asarray(_integer_weights(len(values), weights), dtype=object)
     if np.all(weights == weights[0]):
@@ -325,7 +323,7 @@ def _weighted_support(
         # the same empirical CDF as an unweighted sample.
         values, counts = np.unique(values, return_counts=True)
         return values, counts
-    if preserve_weight_precision and weights.dtype == _FLOAT_DTYPE:
+    if weights.dtype == _FLOAT_DTYPE:
         weights = _exact_binary_weights(weights)
     order = np.argsort(values)
     xs_sorted = values[order]

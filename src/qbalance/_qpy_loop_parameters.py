@@ -14,6 +14,32 @@ from uuid import UUID, uuid4
 _PLACEHOLDER_PREFIX = "_qbalance_loop_"
 
 
+def parameter_vector(name: str, size: int, root: UUID) -> Any:
+    from qiskit.circuit import ParameterVector
+
+    try:
+        return ParameterVector(name, size, uuid=root)
+    except TypeError:
+        # Earlier Qiskit gives Python control of the root UUID, with no
+        # constructor argument for it. Set it before creating any elements.
+        vector = ParameterVector(name)
+        vector._root_uuid = root
+        vector.resize(size)
+        return vector
+
+
+def vector_element(vector: Any, index: int, identity: UUID) -> Any:
+    from qiskit.circuit.parametervector import ParameterVectorElement
+
+    try:
+        element = ParameterVectorElement(vector, index)
+        if element.uuid == identity:
+            return element
+    except TypeError:
+        pass
+    return ParameterVectorElement(vector, index, uuid=identity)
+
+
 def _replace_binder(operation: Any, replacement: Any) -> Any:
     indexset, binder, body = operation.params
     # Qiskit only substitutes occurrences free in this body. An inner loop
@@ -57,8 +83,7 @@ def encode_loop_parameter(operation: Any) -> tuple[Any, dict[str, Any] | None]:
 
 def restore_loop_parameter(operation: Any, record: Any) -> Any:
     """Reverse a saved substitution once the loop body has been decoded."""
-    from qiskit.circuit import ForLoopOp, Parameter, ParameterVector
-    from qiskit.circuit.parametervector import ParameterVectorElement
+    from qiskit.circuit import ForLoopOp, Parameter
 
     if type(operation) is not ForLoopOp or not isinstance(record, dict):
         raise ValueError("Invalid QBalance QPY loop parameter record")
@@ -88,15 +113,5 @@ def restore_loop_parameter(operation: Any, record: Any) -> Any:
     ):
         raise ValueError("QBalance QPY loop record does not match its instruction")
 
-    try:
-        vector = ParameterVector(name, length, uuid=root_uuid)
-    except TypeError:
-        # Earlier Qiskit gives Python control of the root UUID, with no
-        # constructor argument for it. Set it before creating any elements.
-        vector = ParameterVector(name)
-        vector._root_uuid = root_uuid
-        vector.resize(length)
-        element = ParameterVectorElement(vector, index, uuid=element_uuid)
-    else:
-        element = ParameterVectorElement(vector, index)
-    return _replace_binder(operation, element)
+    vector = parameter_vector(name, length, root_uuid)
+    return _replace_binder(operation, vector_element(vector, index, element_uuid))

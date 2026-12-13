@@ -110,16 +110,19 @@ def _validate_flip_map(flip_map: Any, circuit: Any) -> None:
     if not isinstance(flip_map, dict):
         raise ValueError(message)
     width = getattr(circuit, "num_clbits", None)
+    corrections: dict[int, int] = {}
     for raw_index, flip in flip_map.items():
         if type(raw_index) not in (int, str) or type(flip) not in (int, bool, str):
             raise ValueError(message)
         try:
             index = int(raw_index)
-            int(flip)
+            correction = int(flip) % 2
         except ValueError as exc:
             raise ValueError(message) from exc
         if index < 0 or (isinstance(width, int) and index >= width):
             raise ValueError(message)
+        if corrections.setdefault(index, correction) != correction:
+            raise ValueError(f"{message}: conflicting values for bit {index}")
 
 
 def _validate_flip_maps(metrics: dict[str, Any], circuits: Sequence[Any]) -> None:
@@ -288,6 +291,7 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
         raise ValueError("Cache metadata must be a dictionary")
     metadata_values = strict_json_value(meta)
     _validate_flip_maps(metadata_values, circuits)
+    metadata_values = restore_measurement_flip_maps(metadata_values)
     try:
         from qiskit import qpy
     except Exception as e:  # pragma: no cover
@@ -296,7 +300,7 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
     buffer = io.BytesIO()
     dump_qpy(qpy, circuit, buffer)
     payload = buffer.getvalue()
-    stored = [stable_hash_bytes(payload), metadata_values]
+    stored: list[Any] = [stable_hash_bytes(payload), metadata_values]
     schedules = [_circuit_schedule(instance) for instance in circuits]
     if any(schedule is not None for schedule in schedules):
         stored.append(schedules)

@@ -169,7 +169,7 @@ class EnsembleRun:
     counts: Dict[str, Any]
     mthree_probs: Optional[Dict[str, float]] = None
     mthree_error: Optional[str] = None
-    zne_realized_factors: Optional[List[float]] = None
+    zne_realized_factors: Optional[List[int]] = None
     zne_probs: Optional[Dict[str, float]] = None
     zne_error: Optional[str] = None
     parity_clbits: Optional[tuple[int, ...]] = None
@@ -293,7 +293,7 @@ def run_ensemble(
                 )
             degree = validate_integral("degree", zne_degree, non_negative=True)
             requested = tuple(zne_factors)
-            realized = [float(realized_fold_factor(factor)) for factor in requested]
+            realized = [realized_fold_factor(factor) for factor in requested]
             if len(realized) <= degree:
                 raise ValueError("not enough points for requested polynomial degree")
             if len(set(realized)) <= degree:

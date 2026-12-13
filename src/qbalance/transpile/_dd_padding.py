@@ -4,19 +4,25 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import wraps
 from typing import Any
 
-from qiskit.circuit import Delay, Gate, Measure, ParameterExpression, Reset
+from qiskit.circuit import (
+    ClassicalRegister,
+    Delay,
+    Gate,
+    Measure,
+    ParameterExpression,
+    Reset,
+)
+from qiskit.dagcircuit import DAGCircuit
+from qiskit.passmanager import BaseController
 from qiskit.transpiler import AnalysisPass
 from qiskit.transpiler.exceptions import TranspilerError
-from qiskit.transpiler.passes import PadDynamicalDecoupling
+from qiskit.transpiler.passes import PadDelay, PadDynamicalDecoupling
 
-from qbalance.transpile.noise_aware_layout import (
-    _registered_gate_names,
-    _target_gate_alias,
-    _uses_canonical_u_registration,
-)
+from qbalance.transpile._target_aliases import _uses_legacy_open_cx_registration
 
 
 def _alignment(operation: Any, pulse: int, acquisition: int) -> int:
@@ -54,11 +60,10 @@ def schedule_requires_repair(
     """Check a preset schedule against known physical timing constraints."""
     pulse = getattr(target, "pulse_alignment", 1)
     acquisition = getattr(target, "acquire_alignment", 1)
-    if pulse == acquisition == 1 or getattr(circuit, "_unit", None) != "dt":
+    if getattr(circuit, "_unit", None) != "dt":
         return False
 
     durations = target.durations()
-    names = _registered_gate_names(target)
     available: dict[Any, int] = {}
     for entry, start in zip(circuit.data, starts, strict=True):
         if not entry.qubits and not entry.clbits:
@@ -69,18 +74,13 @@ def schedule_requires_repair(
         ):
             return True
         qubits = tuple(circuit.find_bit(bit).index for bit in entry.qubits)
-        alternatives = names.get(operation.name, [])
-        alias = (
-            _target_gate_alias(target, operation, qubits, alternatives, calibrate=True)
-            if isinstance(operation, Gate)
-            and alternatives
-            and not _uses_canonical_u_registration(target, operation, qubits)
-            else None
+        timed_operation = (
+            "cx"
+            if _uses_legacy_open_cx_registration(target, operation, qubits)
+            else operation
         )
         try:
-            end = start + _duration_in_ticks(
-                alias or operation, list(qubits), durations
-            )
+            end = start + _duration_in_ticks(timed_operation, list(qubits), durations)
         except TranspilerError:
             # A backend scheduling plugin may know durations absent from its Target.
             continue
@@ -142,3 +142,52 @@ class PadAlignedDynamicalDecoupling(PadDynamicalDecoupling):
             )
             return
         super()._pad(dag, qubit, t_start, t_end, next_node, prev_node)
+
+
+def _padding_preserving_clbits(
+    run: Callable[[DAGCircuit], DAGCircuit],
+) -> Callable[[DAGCircuit], DAGCircuit]:
+    @wraps(run)
+    def pad(dag: DAGCircuit) -> DAGCircuit:
+        registers = tuple(dag.cregs.values())
+        reconstructed = list(dict.fromkeys(bit for reg in registers for bit in reg))
+        if reconstructed == dag.clbits:
+            return run(dag)
+
+        name = "qbalance_padding"
+        while name in dag.cregs or name in dag.qregs:
+            name += "_"
+        ordered = ClassicalRegister(name=name, bits=dag.clbits)
+        # Stock padding rebuilds wires in register order. Add an alias first
+        # so it reproduces every classical bit in its original memory slot.
+        dag.remove_cregs(*registers)
+        dag.add_creg(ordered)
+        for register in registers:
+            dag.add_creg(register)
+        try:
+            padded = run(dag)
+        finally:
+            dag.remove_cregs(ordered)
+        if padded is not dag:
+            padded.remove_cregs(ordered)
+        return padded
+
+    return pad
+
+
+def preserve_padding_clbits(stage: Any) -> None:
+    """Keep classical memory order across the generated stock padding passes."""
+    controller = getattr(stage, "to_flow_controller", None)
+    if not callable(controller):
+        return
+    tasks = [controller()]
+    while tasks:
+        task = tasks.pop()
+        if isinstance(task, BaseController):
+            tasks.extend(getattr(task, "tasks", ()))
+        elif type(task) in (
+            PadDelay,
+            PadDynamicalDecoupling,
+            PadAlignedDynamicalDecoupling,
+        ) and ("run" not in vars(task)):
+            task.run = _padding_preserving_clbits(task.run)

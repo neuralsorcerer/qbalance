@@ -49,6 +49,29 @@ from qbalance.utils import (
 log = get_logger(__name__)
 
 _SCHEDULED_INDEX_VERSION = 2
+_QASM_INCLUDE = re.compile(
+    rb'//[^\r\n]*|"[^"\r\n]*"|\binclude\b(?:\s|//[^\r\n]*)*"([^"\r\n]*)"'
+)
+
+
+def _has_custom_qasm_includes(payload: bytes) -> bool:
+    """Find include statements that depend on files outside the QASM program."""
+    return any(
+        match[1] not in (None, b"qelib1.inc")
+        for match in _QASM_INCLUDE.finditer(payload)
+    )
+
+
+def _load_qasm_snapshot(payload: bytes, path: Path) -> Any:
+    """Parse bytes using the same include search as Qiskit's file loader."""
+    from qiskit import qasm2
+
+    return qasm2.loads(
+        payload.decode("utf-8"),
+        include_path=(*qasm2.LEGACY_INCLUDE_PATH, path.parent),
+        custom_instructions=qasm2.LEGACY_CUSTOM_INSTRUCTIONS,
+        custom_classical=qasm2.LEGACY_CUSTOM_CLASSICAL,
+    )
 
 
 def _directory_identity(path: Path, index_name: str) -> tuple[int, ...] | None:
@@ -86,8 +109,8 @@ class CircuitRecord:
         format: Serialization format, currently ``"qpy"`` or ``"qasm"``.
         metadata: Free-form JSON-serializable metadata for this record.
         schedule: Optional timing information recorded separately from QPY.
-        artifact_sha256: Optional digest of the QPY bytes for an unscheduled
-            circuit. Scheduled circuits can record it alongside their timing.
+        artifact_sha256: Optional digest of the artifact bytes. Scheduled QPY
+            circuits can record it alongside their timing instead.
 
     Returns:
         A populated dataclass instance.
@@ -108,18 +131,20 @@ class CircuitRecord:
     schedule: dict[str, Any] | None = field(default=None, repr=False)
     artifact_sha256: str | None = field(default=None, repr=False)
 
-    def _has_qpy_digest(self) -> bool:
-        return (
-            self.artifact_sha256 is not None
-            or (self.schedule or {}).get("qpy_sha256") is not None
-        )
+    def _schedule_digest(self) -> Any:
+        return (self.schedule or {}).get("qpy_sha256") if self.format == "qpy" else None
 
-    def _verify_qpy_digest(self, digest: str) -> None:
-        schedule_digest = (self.schedule or {}).get("qpy_sha256")
+    def _has_artifact_digest(self) -> bool:
+        return self.artifact_sha256 is not None or self._schedule_digest() is not None
+
+    def _verify_artifact_digest(self, digest: str) -> None:
+        schedule_digest = self._schedule_digest()
         if schedule_digest is not None and digest != schedule_digest:
             raise ValueError("QPY file does not match its schedule")
         if self.artifact_sha256 is not None and digest != self.artifact_sha256:
-            raise ValueError("QPY file does not match its dataset digest")
+            raise ValueError(
+                f"{self.format.upper()} file does not match its dataset digest"
+            )
 
 
 def _index_payload(records: Iterable[CircuitRecord]) -> dict[str, Any]:
@@ -136,6 +161,14 @@ def _index_payload(records: Iterable[CircuitRecord]) -> dict[str, Any]:
             entry.pop("artifact_sha256")
         entries.append(entry)
     return {"version": version, "records": entries}
+
+
+def _index_digest(index: dict[str, Any]) -> str:
+    """Hash the index contents independently of JSON formatting and encoding."""
+    canonical = json.dumps(
+        index, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+    return stable_hash_str(canonical)
 
 
 @dataclass
@@ -222,18 +255,22 @@ class CircuitDataset:
             # no clue which file is at fault, while every other failure this
             # loader can hit names the offending record.
             try:
+                payload = None
+                if rec._has_artifact_digest():
+                    # Check and deserialize one snapshot, even if an open
+                    # artifact is rewritten between verification and parsing.
+                    payload = path.read_bytes()
+                    rec._verify_artifact_digest(stable_hash_bytes(payload))
                 if rec.format == "qpy":
-                    if not rec._has_qpy_digest():
+                    if payload is None:
                         with path.open("rb") as f:
                             loaded = load_qpy(qpy, f)
                     else:
-                        # Check and load one snapshot. An in-place rewrite can
-                        # change an open file between hashing and decoding.
-                        payload = path.read_bytes()
-                        rec._verify_qpy_digest(stable_hash_bytes(payload))
                         loaded = load_qpy(qpy, BytesIO(payload))
-                else:
+                elif payload is None:
                     loaded = [QuantumCircuit.from_qasm_file(str(path))]
+                else:
+                    loaded = [_load_qasm_snapshot(payload, path)]
                 if loaded and rec.schedule is not None:
                     restore_circuit_schedule(loaded[0], rec.schedule)
             except Exception as e:
@@ -384,7 +421,10 @@ def _sanitize_artifact_stem(value: str, *, fallback: str) -> str:
     stem = stem or fallback
 
     if len(stem) > _MAX_ARTIFACT_STEM:
-        digest = stable_hash_str(value)[:_STEM_DIGEST_LENGTH]
+        # A legacy filesystem name can contain surrogate-escaped bytes.
+        digest = stable_hash_bytes(value.encode("utf-8", "surrogatepass"))[
+            :_STEM_DIGEST_LENGTH
+        ]
         keep = _MAX_ARTIFACT_STEM - _STEM_DIGEST_LENGTH - 1
         stem = f"{stem[:keep].rstrip('._-')}-{digest}"
     # Windows matches reserved names on the part before the first dot, so
@@ -440,13 +480,16 @@ def _build_unique_artifact(
 
 
 def _is_portable_artifact_name(artifact: str) -> bool:
-    """Whether a basename uses a valid Windows filename spelling."""
+    """Whether a basename can be stored in a ZIP and extracted on Windows."""
     device = artifact.partition(".")[0].rstrip(" ").upper()
     return (
         device not in _WINDOWS_RESERVED_STEMS
         and not artifact.endswith((" ", "."))
         and not any(
-            char in _WINDOWS_RESERVED_CHARACTERS or ord(char) < 32 for char in artifact
+            char in _WINDOWS_RESERVED_CHARACTERS
+            or ord(char) < 32
+            or "\ud800" <= char <= "\udfff"
+            for char in artifact
         )
     )
 
@@ -663,11 +706,22 @@ def load_dataset(dataset_dir: Path) -> CircuitDataset:
         ValueError: If the index is not valid JSON or violates the rules
             above, or if the directory was replaced during the read.
     """
+    return _load_dataset(dataset_dir)
+
+
+def _load_dataset(
+    dataset_dir: Path, *, expected_index_digest: str | None = None
+) -> CircuitDataset:
     dataset_dir = Path(dataset_dir)
     identity = _directory_identity(dataset_dir, DATASET_INDEX)
     idx = load_json(dataset_dir / DATASET_INDEX)
     if not isinstance(idx, dict):
         raise ValueError("Dataset index must be a JSON object.")
+    if (
+        expected_index_digest is not None
+        and _index_digest(idx) != expected_index_digest
+    ):
+        raise ValueError("Dataset index does not match the balanced workload results.")
 
     records_data = idx.get("records")
     if not isinstance(records_data, list):
@@ -727,7 +781,7 @@ def load_dataset(dataset_dir: Path) -> CircuitDataset:
         if schedule is not None and not isinstance(schedule, dict):
             raise ValueError(f"Record at index {i} has non-object schedule.")
 
-        digest = raw_record.get("artifact_sha256") if fmt == "qpy" else None
+        digest = raw_record.get("artifact_sha256")
         if digest is not None:
             if (
                 not isinstance(digest, str)

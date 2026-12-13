@@ -229,6 +229,35 @@ def test_workload_zip_normalizes_filenames_that_windows_cannot_extract(tmp_path)
     assert dataset.load_circuits() == circuits
 
 
+@pytest.mark.skipif(os.name != "posix", reason="fixture requires POSIX filenames")
+@pytest.mark.parametrize("stem_length", [8, 140])
+def test_workload_zip_renames_undecodable_legacy_filenames(tmp_path, stem_length):
+    from qbalance.dataset import CircuitRecord
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow.workload import BalancedWorkload, load_balanced_workload
+
+    circuit = QuantumCircuit(1, name="single")
+    artifact = os.fsdecode(b"r" * stem_length + b"\xff.qpy")
+    try:
+        handle = (tmp_path / artifact).open("wb")
+    except (OSError, UnicodeEncodeError):
+        pytest.skip("source filesystem does not support the legacy filename")
+    with handle:
+        qpy.dump(circuit, handle)
+    source = CircuitDataset(tmp_path, [CircuitRecord("single", artifact, "qpy")])
+    balanced = BalancedWorkload(
+        source, "fake:generic:2", {"single": Strategy(StrategySpec(), {})}
+    )
+
+    extracted = tmp_path / "extracted"
+    with ZipFile(balanced.to_download(tmp_path / "workload.zip")) as archive:
+        assert archive.testzip() is None
+        archive.extractall(extracted)
+    copied = load_balanced_workload(extracted).dataset
+    assert copied.records[0].artifact.isascii()
+    assert copied.load_circuits() == source.load_circuits() == [circuit]
+
+
 @pytest.mark.parametrize("kind", ["dataset", "workload", "archive", "directory"])
 def test_artifact_overwrite_requires_a_boolean(tmp_path, kind):
     from qbalance.utils import replacing_directory
@@ -430,6 +459,47 @@ def test_compiled_cache_rejects_schedule_for_a_different_instruction_count(tmp_p
         load_compiled(entry)
 
 
+@pytest.mark.parametrize("storage", ["cache", "dataset"])
+@pytest.mark.parametrize(
+    ("starts", "duration"),
+    [
+        pytest.param([0, 9, 15], 20, id="overlapping-delay"),
+        pytest.param([0, 15, 10], 20, id="reordered-gates"),
+        pytest.param([0, 10, 21], 20, id="past-the-end"),
+        pytest.param([0, 10, 10**400], 20.0, id="oversized-start"),
+    ],
+)
+def test_artifact_rejects_inconsistent_schedule(tmp_path, storage, starts, duration):
+    circuit = QuantumCircuit(1)
+    circuit.delay(10, 0)
+    circuit.x(0)
+    circuit.h(0)
+    circuit._op_start_times = [0, 10, 15]
+    circuit._duration = 20
+    circuit._unit = "dt"
+
+    if storage == "cache":
+        entry = get_entry("invalid-schedule", tmp_path)
+        save_compiled(entry, circuit, {})
+        metadata = entry.dir / "meta.json"
+        payload = json.loads(metadata.read_bytes())
+        schedule = payload[2][0]
+    else:
+        dataset = save_dataset(tmp_path / "dataset", [circuit])
+        metadata = dataset.root / "qbalance_dataset.json"
+        payload = json.loads(metadata.read_bytes())
+        schedule = payload["records"][0]["schedule"]
+    schedule.update(start_times=starts, duration=duration)
+    metadata.write_text(json.dumps(payload), encoding="utf-8")
+
+    if storage == "cache":
+        with pytest.raises(ValueError, match="Invalid cache schedule"):
+            load_compiled(entry)
+    else:
+        with pytest.raises(ValueError, match="Invalid circuit schedule"):
+            load_dataset(dataset.root).load_circuits()
+
+
 @pytest.mark.parametrize(
     "damaged_maps", [[], [None], [{}], [{"0": "invalid"}], [{"wrong": 1}], [{"5": 1}]]
 )
@@ -501,6 +571,39 @@ def test_cache_rejects_null_legacy_flip_map(tmp_path):
     meta_path.write_text('{"measurement_flip_map": null}', encoding="utf-8")
 
     with pytest.raises(ValueError, match="cache measurement flip map"):
+        load_compiled(entry)
+
+
+def test_cache_round_trips_mixed_measurement_flip_index_spellings(tmp_path):
+    circuit = QuantumCircuit(2, 2)
+    circuit.measure([0, 1], [0, 1])
+    entry = get_entry("mixed-flip-map", tmp_path)
+
+    save_compiled(
+        entry,
+        circuit,
+        {
+            "measurement_flip_map": {0: True, "1": 3},
+            "measurement_flip_maps": [{"00": 5, 1: True}],
+        },
+    )
+
+    _, metadata = load_compiled(entry)
+    assert metadata["measurement_flip_map"] == {0: 1, 1: 1}
+    assert metadata["measurement_flip_maps"] == [{0: 1, 1: 1}]
+
+
+def test_cache_rejects_conflicting_spellings_for_the_same_measurement_flip(tmp_path):
+    circuit = QuantumCircuit(1, 1)
+    circuit.measure(0, 0)
+    entry = get_entry("ambiguous-flip-map", tmp_path)
+    save_compiled(entry, circuit, {"measurement_flip_map": {0: 1}})
+    metadata = entry.dir / "meta.json"
+    payload = json.loads(metadata.read_bytes())
+    payload[1]["measurement_flip_map"]["00"] = 0
+    metadata.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="conflicting values for bit 0"):
         load_compiled(entry)
 
 
@@ -2611,6 +2714,71 @@ def test_concurrent_processes_publish_consistent_cache_entries(tmp_path):
     assert circuit.name == metrics["source"] == "second"
 
 
+def _repair_builtin_dataset(data_dir, checked, repairing, finish):
+    from qbalance import builtin_data, load_data
+
+    original_check = builtin_data._is_materialized
+    original_save = builtin_data.save_dataset
+    builtin_data.user_data_dir = lambda app: str(data_dir)
+
+    def signal_checked(root, name):
+        materialized = original_check(root, name)
+        if checked is not None:
+            checked.set()
+        return materialized
+
+    def signal_repair(root, circuits, overwrite=False):
+        if overwrite:
+            repairing.set()
+            if finish is not None and not finish.wait(timeout=20):
+                raise TimeoutError("test did not release the built-in dataset repair")
+        return original_save(root, circuits, overwrite=overwrite)
+
+    builtin_data._is_materialized = signal_checked
+    builtin_data.save_dataset = signal_repair
+    assert [circuit.name for circuit in load_data("tiny").load_circuits()] == [
+        "bell",
+        "ghz3",
+        "qft4",
+    ]
+
+
+def test_concurrent_processes_repair_a_builtin_dataset_once(tmp_path):
+    root = tmp_path / "datasets" / "tiny"
+    root.mkdir(parents=True)
+    (root / "qbalance_dataset.json").write_text('{"records": []}', encoding="utf-8")
+    context = multiprocessing.get_context("spawn")
+    first_repairing, second_checked = context.Event(), context.Event()
+    second_repairing, finish_first = context.Event(), context.Event()
+    first = context.Process(
+        target=_repair_builtin_dataset,
+        args=(tmp_path, None, first_repairing, finish_first),
+    )
+    second = context.Process(
+        target=_repair_builtin_dataset,
+        args=(tmp_path, second_checked, second_repairing, None),
+    )
+    first.start()
+    try:
+        assert first_repairing.wait(timeout=15)
+        second.start()
+        assert second_checked.wait(timeout=15)
+        assert not second_repairing.wait(timeout=1)
+        finish_first.set()
+        for process in (first, second):
+            process.join(timeout=15)
+            assert process.exitcode == 0
+    finally:
+        finish_first.set()
+        for process in (first, second):
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+
+    assert not second_repairing.is_set()
+    assert list(root.parent.iterdir()) == [root]
+
+
 def _replace_dataset_and_pause_after_backup(destination, backed_up, proceed):
     from qbalance import utils
 
@@ -3369,6 +3537,154 @@ def test_load_balanced_workload_names_an_unreadable_dataset(tmp_path):
 
     with pytest.raises(ValueError, match="Could not read balanced workload dataset"):
         load_balanced_workload(destination)
+
+
+@pytest.mark.parametrize("archive", [False, True], ids=["directory", "zip"])
+@pytest.mark.parametrize("file_format", ["qpy", "qasm"])
+def test_balanced_workload_rejects_swapped_same_name_dataset(
+    tmp_path, archive, file_format
+):
+    from qbalance.dataset import DATASET_INDEX, CircuitRecord
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow.workload import BalancedWorkload, load_balanced_workload
+
+    outputs = []
+    for gate in ("x", "h"):
+        circuit = QuantumCircuit(1, name="same")
+        getattr(circuit, gate)(0)
+        source = tmp_path / gate
+        source.mkdir()
+        artifact = f"same.{file_format}"
+        if file_format == "qpy":
+            with (source / artifact).open("wb") as stream:
+                qpy.dump(circuit, stream)
+        else:
+            (source / artifact).write_text(
+                'OPENQASM 2.0; // include "missing.inc";\n'
+                f'include "qelib1.inc"; qreg q[1]; {gate} q[0];',
+                encoding="ascii",
+            )
+        # Legacy inputs can have the same circuit record with no content hash.
+        dataset = CircuitDataset(source, [CircuitRecord("same", artifact, file_format)])
+        balanced = BalancedWorkload(
+            dataset, "fake:generic:2", {"same": Strategy(StrategySpec(), {})}
+        )
+        output = tmp_path / f"exported-{gate}"
+        if archive:
+            with ZipFile(balanced.to_download(output.with_suffix(".zip"))) as bundle:
+                bundle.extractall(output)
+        else:
+            balanced.save(output)
+        copied = load_balanced_workload(output).dataset
+        assert copied.load_circuits() == [circuit]
+        assert copied.records[0].artifact_sha256 is not None
+        assert copied.records[0].format == file_format
+        outputs.append(output)
+
+    original, replacement = outputs
+    (original / "dataset").rename(tmp_path / "original-dataset")
+    (replacement / "dataset").rename(original / "dataset")
+    index_path = original / "dataset" / DATASET_INDEX
+    assert index_path.is_file() and load_dataset(index_path.parent).names() == ["same"]
+
+    with pytest.raises(ValueError, match="Dataset index does not match"):
+        load_balanced_workload(original)
+
+
+def test_digest_bound_qasm_preserves_local_includes(tmp_path):
+    from qbalance.dataset import CircuitRecord
+    from qbalance.utils import stable_hash_bytes
+
+    program = 'OPENQASM 2.0; include "local.inc"; qreg q[1]; local q[0];'
+    payload = program.encode("ascii")
+    artifact = tmp_path / "circuit.qasm"
+    artifact.write_bytes(payload)
+    dataset = CircuitDataset(
+        tmp_path,
+        [
+            CircuitRecord(
+                "circuit",
+                artifact.name,
+                "qasm",
+                artifact_sha256=stable_hash_bytes(payload),
+            )
+        ],
+    )
+    (tmp_path / "local.inc").write_text("gate local q {}", encoding="ascii")
+    (circuit,) = dataset.load_circuits()
+    assert circuit.data[0].operation.name == "local"
+
+    artifact.write_bytes(payload + b"\n")
+    with pytest.raises(ValueError, match="QASM file does not match its dataset digest"):
+        dataset.load_circuits()
+
+
+@pytest.mark.parametrize("archive", [False, True], ids=["directory", "zip"])
+def test_workload_exports_qasm_with_nested_includes(tmp_path, archive):
+    from qbalance.dataset import CircuitRecord
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow.workload import BalancedWorkload, load_balanced_workload
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "circuit.qasm").write_text(
+        'OPENQASM 2.0; include "qelib1.inc"; include // local definitions\n'
+        '"outer.inc"; qreg q[1]; custom q[0];',
+        encoding="ascii",
+    )
+    outer = source / "outer.inc"
+    outer.write_text(
+        'include "inner.inc"; gate custom q { primitive q; }', encoding="ascii"
+    )
+    (source / "inner.inc").write_text("gate primitive q { x q; }", encoding="ascii")
+    with (source / "circuit.qpy").open("wb") as handle:
+        qpy.dump(QuantumCircuit(1, name="other"), handle)
+    dataset = CircuitDataset(
+        source,
+        [
+            CircuitRecord(
+                "custom",
+                "circuit.qasm",
+                "qasm",
+                schedule={"start_times": [0], "duration": 16, "unit": "dt"},
+            ),
+            CircuitRecord("other", "circuit.qpy", "qpy"),
+        ],
+    )
+    expected = dataset.load_circuits()
+    balanced = BalancedWorkload(
+        dataset,
+        "fake:generic:2",
+        {name: Strategy(StrategySpec(), {}) for name in dataset.names()},
+    )
+    output = tmp_path / ("output.zip" if archive else "output")
+    publish = balanced.to_download if archive else balanced.save
+    publish(output)
+    outer.unlink()
+    (source / "inner.inc").unlink()
+
+    with pytest.raises(
+        ValueError, match="Record 'custom': Could not resolve QASM includes"
+    ):
+        publish(output, overwrite=True)
+    if archive:
+        extracted = tmp_path / "extracted"
+        with ZipFile(output) as bundle:
+            bundle.extractall(extracted)
+    else:
+        extracted = output
+    restored = load_balanced_workload(extracted).dataset
+    assert [record.artifact for record in restored.records] == [
+        "circuit_1.qpy",
+        "circuit.qpy",
+    ]
+    assert [record.format for record in restored.records] == ["qpy", "qpy"]
+    assert not (restored.root / "circuit.qasm").exists()
+    circuits = restored.load_circuits()
+    assert circuits[0].data[0].operation.name == "custom"
+    assert circuits[0].decompose(reps=2) == expected[0].decompose(reps=2)
+    assert circuits[1] == expected[1]
+    assert circuits[0].op_start_times == [0]
 
 
 def test_balanced_workload_persists_numpy_metrics_as_strict_json(tmp_path):

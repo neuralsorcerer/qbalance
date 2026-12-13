@@ -13,6 +13,7 @@ from platformdirs import user_data_dir
 
 from qbalance.dataset import load_dataset, save_dataset
 from qbalance.logging import get_logger
+from qbalance.utils import _directory_write_lock
 
 log = get_logger(__name__)
 
@@ -91,12 +92,14 @@ def get_builtin_dataset_dir(name: str) -> Path:
     if _is_materialized(root, name):
         return root
 
-    circuits = _make_tiny()
-    try:
-        save_dataset(root, circuits, overwrite=False)
-    except FileExistsError:
-        # A concurrent first caller may have finished while we built the
-        # circuits. Replace only a pre-existing, incomplete dataset.
-        if not _is_materialized(root, name):
-            save_dataset(root, circuits, overwrite=True)
+    root.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the completeness check and any repair together across processes.
+    # save_dataset acquires its own publication lock while installing the result.
+    with _directory_write_lock(root.parent, name=".qbalance-builtin.lock"):
+        circuits = _make_tiny()
+        try:
+            save_dataset(root, circuits, overwrite=False)
+        except FileExistsError:
+            if not _is_materialized(root, name):
+                save_dataset(root, circuits, overwrite=True)
     return root

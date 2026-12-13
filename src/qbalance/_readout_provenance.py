@@ -311,14 +311,47 @@ def _block_paths(block: Any, cargs: tuple[Any, ...], state: _State) -> _Paths:
     }
 
 
-def _switch_block(operation: Any, selector: int) -> Any | None:
+def _switch_paths(operation: Any, cargs: tuple[Any, ...], state: _State) -> _Paths:
+    """Analyze explicit labels and pass their remaining paths to the default."""
+    paths: _Paths = {}
+    unmatched: _State | None = state
+    target = operation.target
+    remaining_bits = {0, 1}
     default = None
     for labels, block in operation.cases_specifier():
-        if selector in labels:
-            return block
         if CASE_DEFAULT in labels:
             default = block
-    return default
+            continue
+        for label in labels:
+            if unmatched is None:
+                return paths
+            remaining_bits.discard(label)
+            matching, unmatched = _value_paths(target, label, unmatched)
+            if matching is not None:
+                _merge_exits(paths, _block_paths(block, cargs, matching))
+
+    if unmatched is None:
+        return paths
+    if default is None:
+        if not _measurement_blocks_cover_paths(operation, operation.blocks):
+            _merge_exits(paths, {"fallthrough": unmatched})
+        return paths
+
+    target_type = getattr(target, "type", None)
+    if (
+        isinstance(target_type, types.Bool)
+        or (isinstance(target_type, types.Uint) and target_type.width == 1)
+        or _one_bit_slot(target, unmatched) is not None
+    ):
+        # Keep the two one-bit states distinct while analyzing the default.
+        # Its body may use the selector to correlate more than one slot.
+        for value in sorted(remaining_bits):
+            matching, _ = _value_paths(target, value, unmatched)
+            if matching is not None:
+                _merge_exits(paths, _block_paths(default, cargs, matching))
+    else:
+        _merge_exits(paths, _block_paths(default, cargs, unmatched))
+    return paths
 
 
 def _branch_paths(
@@ -337,32 +370,7 @@ def _branch_paths(
         return paths
 
     if isinstance(operation, SwitchCaseOp):
-        target = operation.target
-        value = _known_value(target, state)
-        target_type = getattr(target, "type", None)
-        choices: tuple[tuple[int, _State | None], ...] = ()
-        if value is not None:
-            choices = ((value, state),)
-        elif (
-            isinstance(target_type, types.Bool)
-            or (isinstance(target_type, types.Uint) and target_type.width == 1)
-            or _one_bit_slot(target, state) is not None
-        ):
-            zero, one = _value_paths(target, 0, state)
-            choices = ((0, zero), (1, one))
-        if choices:
-            paths = {}
-            for selector, incoming in choices:
-                if incoming is None:
-                    continue
-                block = _switch_block(operation, selector)
-                branch = (
-                    _block_paths(block, cargs, incoming)
-                    if block is not None
-                    else {"fallthrough": incoming}
-                )
-                _merge_exits(paths, branch)
-            return paths
+        return _switch_paths(operation, cargs, state)
 
     paths = (
         {}
@@ -382,13 +390,28 @@ def _loop_paths(
         return state
     exits: _State | None = None
     later_entries: _State | None = None
+    finite_entries: dict[bytes, int] = {}
+    # Bound the exact prefix by the same per-slot state budget as widening.
+    exact_limit = 4 * len(cargs) + 1
     while True:
+        exact_iteration = False
         if remaining is None:
             entered, skipped = _condition_paths(operation.condition, state)
             exits = _join(exits, skipped)
             if entered is None:
                 return exits
             state = entered
+        elif len(finite_entries) <= exact_limit:
+            # Keep early iterations separate. A repeated entry has the same
+            # future readouts and break paths, so whole cycles can be skipped.
+            exact_iteration = True
+            key = bytes(state[bit] for bit in cargs)
+            previous = finite_entries.get(key)
+            if previous is not None:
+                remaining %= previous - remaining
+                if remaining == 0:
+                    return _join(exits, state)
+            finite_entries[key] = remaining
         paths = _block_paths(block, cargs, state)
         exits = _join(exits, paths.get("break_loop"))
         following = _join(paths.get("fallthrough"), paths.get("continue_loop"))
@@ -399,10 +422,12 @@ def _loop_paths(
             remaining -= 1
             if remaining == 0:
                 return _join(exits, following)
+            if exact_iteration:
+                state = following
+                continue
 
-        # Leave the first iteration separate from the fixed point so a
-        # definite first write cannot be mistaken for a zero-trip path.
-        # Each subsequent widening adds at most four possibilities per bit.
+        # Widen while loops and finite loops with long, nonrepeating traces.
+        # Each widening adds at most four possibilities per bit.
         widened = (
             following if later_entries is None else _merge(later_entries, following)
         )

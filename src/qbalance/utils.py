@@ -18,7 +18,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from numbers import Integral
 from pathlib import Path
@@ -296,8 +296,10 @@ def _legacy_posix_directory_lock(directory: Path) -> Iterator[None]:
 
 
 @contextmanager
-def _directory_write_lock(directory: Path) -> Iterator[None]:
-    """Serialize publication of related files in an existing directory."""
+def _directory_write_lock(
+    directory: Path, *, name: str | None = None
+) -> Iterator[None]:
+    """Serialize publication, or acquire an independent named lock."""
     if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
@@ -310,8 +312,11 @@ def _directory_write_lock(directory: Path) -> Iterator[None]:
         kernel.ReleaseMutex.argtypes = (wintypes.HANDLE,)
         kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
         path = os.path.normcase(str(directory.resolve()))
-        name = f"Global\\qbalance-write-{stable_hash_bytes(os.fsencode(path))}"
-        mutex = kernel.CreateMutexW(None, False, name)
+        lock_key = path if name is None else f"{path}\0{name}"
+        mutex_name = (
+            f"Global\\qbalance-write-{stable_hash_bytes(os.fsencode(lock_key))}"
+        )
+        mutex = kernel.CreateMutexW(None, False, mutex_name)
         if not mutex:
             raise ctypes.WinError(ctypes.get_last_error())
         try:
@@ -325,9 +330,12 @@ def _directory_write_lock(directory: Path) -> Iterator[None]:
         finally:
             kernel.CloseHandle(mutex)
     else:
+        legacy_lock = (
+            _legacy_posix_directory_lock(directory) if name is None else nullcontext()
+        )
         with (
-            _posix_directory_write_lock(directory),
-            _legacy_posix_directory_lock(directory),
+            _posix_directory_write_lock(directory, name=name or _DIRECTORY_LOCK_NAME),
+            legacy_lock,
         ):
             yield
 
@@ -956,7 +964,11 @@ def _time_after(first: int | float, second: int | float) -> bool:
         return False
     if isinstance(first, int) and isinstance(second, int):
         return True
-    return not math.isclose(first, second, rel_tol=4 * sys.float_info.epsilon)
+    try:
+        return not math.isclose(first, second, rel_tol=4 * sys.float_info.epsilon)
+    except OverflowError:
+        # An integer outside the float range cannot differ by float roundoff.
+        return True
 
 
 def _schedule_timing_conflicts(
@@ -970,6 +982,8 @@ def _schedule_timing_conflicts(
     for entry, start in zip(circuit.data, starts, strict=True):
         operation, qubits, _ = instruction_parts(entry)
         if duration is not None and _time_after(start, duration):
+            return True
+        if any(_time_after(last_starts.get(bit, 0), start) for bit in qubits):
             return True
         if any(_time_after(delay_ends.get(bit, 0), start) for bit in qubits):
             return True
@@ -990,8 +1004,6 @@ def _schedule_timing_conflicts(
                     if duration is not None and _time_after(end, duration):
                         return True
                     for bit in qubits:
-                        if _time_after(last_starts.get(bit, 0), start):
-                            return True
                         delay_ends[bit] = end
         for bit in qubits:
             last_starts[bit] = max(start, last_starts.get(bit, 0))
@@ -1036,6 +1048,7 @@ def restore_circuit_schedule(circuit: Any, schedule: Any) -> None:
         or not all(_is_schedule_time(start) for start in starts)
         or (duration is not None and not _is_schedule_time(duration))
         or not isinstance(unit, str)
+        or _schedule_timing_conflicts(circuit, starts, duration, unit)
     ):
         raise ValueError("Invalid circuit schedule")
     slots = _load_schedule_parameter_slots(circuit, schedule.get("parameter_slots", []))

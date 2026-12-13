@@ -98,15 +98,6 @@ def _number(value: Any) -> int | float | complex:
     raise ValueError(_UNSAFE)
 
 
-def _replay_number(value: Any) -> int | float:
-    numeric = _number(value)
-    if isinstance(numeric, complex):
-        # The legacy Python writer and modern Rust reader disagree on the
-        # order of the real and imaginary parts of a complex replay operand.
-        raise ValueError(_UNSAFE)
-    return numeric
-
-
 def _substitute(
     operand: _Operand,
     replacements: dict[Parameter, _Operand],
@@ -151,7 +142,7 @@ def _from_replay(
     if isinstance(expression, Parameter):
         return expression
     if not isinstance(expression, ParameterExpression):
-        return _replay_number(expression)
+        return _number(expression)
 
     current: _Operand | None = None
     for entry in expression._qpy_replay:
@@ -219,13 +210,13 @@ def _operation(
             left = _as_expression(left, anchor)
         value = _BINARY[opcode](left, right)
     if not isinstance(value, ParameterExpression):
-        return _replay_number(value)
+        return _number(value)
     # The Rust expression may already be constant even if the legacy Python
     # wrapper tracks a symbol. Fold it before substitution so x/x stays one
     # when a later record binds x to zero. Restore declared symbols separately.
     native = value._symbol_expr
     try:
-        constant = _replay_number(native.value())
+        constant = _number(native.value())
     except (RuntimeError, ValueError):
         pass
     else:
@@ -254,7 +245,7 @@ def _from_symengine(
         if isinstance(value, se.RealDouble):
             return _number(float(value))
         if isinstance(value, se.ComplexDouble):
-            literal = _replay_number(complex(value))
+            literal = _number(complex(value))
             real_literals = True
             return literal
         if isinstance(value, se.Rational):

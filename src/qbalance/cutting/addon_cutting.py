@@ -10,6 +10,7 @@ from collections import Counter, deque
 from copy import copy
 from dataclasses import dataclass, field
 from itertools import groupby, repeat
+from math import prod
 from types import SimpleNamespace
 from typing import (
     Any,
@@ -138,8 +139,10 @@ def find_cuts_best_effort(
                 f"finder (find_cuts/OptimizationParameters/DeviceConstraints): {e}"
             ) from e
 
+    # The add-on randomizes ties between equal-cost cuts. Choose a fixed
+    # seed so identical circuits produce reusable subexperiment artifacts.
     optimization = OptimizationParameters(
-        max_backjumps=max_backjumps, max_gamma=max_gamma
+        seed=0, max_backjumps=max_backjumps, max_gamma=max_gamma
     )
     try:
         constraints = DeviceConstraints(qubits_per_subcircuit=subcircuit_qubits)
@@ -147,6 +150,11 @@ def find_cuts_best_effort(
         # Older releases spelled the same constraint differently.
         constraints = DeviceConstraints(max_subcircuit_width=subcircuit_qubits)
 
+    from qiskit import QuantumCircuit
+    from qiskit.transpiler import PassManager
+
+    if isinstance(circuit, QuantumCircuit):
+        circuit = PassManager(_cutting_name_pass()).run(circuit)
     cut_circuit, meta = find_cuts(
         _with_cuttable_gate_matrices(circuit),
         optimization=optimization,
@@ -159,6 +167,7 @@ def find_cuts_best_effort(
 # this many subexperiments compiling and running them is impractical, and the
 # sampling overhead is prohibitive anyway (4 CNOT cuts already cost 9**4).
 MAX_SUBEXPERIMENTS = 1024
+_BYTE_PARITY = np.array([byte.bit_count() & 1 for byte in range(256)], dtype=np.uint8)
 
 
 @dataclass
@@ -210,16 +219,30 @@ def _cutting_name_pass() -> Any:
         SwitchCaseOp,
         WhileLoopOp,
     )
-    from qiskit_addon_cutting.instructions import CutWire
+    from qiskit.circuit.library import SXdgGate
+    from qiskit_addon_cutting.instructions import CutWire, Move
+    from qiskit_addon_cutting.qpd import SingleQubitQPDGate, TwoQubitQPDGate
+    from qiskit_addon_cutting.qpd.instructions import QPDMeasure
 
     from qbalance.transpile._target_operations import ExpandConflictingDefinitions
 
-    return ExpandConflictingDefinitions(
+    class CuttingOperationNames(ExpandConflictingDefinitions):
+        def _conflicts(self, operation: Any, *, annotated: bool) -> bool:
+            # The add-on recognizes this measurement marker case-insensitively.
+            if operation.name.lower() == "qpd_measure":
+                return not isinstance(operation, QPDMeasure)
+            return super()._conflicts(operation, annotated=annotated)
+
+    return CuttingOperationNames(
         reserved_operations={
             "barrier": Barrier,
+            "csxdg": SXdgGate().control(),
             "cut_wire": CutWire,
             "for_loop": ForLoopOp,
             "if_else": IfElseOp,
+            "move": Move,
+            "qpd_1q": SingleQubitQPDGate,
+            "qpd_2q": TwoQubitQPDGate,
             "store": Store,
             "switch_case": SwitchCaseOp,
             "while_loop": WhileLoopOp,
@@ -478,6 +501,8 @@ def prepare_cutting_experiment(
         from qiskit import QuantumCircuit
         from qiskit.converters import circuit_to_dag
         from qiskit.quantum_info import PauliList
+        from qiskit_addon_cutting.instructions import CutWire
+        from qiskit_addon_cutting.qpd import TwoQubitQPDGate
     except Exception as e:
         raise OptionalDependencyError(
             "qiskit-addon-cutting is required (install qbalance[cutting])"
@@ -496,14 +521,19 @@ def prepare_cutting_experiment(
         # even a readout-only circuit can run on a narrower device.
         partitions = [index // width_limit for index in range(len(active))]
     cut_circuit = compact
-    meta: Dict[str, Any] = {}
     if partitions is None:
         components = circuit_to_dag(compact).separable_circuits(remove_idle_qubits=True)
         if any(component.num_qubits() > width_limit for component in components):
-            cut_circuit, meta = find_cuts_best_effort(
+            cut_circuit, _ = find_cuts_best_effort(
                 compact, width_limit, max_backjumps=max_backjumps, max_gamma=max_gamma
             )
-    cuts = [tuple(cut) for cut in meta.get("cuts", [])]
+    # Count both existing and automatically inserted cut markers.
+    cut_types = []
+    for entry in cut_circuit.data:
+        if isinstance(entry.operation, CutWire):
+            cut_types.append("Wire Cut")
+        elif isinstance(entry.operation, TwoQubitQPDGate):
+            cut_types.append("Gate Cut")
 
     width = compact.num_qubits
     # Pauli labels are little-endian: the rightmost character is qubit 0.
@@ -539,10 +569,11 @@ def prepare_cutting_experiment(
         observables=problem.subobservables,
         num_samples=np.inf,
     )
+    gamma = prod((float(basis.kappa) for basis in problem.bases), start=1.0)
     metadata: Dict[str, Any] = {
-        "cut_count": len(cuts),
-        "cut_types": [str(cut[0]) for cut in cuts],
-        "sampling_overhead": float(meta.get("sampling_overhead", 1.0)),
+        "cut_count": len(cut_types),
+        "cut_types": cut_types,
+        "sampling_overhead": gamma * gamma,
         "num_subcircuits": len(labels),
         "subcircuit_widths": widths,
         "num_subexperiments": int(sum(len(v) for v in subexperiments.values())),
@@ -773,6 +804,49 @@ def _sampler_readout(result: Any, circuits: Sequence[Any], shots: int) -> Any:
     return readout
 
 
+def _reconstruct_z_parity(
+    experiment: CuttingExperiment, results: Mapping[Hashable, Any]
+) -> float | None:
+    """Aggregate joint shot parity for one Z observable per partition."""
+    from qiskit.quantum_info import PauliList
+
+    if results.keys() != experiment.subobservables.keys():
+        return None
+
+    coefficients = experiment.coefficients
+    term_expectations = np.ones(len(coefficients), dtype=float)
+    for label, observables in experiment.subobservables.items():
+        if not isinstance(observables, PauliList) or len(observables) != 1:
+            return None
+        observable = observables[0]
+        partition_results = results[label]
+        if (
+            observable.phase != 0
+            or np.any(observable.x)
+            or len(partition_results) != len(coefficients)
+        ):
+            return None
+
+        num_measured = int(np.count_nonzero(observable.z))
+        for index, result in enumerate(partition_results):
+            data = result.data
+            obs = getattr(data, "observable_measurements", None)
+            qpd = getattr(data, "qpd_measurements", None)
+            if obs is None or qpd is None or obs.num_bits != max(1, num_measured):
+                return None
+
+            # XOR across packed bytes before looking up their parity. An
+            # identity observable receives a dummy readout that must be ignored.
+            parity = np.bitwise_xor.reduce(qpd.array, axis=-1)
+            if num_measured:
+                parity ^= np.bitwise_xor.reduce(obs.array, axis=-1)
+            odd_shots = int(np.count_nonzero(_BYTE_PARITY[parity]))
+            term_expectations[index] *= (qpd.num_shots - 2 * odd_shots) / qpd.num_shots
+
+    terms = zip(coefficients, term_expectations, strict=True)
+    return float(sum(coefficient * term for (coefficient, _), term in terms))
+
+
 def run_cutting_experiment(
     experiment: CuttingExperiment,
     compiled: Mapping[Hashable, Sequence[Any]],
@@ -817,6 +891,7 @@ def run_cutting_experiment(
         _offset_simulator_seed,
         _prepare_aer_circuits,
         _prepare_run_kwargs,
+        _submit_backend_job,
     )
 
     runnable = _ensure_backend(backend)
@@ -856,7 +931,7 @@ def run_cutting_experiment(
             # BackendSamplerV2 always requests memory and a simulator seed.
             for key in unsupported_kwargs:
                 kwargs.pop(key, None)
-            job = original_run(circuits, **kwargs)
+            job = _submit_backend_job(original_run, circuits, kwargs)
             return SimpleNamespace(
                 result=lambda: _sampler_readout(
                     _backend_job_result(job, original_run, circuits, kwargs),
@@ -874,6 +949,9 @@ def run_cutting_experiment(
             options["seed_simulator"] = _offset_simulator_seed(base_seed, index)
         sampler = BackendSamplerV2(backend=sampler_backend, options=options)
         results[lab] = sampler.run(circuits).result()
+    parity = _reconstruct_z_parity(experiment, results)
+    if parity is not None:
+        return parity
     values = reconstruct_expectation_values(
         results, experiment.coefficients, experiment.subobservables
     )

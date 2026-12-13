@@ -7,7 +7,7 @@
 from typing import Any
 
 from qiskit.circuit import Barrier, ControlFlowOp, Gate
-from qiskit.circuit.library import CXGate, RXGate, SwapGate, UGate, XGate
+from qiskit.circuit.library import CXGate, RXGate, SwapGate, XGate
 from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.transpiler import AnalysisPass, TransformationPass
 
@@ -95,19 +95,14 @@ class TargetGateNames(TransformationPass):
             CXGate,
         )
         required = bool(names) and (
-            (
-                needs_registered_name
-                and original.name not in self._target.operation_names
-            )
+            original.name not in self._target.operation_names
             or target_name_conflicts(self._target, original, qubits)
         )
-        keep_if_scheduled = self._calibrate and (
-            needs_registered_name
-            or (isinstance(original, UGate) and original.base_class is UGate)
-        )
-        if required or keep_if_scheduled:
+        if required or self._calibrate:
             names = [
-                name for name in names if target_alias_name_is_safe(name, original)
+                name
+                for name in names
+                if name == original.name or target_alias_name_is_safe(name, original)
             ]
         name = _target_gate_alias(
             self._target,
@@ -122,7 +117,7 @@ class TargetGateNames(TransformationPass):
             # Keep the existing temporary spelling for this target and
             # restore the typed open CX at the end of the preset.
             name = "cx"
-            required = keep_if_scheduled = False
+            required = False
         if name is None:
             return original
         if required:
@@ -130,6 +125,9 @@ class TargetGateNames(TransformationPass):
             # dispatch this operation on the selected physical wires.
             self.property_set[_HAS_REQUIRED_ALIAS] = True
             return make_target_alias_gate(name, original)
+        keep_if_scheduled = self._calibrate and target_alias_name_is_safe(
+            name, original
+        )
         if (
             isinstance(operation, _TargetNamedGate)
             and name == operation.name

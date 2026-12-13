@@ -91,82 +91,33 @@ def _clear_schedule(circuit: Any) -> None:
         circuit._duration = None
 
 
-def _gate_supported(
-    operation: Any,
-    qubits: tuple[int, ...],
-    target: Any,
-    aliases: Mapping[str, list[str]],
-) -> bool:
-    return any(
-        _gate_registration_supported(target, name, operation, qubits)
-        for name in aliases.get(operation.name, [operation.name])
-    )
-
-
 def _first_unsupported_gate(
     circuit: Any,
     target: Any,
     aliases: Mapping[str, list[str]],
-    *,
-    require_named_x: bool = False,
-    require_named_rx: bool = False,
-    require_named_swap: bool = False,
-    require_named_cx: bool = False,
 ) -> tuple[str, tuple[int, ...]] | None:
-    """Find an unsupported gate or registered instruction on its physical wires."""
+    """Find the first operation missing its emitted physical registration."""
     from qiskit.circuit import Gate
-    from qiskit.circuit.library import CXGate, RXGate, SwapGate, XGate
 
     from qbalance.transpile._target_aliases import _uses_legacy_open_cx_registration
-    from qbalance.transpile._target_operations import (
-        target_alias_name_is_safe,
-        target_name_conflicts,
-    )
+    from qbalance.transpile._target_operations import target_alias_name_is_safe
 
     registered = getattr(target, "operation_names", ())
     registered = registered() if callable(registered) else registered
 
     def supported(operation: Any, qubits: tuple[int, ...]) -> bool:
-        named_x = (
-            require_named_x
-            and isinstance(operation, XGate)
-            and operation.base_class is XGate
-        )
-        named_rx = (
-            require_named_rx
-            and isinstance(operation, RXGate)
-            and operation.base_class is RXGate
-        )
-        named_swap = (
-            require_named_swap
-            and isinstance(operation, SwapGate)
-            and operation.base_class is SwapGate
-        )
-        named_cx = (
-            require_named_cx
-            and isinstance(operation, CXGate)
-            and operation.base_class is CXGate
-        )
-        if named_cx and _uses_legacy_open_cx_registration(target, operation, qubits):
-            # The conventional 'cx' name cannot carry open control semantics.
-            named_cx = any(
-                name != operation.name
-                and target_alias_name_is_safe(name, operation)
+        if _gate_registration_supported(target, operation.name, operation, qubits):
+            return True
+        # Keep typed open CX for legacy targets registering it as 'cx'
+        # when they provide no alias that can safely carry its semantics.
+        return (
+            operation.name not in (registered or ())
+            and _uses_legacy_open_cx_registration(target, operation, qubits)
+            and not any(
+                target_alias_name_is_safe(name, operation)
                 and _gate_registration_supported(target, name, operation, qubits)
                 for name in aliases.get(operation.name, ())
             )
-        if (
-            operation.name in (registered or ())
-            or named_x
-            or named_rx
-            or named_swap
-            or named_cx
-        ):
-            return _gate_registration_supported(
-                target, operation.name, operation, qubits
-            )
-        return not target_name_conflicts(target, operation, qubits) and _gate_supported(
-            operation, qubits, target, aliases
         )
 
     def find(
@@ -377,14 +328,9 @@ def _translate_nested_paulis(
         physical = QuantumCircuit(width)
         physical.append(operation, [wire])
         replacement = None
-        if (
-            _first_unsupported_gate(physical, target, aliases, require_named_x=True)
-            is not None
-        ):
+        if _first_unsupported_gate(physical, target, aliases) is not None:
             translated = _realize_target_x(translator.run(physical), target, aliases)
-            if _first_unsupported_gate(
-                translated, target, aliases, require_named_x=True
-            ) is None and all(
+            if _first_unsupported_gate(translated, target, aliases) is None and all(
                 entry.qubits == (translated.qubits[wire],) and not entry.clbits
                 for entry in translated.data
             ):
@@ -436,10 +382,7 @@ def _translate_nested_paulis(
         recovered = rewrite(circuit, tuple(range(circuit.num_qubits)))
         if (
             recovered is not circuit
-            and _first_unsupported_gate(
-                recovered, target, aliases, require_named_x=True
-            )
-            is None
+            and _first_unsupported_gate(recovered, target, aliases) is None
         ):
             return recovered
     except Exception:
@@ -458,18 +401,12 @@ def translate_twirled_instances(
     aliases = _registered_gate_names(target)
     translator = None
     for index, instance in enumerate(instances):
-        if (
-            _first_unsupported_gate(instance, target, aliases, require_named_x=True)
-            is None
-        ):
+        if _first_unsupported_gate(instance, target, aliases) is None:
             continue
         rewritten = _realize_target_x(instance, target, aliases)
         if rewritten is not instance:
             instance = rewritten
-            if (
-                _first_unsupported_gate(instance, target, aliases, require_named_x=True)
-                is None
-            ):
+            if _first_unsupported_gate(instance, target, aliases) is None:
                 instances[index] = instance
                 continue
         if translator is None:
@@ -485,17 +422,13 @@ def translate_twirled_instances(
             if recovered is None:
                 raise QBalanceError(f"Could not translate {transform}: {exc}") from exc
             translated = recovered
-        unsupported = _first_unsupported_gate(
-            translated, target, aliases, require_named_x=True
-        )
+        unsupported = _first_unsupported_gate(translated, target, aliases)
         if unsupported is not None and unsupported[0] == "x":
             # Basis translation can introduce X gates of its own.
             rewritten = _realize_target_x(translated, target, aliases)
             if rewritten is not translated:
                 translated = rewritten
-                unsupported = _first_unsupported_gate(
-                    translated, target, aliases, require_named_x=True
-                )
+                unsupported = _first_unsupported_gate(translated, target, aliases)
         if unsupported is not None:
             recovered = (
                 _translate_nested_paulis(instance, target, aliases, translator)
@@ -821,10 +754,13 @@ def build_timing_pass_manager(target: Any) -> Any:
     from qiskit.transpiler import PassManager
     from qiskit.transpiler.passes import ALAPScheduleAnalysis, PadDelay
 
+    from qbalance.transpile._dd_padding import preserve_padding_clbits
+
     aliases, restore = _target_alias_passes(target, calibrate=True)
     manager = PassManager([*aliases, ALAPScheduleAnalysis(target=target)])
     _append_timing_alignment(manager, target)
     manager.append([PadDelay(target=target), *restore])
+    preserve_padding_clbits(manager)
     return manager
 
 
@@ -921,6 +857,9 @@ def build_dd_pass_manager(backend: Any, sequence: str = "XY4") -> Any:
     pm.append(dd_pass)
     if restore:
         pm.append(restore)
+    from qbalance.transpile._dd_padding import preserve_padding_clbits
+
+    preserve_padding_clbits(pm)
     return pm
 
 

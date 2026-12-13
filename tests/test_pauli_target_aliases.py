@@ -33,12 +33,13 @@ _PHYSICAL_PAIR = (2, 1)
 _ALIAS = "native_entangler"
 
 
-def _target(gate):
+def _target(gate, *, conflicting_name=True):
     target = Target(num_qubits=3)
     for pauli in (IGate(), XGate(), YGate(), ZGate()):
         target.add_instruction(pauli, {(qubit,): None for qubit in _PHYSICAL_PAIR})
-    conflicting = CXGate() if isinstance(gate, CZGate) else CZGate()
-    target.add_instruction(conflicting, {_PHYSICAL_PAIR: None}, name=gate.name)
+    if conflicting_name:
+        conflicting = CXGate() if isinstance(gate, CZGate) else CZGate()
+        target.add_instruction(conflicting, {_PHYSICAL_PAIR: None}, name=gate.name)
     target.add_instruction(gate, {_PHYSICAL_PAIR: None}, name=_ALIAS)
     return target
 
@@ -68,9 +69,12 @@ def _signature(circuit):
 
 
 @pytest.mark.parametrize("gate_type", [CXGate, CZGate, ECRGate, iSwapGate])
-def test_pauli_twirling_retains_the_alias_and_exact_gate_unitary(gate_type):
+@pytest.mark.parametrize("conflicting_name", [False, True])
+def test_pauli_twirling_retains_the_alias_and_exact_gate_unitary(
+    gate_type, conflicting_name
+):
     gate = gate_type(label="native pulse")
-    target = _target(gate)
+    target = _target(gate, conflicting_name=conflicting_name)
     circuit = QuantumCircuit(3, global_phase=0.125)
     circuit.append(gate, _PHYSICAL_PAIR)
 

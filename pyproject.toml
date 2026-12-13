@@ -44,7 +44,7 @@ runtime = ["qiskit-ibm-runtime>=0.37"]
 mitigation = ["mthree>=3.0.0"]
 cutting = ["qiskit-addon-cutting>=0.10.0"]
 report = ["jinja2>=3.1"]
-dev = ["pytest>=7.4", "ruff>=0.5", "mypy>=1.7", "types-PyYAML"]
+dev = ["pytest>=7.4", "ruff>=0.5", "mypy>=1.16", "types-PyYAML"]
 docs = ["sphinx>=8.1,<9.0", "myst-parser>=4.0", "furo>=2024.8.6"]
 all = [
   "qiskit-aer>=0.16.4",
@@ -54,7 +54,7 @@ all = [
   "jinja2>=3.1",
   "pytest>=7.4",
   "ruff>=0.5",
-  "mypy>=1.7",
+  "mypy>=1.16",
   "types-PyYAML",
   "sphinx>=8.1,<9.0",
   "myst-parser>=4.0",

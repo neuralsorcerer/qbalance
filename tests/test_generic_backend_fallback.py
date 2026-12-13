@@ -28,6 +28,29 @@ def test_generic_backend_runs_without_aer_when_warnings_are_errors():
     assert counts == {"10": 8}
 
 
+def test_generic_backend_runs_cutting_without_aer_when_warnings_are_errors():
+    pytest.importorskip("qiskit_addon_cutting")
+    from qbalance.cutting import prepare_cutting_experiment, run_cutting_experiment
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.x(0)
+    circuit.x(1)
+    circuit.measure([0, 1], [0, 1])
+    experiment = prepare_cutting_experiment(circuit, 1)
+    assert experiment is not None
+    assert len(experiment.subexperiments) == 2
+
+    with optionals.HAS_AER.disable_locally(), warnings.catch_warnings():
+        warnings.simplefilter("error")
+        backend = GenericBackendV2(num_qubits=2, seed=1)
+        parity = run_cutting_experiment(
+            experiment, experiment.subexperiments, backend, shots=8, seed=7
+        )
+
+    assert parity == -1.0
+
+
 @pytest.mark.parametrize(
     ("message", "module", "category"),
     [

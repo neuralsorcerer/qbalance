@@ -15,11 +15,10 @@ import shutil
 import stat
 import tempfile
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from importlib.metadata import Distribution, entry_points
 from itertools import groupby
-from numbers import Integral
 from operator import itemgetter
 from pathlib import Path
 from statistics import mean
@@ -37,9 +36,11 @@ from typing import (
     TypeVar,
     cast,
 )
+from unicodedata import normalize
 
 import numpy as np
 
+from qbalance._qpy import dump_qpy
 from qbalance._qpy_cache_safety import _preserves_operation_class, cache_safe_circuit
 from qbalance.backends import resolve_backend
 from qbalance.cache import (
@@ -59,8 +60,14 @@ from qbalance.dataset import (
 )
 from qbalance.dataset import CircuitRecord as DatasetCircuitRecord
 from qbalance.dataset import (
+    _build_unique_artifact,
     _directory_identity,
+    _has_custom_qasm_includes,
+    _index_digest,
     _index_payload,
+    _load_dataset,
+    _load_qasm_snapshot,
+    _sanitize_artifact_stem,
     _unique_export_records,
     _verify_directory_identity,
     check_dataset_output_directory,
@@ -267,14 +274,22 @@ class BalancedWorkload:
 
             metric_deltas: Dict[str, Dict[str, Optional[float]]] = {}
             for key in metric_keys:
-                base_value = _finite_report_value(baseline.get(key))
-                selected_value = _finite_report_value(selected_metrics.get(key))
+                base_value = _finite_comparison_value(baseline.get(key))
+                selected_value = _finite_comparison_value(selected_metrics.get(key))
                 delta, relative_delta = _report_metric_deltas(
                     selected_value, base_value
                 )
                 metric_deltas[key] = {
-                    "baseline": base_value,
-                    "selected": selected_value,
+                    "baseline": (
+                        float(base_value)
+                        if isinstance(base_value, Fraction)
+                        else base_value
+                    ),
+                    "selected": (
+                        float(selected_value)
+                        if isinstance(selected_value, Fraction)
+                        else selected_value
+                    ),
                     "delta": delta,
                     "relative_delta": relative_delta,
                 }
@@ -412,7 +427,8 @@ class BalancedWorkload:
             NotADirectoryError: If ``out_dir`` exists but is not a directory.
             ValueError: If ``overwrite`` is not a boolean or overwriting would
                 delete this workload's own dataset. Also raised when a copied
-                QPY artifact does not match its schedule.
+                artifact does not match its recorded digest or QASM includes
+                cannot be resolved.
         """
         overwrite = validate_flag("overwrite", overwrite)
         out_dir = Path(out_dir)
@@ -443,25 +459,42 @@ class BalancedWorkload:
         dataset_out.mkdir(parents=True, exist_ok=True)
         dataset_mode = _grant_directory_owner_access(dataset_out)
         copied_records = _unique_export_records(self.dataset.records)
-        for original, copied in zip(self.dataset.records, copied_records, strict=True):
+        reserved_artifacts = {
+            normalize("NFC", record.artifact.casefold()) for record in copied_records
+        }
+        for index, (original, copied) in enumerate(
+            zip(self.dataset.records, copied_records, strict=True)
+        ):
+            source = self.dataset.root / original.artifact
             destination = dataset_out / copied.artifact
             try:
-                shutil.copy2(self.dataset.root / original.artifact, destination)
+                shutil.copy2(source, destination)
             except OSError:
                 self.dataset._verify_root()
                 raise
-            if copied._has_qpy_digest():
+            if copied.format in ("qpy", "qasm"):
                 # Verify the actual copy in case the source changed after the
                 # index was loaded or while the artifact was being copied.
                 copied_mode = _grant_staged_file_read(destination)
                 try:
                     with destination.open("rb") as handle:
-                        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+                        payload = handle.read() if copied.format == "qasm" else None
+                        digest = (
+                            stable_hash_bytes(payload)
+                            if payload is not None
+                            else hashlib.file_digest(handle, "sha256").hexdigest()
+                        )
                 finally:
                     if copied_mode is not None:
                         destination.chmod(copied_mode, follow_symlinks=False)
                 try:
-                    copied._verify_qpy_digest(digest)
+                    copied._verify_artifact_digest(digest)
+                    if payload is not None and _has_custom_qasm_includes(payload):
+                        copied_records[index] = _export_qasm_with_includes(
+                            copied, source, destination, payload, reserved_artifacts
+                        )
+                    elif not copied._has_artifact_digest():
+                        copied_records[index] = replace(copied, artifact_sha256=digest)
                 except ValueError as exc:
                     self.dataset._verify_root()
                     raise ValueError(f"Record {copied.name!r}: {exc}") from exc
@@ -470,11 +503,13 @@ class BalancedWorkload:
         # instead breaks every workload built on a split(): that index still
         # lists the other half's records, whose artifacts are not copied, so
         # load_balanced_workload rejects its own output.
-        dump_json(dataset_out / DATASET_INDEX, _index_payload(copied_records))
+        dataset_index = strict_json_value(_index_payload(copied_records))
+        dump_json(dataset_out / DATASET_INDEX, dataset_index)
 
         # Save results
         results = {
             "backend_spec": self.backend_spec,
+            "dataset_index_sha256": _index_digest(dataset_index),
             "objective": dict(self.objective.weights),
             "selections": {
                 name: {"spec": s.spec.model_dump(), "metrics": s.metrics}
@@ -567,6 +602,44 @@ class BalancedWorkload:
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         return zip_path
+
+
+def _export_qasm_with_includes(
+    record: DatasetCircuitRecord,
+    source: Path,
+    staged: Path,
+    payload: bytes,
+    reserved_artifacts: set[str],
+) -> DatasetCircuitRecord:
+    """Serialize a QASM circuit with its included definitions resolved."""
+    from qiskit import qpy
+    from qiskit.qasm2 import QASM2ParseError
+
+    try:
+        circuit = _load_qasm_snapshot(payload, source)
+    except QASM2ParseError as exc:
+        raise ValueError(f"Could not resolve QASM includes: {exc}") from exc
+    stem = _sanitize_artifact_stem(staged.stem, fallback="circuit")
+    artifact = _build_unique_artifact(stem, reserved_artifacts)
+    reserved_artifacts.add(artifact.casefold())
+    destination = staged.with_name(artifact)
+    with destination.open("x+b") as handle:
+        dump_qpy(qpy, circuit, handle)
+        handle.seek(0)
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    shutil.copystat(staged, destination)
+    staged.unlink()
+
+    schedule = record.schedule
+    if schedule is not None:
+        schedule = {**schedule, "qpy_sha256": digest}
+    return replace(
+        record,
+        artifact=artifact,
+        format="qpy",
+        schedule=schedule,
+        artifact_sha256=digest if schedule is None else None,
+    )
 
 
 def _grant_staged_file_read(path: Path) -> int | None:
@@ -757,12 +830,20 @@ def load_balanced_workload(out_dir: Path | str) -> BalancedWorkload:
         objective_payload = {}
     objective = Objective(dict(_require_json_object(objective_payload, "objective")))
 
+    index_digest = payload.get("dataset_index_sha256")
+    if "dataset_index_sha256" in payload and not isinstance(index_digest, str):
+        raise ValueError("Balanced workload dataset index digest must be a string.")
     try:
-        dataset = load_dataset(dataset_dir)
-    except OSError as exc:
-        raise ValueError(
-            f"Could not read balanced workload dataset from {dataset_dir}: {exc}"
-        ) from exc
+        dataset = _load_dataset(dataset_dir, expected_index_digest=index_digest)
+    except (OSError, ValueError) as exc:
+        _verify_directory_identity(
+            out_dir, results_path.name, identity, "Balanced workload"
+        )
+        if isinstance(exc, OSError):
+            raise ValueError(
+                f"Could not read balanced workload dataset from {dataset_dir}: {exc}"
+            ) from exc
+        raise
     _verify_directory_identity(
         out_dir, results_path.name, identity, "Balanced workload"
     )
@@ -936,7 +1017,7 @@ class Workload:
             raise ValueError(
                 "Workload has no target backend; call set_target(...) first"
             )
-        if search not in {"grid", "bandit"}:
+        if not isinstance(search, str) or search not in {"grid", "bandit"}:
             raise ValueError("search must be 'grid' or 'bandit'")
         shots = validate_integral("shots", shots, positive=True)
         # The seed feeds numpy.random.default_rng, which rejects negative seeds.
@@ -973,7 +1054,11 @@ class Workload:
         plugins = _transpiler_plugin_fingerprint()
         backend_key = (
             None
-            if calibration == "unknown" or plugins is None
+            if (
+                calibration == "unknown"
+                or plugins is None
+                or not _uses_standard_equivalences()
+            )
             else f"{self.backend_spec}|cal={calibration}|plugins={plugins}"
         )
         rng = np.random.default_rng(seed)
@@ -1269,8 +1354,8 @@ def _shared_term_delta(
     weights = dict(objective._valid_weights)
     total = Fraction()
     for key in shared:
-        first = _finite_report_value(baseline.get(key))
-        second = _finite_report_value(selected.get(key))
+        first = _finite_comparison_value(baseline.get(key))
+        second = _finite_comparison_value(selected.get(key))
         if first is not None and second is not None and first != second:
             total += Fraction(weights[key]) * (Fraction(second) - Fraction(first))
     return total
@@ -1535,32 +1620,27 @@ def _strategy_failure_reason(
     return None
 
 
-def _finite_report_value(value: Any) -> int | float | None:
-    """Keep integer metrics exact while enforcing the existing finite range."""
+def _finite_comparison_value(value: Any) -> int | float | Fraction | None:
+    """Keep metric precision before comparison within the supported finite range."""
     converted = finite_float_or_none(value)
-    if converted is None:
-        return None
-    if isinstance(value, np.ndarray) and value.ndim == 0 and value.dtype.kind in "iuO":
-        value = value.item()
-    if isinstance(value, Integral):
-        integer = int(value)
-        if integer != converted:
-            return integer
-    return converted
+    if converted is None or converted == 0.0:
+        return converted
+    if isinstance(value, np.ndarray):
+        value = value[()]
+    exact = _exact_value(value, converted)
+    return converted if exact == converted else exact
 
 
 def _report_metric_deltas(
-    value: int | float | None, baseline: int | float | None
+    value: int | float | Fraction | None, baseline: int | float | Fraction | None
 ) -> tuple[float | None, float | None]:
-    """Return the absolute and relative changes before narrowing large integers."""
+    """Return absolute and relative changes before narrowing precise metrics."""
     if value is None or baseline is None:
         return None, None
-    if value != float(value) or baseline != float(baseline):
-        # A mixed int/float subtraction would round a count before comparing
-        # it, potentially collapsing distinct values into the same float.
+    if not (isinstance(value, float) and isinstance(baseline, float)):
         difference = Fraction(value) - Fraction(baseline)
         relative = difference / abs(Fraction(baseline)) if baseline else None
-        return finite_float_or_none(difference), finite_float_or_none(relative)
+        return _reportable_delta(difference), _reportable_delta(relative)
     return finite_float_or_none(value - baseline), _relative_delta(value, baseline)
 
 
@@ -1692,7 +1772,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 
 # Bump when compilation output, cache keys, or artifact transport changes.
-_COMPILE_CACHE_VERSION = 65
+_COMPILE_CACHE_VERSION = 68
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:
@@ -1890,6 +1970,28 @@ def _transpiler_plugin_fingerprint() -> str | None:
         return None
     # Keep discovery order for plugins registered under the same name.
     return stable_hash_str(repr(sorted(plugins, key=lambda plugin: plugin[:2])))
+
+
+def _uses_standard_equivalences() -> bool:
+    """Check whether translations use Qiskit's versioned equivalence rules."""
+    # Applications can add or replace definitions without changing the
+    # circuit, backend or installed versions in the cache key.
+    try:
+        from qiskit.circuit.equivalence_library import (
+            SessionEquivalenceLibrary,
+            StandardEquivalenceLibrary,
+        )
+
+        session = SessionEquivalenceLibrary.graph
+        standard = StandardEquivalenceLibrary.graph
+        return bool(
+            session.num_nodes() == standard.num_nodes()
+            and session.num_edges() == standard.num_edges()
+            and session.nodes() == standard.nodes()
+            and session.weighted_edge_list() == standard.weighted_edge_list()
+        )
+    except (AttributeError, ImportError, TypeError, ValueError):
+        return False
 
 
 def _qiskit_version() -> str:

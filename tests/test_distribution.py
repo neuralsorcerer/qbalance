@@ -370,6 +370,35 @@ def test_weighted_cdf_accumulates_many_small_weights_without_rounding_the_prefix
     assert cdf.tolist() == expected
 
 
+@pytest.mark.parametrize(("distance", "power"), [(emd_1d, 1), (cvm_1d, 2)])
+def test_distances_accumulate_small_masses_before_subtracting_cdfs(distance, power):
+    size = 10_000
+    upper = 10**15
+    step = Fraction(1, 2**14)
+    mass = Fraction(1e-16)
+    tail_a = Fraction(1.1)
+    tail_b = Fraction(1.1 + 4e-8)
+    prefix = 1 + size * mass
+    total_a, total_b = prefix + tail_a, prefix + tail_b
+    # The first intervals differ by the position of the unit mass. The
+    # longest interval has an almost equal CDF and a much greater width.
+    expected = sum(
+        ((1 + i * mass) / total_a - ((i + 1) * mass) / total_b) ** power
+        for i in range(size)
+    )
+    expected *= step
+    expected += (upper - size * step) * (prefix / total_a - prefix / total_b) ** power
+    samples = [i * float(step) for i in range(size + 1)]
+    samples.append(float(upper))
+    small_weights = [float(mass)] * size
+    weights_a = [1.0, *small_weights, float(tail_a)]
+    weights_b = [*small_weights, 1.0, float(tail_b)]
+
+    assert distance(samples, samples, weights_a, weights_b) == pytest.approx(
+        float(expected), rel=2e-8
+    )
+
+
 def test_weighted_cdf_divides_exact_prefixes_even_when_the_total_exceeds_float_range():
     maximum = np.finfo(float).max
     with np.errstate(all="raise"):

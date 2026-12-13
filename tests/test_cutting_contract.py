@@ -55,6 +55,30 @@ def test_cut_sampler_recovers_classical_register_order(partially_measured_cut):
     )
 
 
+def test_cut_parity_ignores_unrelated_measured_register(partially_measured_cut):
+    from qiskit import ClassicalRegister, QuantumRegister
+
+    experiment = partially_measured_cut
+    compiled = {}
+    for label, circuits in experiment.subexperiments.items():
+        compiled[label] = []
+        for circuit in circuits:
+            auxiliary = QuantumRegister(1, "auxiliary")
+            readout = ClassicalRegister(1, "unrelated_readout")
+            augmented = QuantumCircuit(*circuit.qregs, auxiliary, readout)
+            augmented.add_bits(list(reversed(circuit.clbits)))
+            augmented.add_register(*reversed(circuit.cregs))
+            for entry in circuit.data:
+                augmented.append(entry)
+            augmented.x(auxiliary[0])
+            augmented.measure(auxiliary[0], readout[0])
+            compiled[label].append(augmented)
+
+    assert run_cutting_experiment(
+        experiment, compiled, BasicSimulator(), shots=32, seed=0
+    ) == pytest.approx(-1.0)
+
+
 def test_cut_sampler_preserves_timing_and_layout_with_loose_bits(
     partially_measured_cut,
 ):
@@ -287,6 +311,54 @@ def test_cut_sampler_reconstructs_joint_counts_without_shot_memory(options_style
     assert "run" not in vars(backend)
 
 
+@pytest.mark.parametrize("layout", ["gate_cut", "wide_readout_with_identity_partition"])
+def test_z_parity_matches_addon_reconstruction_for_the_same_shots(layout, monkeypatch):
+    addon = pytest.importorskip("qiskit_addon_cutting")
+    from qiskit.primitives import BackendSamplerV2
+
+    if layout == "gate_cut":
+        width = 1
+        circuit = QuantumCircuit(3, 3)
+        circuit.ry(0.7, 0)
+        circuit.cx(0, 1)
+        circuit.x(2)
+        circuit.measure([0, 1, 2], [2, 1, 0])
+    else:
+        width = 9
+        circuit = QuantumCircuit(10, 9)
+        circuit.ry(0.7, 0)
+        for qubit in range(1, width):
+            circuit.cx(qubit - 1, qubit)
+        circuit.x(9)
+        circuit.measure(range(width), range(width))
+
+    experiment = prepare_cutting_experiment(circuit, width)
+    backend = BasicSimulator()
+    seed, shots = 479, 1500
+    samples = {
+        label: BackendSamplerV2(
+            backend=backend,
+            options={"default_shots": shots, "seed_simulator": seed + i},
+        )
+        .run(subexperiments)
+        .result()
+        for i, (label, subexperiments) in enumerate(experiment.subexperiments.items())
+    }
+    (expected,) = addon.reconstruct_expectation_values(
+        samples, experiment.coefficients, experiment.subobservables
+    )
+
+    def unexpected_slow_path(*args, **kwargs):
+        pytest.fail("a single Z observable should use joint shot parity aggregation")
+
+    monkeypatch.setattr(addon, "reconstruct_expectation_values", unexpected_slow_path)
+    actual = run_cutting_experiment(
+        experiment, experiment.subexperiments, backend, shots, seed
+    )
+
+    assert actual == pytest.approx(expected, rel=1e-12, abs=1e-12)
+
+
 def test_cut_sampler_rejects_missing_readout(partially_measured_cut):
     from qiskit.result.models import ExperimentResultData
 
@@ -466,7 +538,9 @@ def test_cutting_ignores_scheduling_directives_exposed_by_unrolling(directive):
     ) == pytest.approx(-1.0)
 
 
-@pytest.mark.parametrize("name", ["delay", "barrier", "cut_wire"])
+@pytest.mark.parametrize(
+    "name", ["delay", "barrier", "cut_wire", "qpd_measure", "QpD_Measure"]
+)
 def test_cutting_preserves_a_gate_that_shares_a_reserved_name(name):
     pytest.importorskip("qiskit_addon_cutting")
     definition = QuantumCircuit(1, name=name)
@@ -481,6 +555,66 @@ def test_cutting_preserves_a_gate_that_shares_a_reserved_name(name):
     assert run_cutting_experiment(
         experiment, experiment.subexperiments, BasicSimulator(), shots=8, seed=0
     ) == pytest.approx(-1.0)
+
+
+@pytest.mark.parametrize("name", ["move", "csxdg", "swap"])
+def test_cut_finder_uses_the_actual_gate_under_a_reserved_name(name):
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit.circuit.library import CXGate, UnitaryGate
+
+    gate = UnitaryGate(CXGate().to_matrix())
+    gate.name = name
+    circuit = QuantumCircuit(2)
+    circuit.append(gate, [0, 1])
+
+    _, metadata = find_cuts_best_effort(circuit, 1)
+
+    assert metadata["sampling_overhead"] == pytest.approx(9.0)
+
+
+def test_cut_finder_uses_a_reproducible_search_for_equal_cost_cuts(monkeypatch):
+    addon = pytest.importorskip("qiskit_addon_cutting")
+    options = addon.OptimizationParameters
+    default_seeds = iter([0, 1])
+
+    def optimization_parameters(**kwargs):
+        # Simulate a different entropy source at each unseeded invocation.
+        if kwargs.get("seed") is None:
+            kwargs["seed"] = next(default_seeds)
+        return options(**kwargs)
+
+    monkeypatch.setattr(addon, "OptimizationParameters", optimization_parameters)
+    circuit = QuantumCircuit(6)
+    for control, target in [(0, 2), (5, 1), (5, 3), (0, 3), (2, 5), (0, 3), (4, 2)]:
+        circuit.cx(control, target)
+
+    _, first = find_cuts_best_effort(circuit, 3)
+    _, second = find_cuts_best_effort(circuit, 3)
+
+    assert first["cuts"] == second["cuts"]
+
+
+@pytest.mark.parametrize(("kind", "overhead"), [("Gate Cut", 9.0), ("Wire Cut", 16.0)])
+def test_prepare_cutting_reports_explicit_cut_markers(kind, overhead):
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit.circuit.library import CXGate
+    from qiskit_addon_cutting.instructions import CutWire
+    from qiskit_addon_cutting.qpd import TwoQubitQPDGate
+
+    circuit = QuantumCircuit(3, 2)
+    circuit.x(0)
+    if kind == "Gate Cut":
+        circuit.append(TwoQubitQPDGate.from_instruction(CXGate()), [0, 1])
+    else:
+        circuit.append(CutWire(), [0])
+    circuit.x(1)
+    circuit.measure([0, 1], [0, 1])
+
+    experiment = prepare_cutting_experiment(circuit, 2)
+
+    assert experiment.metadata["cut_count"] == 1
+    assert experiment.metadata["cut_types"] == [kind]
+    assert experiment.metadata["sampling_overhead"] == overhead
 
 
 def test_cutting_rejects_measurement_before_a_gate_named_like_a_directive():

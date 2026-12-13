@@ -15,8 +15,9 @@ from itertools import product
 from struct import Struct
 from struct import error as StructError
 from typing import Any, BinaryIO
+from uuid import uuid4
 
-from qbalance._qpy_rust_custom import _RECORD
+from qbalance._qpy_rust_custom import _RECORD, pauli_time_field
 from qbalance._qpy_rust_fingerprint import (
     _ANNOTATION,
     _CIRCUIT,
@@ -32,7 +33,7 @@ from qbalance._qpy_rust_fingerprint import (
 )
 from qbalance._qpy_rust_layout import layout_end
 from qbalance._qpy_rust_parameters import _COUNT as _VECTOR_COUNT
-from qbalance._qpy_rust_parameters import _VECTOR
+from qbalance._qpy_rust_parameters import _VECTOR, visit_complex_replay_operands
 
 _CALIBRATIONS = Struct("!H")
 _BLOCK_OPERATIONS = {
@@ -365,14 +366,24 @@ def _legacy_tuple_condition(
 
 
 class _Reader:
-    """Locate native gate headers within documented QPY frames."""
+    """Locate gate headers or parameter expressions in documented QPY frames."""
 
-    def __init__(self, version: int, *, single_qubit_only: bool) -> None:
+    def __init__(
+        self,
+        version: int,
+        *,
+        single_qubit_only: bool = False,
+        visit_expression: Callable[[bytes, int, int], None] | None = None,
+        visit_circuit_argument: Callable[[int, int], None] | None = None,
+    ) -> None:
         self.version = version
         self.single_qubit_only = single_qubit_only
+        self.visit_expression = visit_expression
+        self.visit_circuit_argument = visit_circuit_argument
+        self.recover_gates = visit_expression is None and visit_circuit_argument is None
         self.templates = (
             {}
-            if single_qubit_only
+            if single_qubit_only or not self.recover_gates
             else {name.encode(): op for name, op in _gate_templates().items()}
         )
         self.parameter_counts = (
@@ -380,7 +391,7 @@ class _Reader:
                 gate.__name__.encode(): parameter_count
                 for gate, parameter_count in _legacy_control_parameter_counts().items()
             }
-            if version == 13 and not single_qubit_only
+            if version == 13 and not single_qubit_only and self.recover_gates
             else {}
         )
         self.single_qubit_counts = (
@@ -388,7 +399,7 @@ class _Reader:
                 gate.__name__.encode(): count
                 for gate, count in _legacy_single_qubit_parameter_counts().items()
             }
-            if version == 13
+            if version == 13 and self.recover_gates
             else {}
         )
         self.patches: list[_GatePatch] = []
@@ -410,13 +421,17 @@ class _Reader:
             raise ValueError("Unexpected data after QPY record")
 
     def _value(
-        self, cursor: _Cursor, offset: int, *, allow_block: bool = False
+        self, cursor: _Cursor, offset: int, *, ordinary_argument: bool = False
     ) -> None:
+        start = offset + cursor.offset
         tag, size = cursor.unpack(_TYPED_DATA)
         if tag == b"q":
-            if not allow_block:
-                raise ValueError("Unsupported circuit-valued QPY parameter")
-            self._nested(cursor, offset, size, self.circuit)
+            if ordinary_argument and self.visit_circuit_argument is not None:
+                self.visit_circuit_argument(start, size)
+                # Detached children are validated and repaired independently.
+                cursor.take(size)
+            else:
+                self._nested(cursor, offset, size, self.circuit)
         elif tag == b"t":
             start = offset + cursor.offset
             payload = cursor.take(size)
@@ -425,11 +440,17 @@ class _Reader:
             items = _Cursor(payload)
             (count,) = items.unpack(_U64)
             for _ in range(count):
-                self._value(items, start, allow_block=allow_block)
+                self._value(items, start)
             if items.remaining:
                 raise ValueError("Unexpected data after QPY tuple")
         else:
-            cursor.take(size)
+            self._parameter(cursor, offset, tag, size)
+
+    def _parameter(self, cursor: _Cursor, offset: int, tag: bytes, size: int) -> None:
+        start = offset + cursor.offset
+        payload = cursor.take(size)
+        if tag == b"e" and self.visit_expression is not None:
+            self.visit_expression(payload, start, self.version)
 
     def _instruction(
         self,
@@ -468,7 +489,11 @@ class _Reader:
         operands = b"" if base_gate else cursor.take(5 * (qubits + clbits))
         migrated = None
         # A legacy tuple predicate can supply the tag bytes even without a label.
-        if (label or (condition and self.version == 13)) and name not in custom_names:
+        if (
+            self.recover_gates
+            and (label or (condition and self.version == 13))
+            and name not in custom_names
+        ):
             template = self.templates.get(name)
             parameter_count = self.parameter_counts.get(name)
             single_count = self.single_qubit_counts.get(name)
@@ -577,6 +602,7 @@ class _Reader:
             and not allow_block
             and migrated is None
             and not self.single_qubit_only
+            and self.recover_gates
         ):
             # Rust reuses absolute operands in the local body of an old c_if.
             if base_gate:
@@ -590,7 +616,7 @@ class _Reader:
                 if operands != local_operands:
                     self.unsafe_direct_condition = True
         for _ in range(params):
-            self._value(cursor, offset, allow_block=allow_block)
+            self._value(cursor, offset, ordinary_argument=not allow_block)
         if extras & 0x80:
             (count,) = cursor.unpack(_U32)
             for _ in range(count):
@@ -598,10 +624,12 @@ class _Reader:
                 cursor.take(size)
 
     def circuit(self, cursor: _Cursor, offset: int) -> None:
-        name, _, phase, _, _, metadata, registers, operations, variables = (
+        name, phase_tag, phase, _, _, metadata, registers, operations, variables = (
             cursor.unpack(_CIRCUIT)
         )
-        cursor.take(name + phase + metadata)
+        cursor.take(name)
+        self._parameter(cursor, offset, phase_tag, phase)
+        cursor.take(metadata)
         _skip_registers(cursor, self.version, registers)
         for _ in range(variables):
             _, _, name, kind = cursor.unpack(_VARIABLE)
@@ -626,6 +654,14 @@ class _Reader:
                 raise ValueError("Invalid QPY custom operation definition")
             if kind in (b"g", b"i", b"c") and size:
                 self._nested(cursor, offset, size, self.circuit)
+            elif kind == b"p" and size and self.visit_expression is not None:
+                start = offset + cursor.offset
+                payload = cursor.take(size)
+                tag, time_start, time_end = pauli_time_field(payload, self.version)
+                if tag == b"e":
+                    self.visit_expression(
+                        payload[time_start:time_end], start + time_start, self.version
+                    )
             elif kind in (b"g", b"i", b"c", b"a", b"p"):
                 cursor.take(size)
             else:
@@ -743,32 +779,112 @@ def _retag_control_instructions(
     return bytes(patched), restored
 
 
+def _read_programs(
+    data: bytes,
+    *,
+    single_qubit_only: bool = False,
+    visit_expression: Callable[[bytes, int, int], None] | None = None,
+    visit_circuit_argument: Callable[[int, int], None] | None = None,
+) -> _Reader:
+    cursor = _Cursor(data)
+    magic, version, _, _, _, count, _, kind = cursor.unpack(_FILE)
+    if magic != b"QISKIT" or not 13 <= version <= 18 or kind != b"q" or not count:
+        raise ValueError("Unsupported QPY file header")
+    reader = _Reader(
+        version,
+        single_qubit_only=single_qubit_only,
+        visit_expression=visit_expression,
+        visit_circuit_argument=visit_circuit_argument,
+    )
+    if version >= 16:
+        offsets = [cursor.unpack(_U64)[0] for _ in range(count)]
+        if offsets[0] != cursor.offset:
+            raise ValueError("Invalid QPY circuit offset")
+        for start, end in zip(offsets, [*offsets[1:], len(data)], strict=True):
+            if not start < end <= len(data):
+                raise ValueError("Invalid QPY circuit offsets")
+            circuit = _Cursor(data[start:end])
+            reader.circuit(circuit, start)
+            if circuit.remaining:
+                raise ValueError("Unexpected data after QPY circuit")
+    else:
+        for _ in range(count):
+            reader.circuit(cursor, 0)
+        if cursor.remaining:
+            raise ValueError("Unexpected data after QPY circuits")
+    return reader
+
+
+def native_qpy_readable_payload(
+    data: bytes, *, reverse_complex: bool
+) -> tuple[bytes | None, dict[str, bytes]]:
+    """Repair native reader hazards without changing archive offsets."""
+    ranges: list[tuple[int, int]] = []
+    offsets: list[int] = []
+
+    def visit_argument(start: int, size: int) -> None:
+        ranges.append((start, size))
+
+    def visit_expression(payload: bytes, start: int, version: int) -> None:
+        visit_complex_replay_operands(
+            payload, version, lambda offset: offsets.append(start + offset)
+        )
+
+    try:
+        reader = _read_programs(
+            data,
+            visit_circuit_argument=visit_argument,
+            visit_expression=visit_expression if reverse_complex else None,
+        )
+    except (OverflowError, RecursionError, StructError, ValueError) as exc:
+        if ranges:
+            raise ValueError(
+                "Cannot safely recover direct QPY circuit arguments"
+            ) from exc
+        if offsets:
+            raise ValueError(
+                "Cannot safely repair complex QPY replay operands"
+            ) from exc
+        return None, {}
+    if not ranges and not offsets:
+        return data, {}
+
+    patched = bytearray(data)
+    for offset in offsets:
+        patched[offset : offset + 16] = (
+            data[offset + 8 : offset + 16] + data[offset : offset + 8]
+        )
+    if not ranges:
+        return bytes(patched), {}
+
+    header = list(_FILE.unpack_from(data))
+    header[5] = 1
+    prefix = _FILE.pack(*header)
+    if reader.version >= 16:
+        prefix += _U64.pack(_FILE.size + _U64.size)
+    nonce = uuid4().hex.encode("ascii")
+    while nonce in data:
+        nonce = uuid4().hex.encode("ascii")
+    detached: dict[str, bytes] = {}
+    for start, size in ranges:
+        beginning = start + _TYPED_DATA.size
+        end = beginning + size
+        key = nonce + str(len(detached)).encode("ascii")
+        if len(key) > size:
+            raise ValueError("QPY circuit argument is too short for safe recovery")
+        marker = key.ljust(size, b".")
+        detached[marker.decode("ascii")] = prefix + data[beginning:end]
+        patched[start : start + 1] = b"s"
+        patched[beginning:end] = marker
+    return bytes(patched), detached
+
+
 def controlled_gate_readable_payload(
     data: bytes, *, historical_conditions: bool = False, single_qubit_only: bool = False
 ) -> tuple[bytes, GateLabels] | None:
     """Temporarily retag supported gates without changing byte offsets."""
     try:
-        cursor = _Cursor(data)
-        magic, version, _, _, _, count, _, kind = cursor.unpack(_FILE)
-        if magic != b"QISKIT" or not 13 <= version <= 18 or kind != b"q" or not count:
-            return None
-        reader = _Reader(version, single_qubit_only=single_qubit_only)
-        if version >= 16:
-            offsets = [cursor.unpack(_U64)[0] for _ in range(count)]
-            if offsets[0] != cursor.offset:
-                return None
-            for start, end in zip(offsets, [*offsets[1:], len(data)], strict=True):
-                if not start < end <= len(data):
-                    return None
-                circuit = _Cursor(data[start:end])
-                reader.circuit(circuit, start)
-                if circuit.remaining:
-                    return None
-        else:
-            for _ in range(count):
-                reader.circuit(cursor, 0)
-            if cursor.remaining:
-                return None
+        reader = _read_programs(data, single_qubit_only=single_qubit_only)
         if historical_conditions and not reader.has_native_condition:
             return None
         if not reader.patches or reader.unsafe_direct_condition:

@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 from collections import Counter
+from decimal import Decimal
 from fractions import Fraction
 from math import ceil, fsum, gcd, lcm, pi, prod
 from numbers import Integral
+from sys import maxsize
 from typing import Any, Dict, Mapping, Sequence
 
 import numpy as np
@@ -42,6 +44,7 @@ _NON_TERMINAL_MEASUREMENT_ERROR = (
 
 
 _InstructionParts = tuple[Any, tuple[Any, ...], tuple[Any, ...]]
+_FitScale = float | Fraction
 
 
 def _drop_inactive_control_flow(circuit: Any) -> Any:
@@ -154,27 +157,33 @@ def _split_terminal_suffix(
     return leading, unitary, terminal
 
 
-def _finite_scale_or_none(scale: Any) -> float | int | None:
+def _finite_scale_or_none(scale: Any) -> _FitScale | Decimal | None:
     """Convert an unmasked real scale, excluding Booleans."""
     if (
         isinstance(scale, np.ndarray)
         and scale.ndim == 0
-        and scale.dtype.kind in "biuO"
+        and scale.dtype.kind in "biufO"
         and not np.ma.is_masked(scale)
     ):
         scale = scale.item()
     if isinstance(scale, (bool, np.bool_)):
         return None
     value = finite_float_or_none(scale)
-    if value is not None and isinstance(scale, Integral):
+    if value is None:
+        return None
+    if isinstance(scale, Integral):
         return int(scale)
+    if isinstance(scale, (Decimal, Fraction)):
+        return scale
+    if isinstance(scale, np.longdouble):
+        return Fraction(*scale.as_integer_ratio())
     return value
 
 
-def _validated_scale(scale: Any) -> float | int:
-    """Validate a finite real scale >= 1 while preserving integers."""
+def _validated_scale(scale: Any) -> _FitScale | Decimal:
+    """Validate a finite real scale >= 1 before narrowing its precision."""
     scale_f = _finite_scale_or_none(scale)
-    if scale_f is None or scale_f < 1.0:
+    if scale_f is None or scale_f < 1:
         raise ValueError("scale must be a finite real value >= 1.0")
     return scale_f
 
@@ -205,8 +214,8 @@ def realized_fold_factor(scale: float) -> int:
 
 
 def _near_interpolation_weights(
-    repeats: Mapping[float, int], extra_scales: int
-) -> dict[float, Fraction]:
+    repeats: Mapping[_FitScale, int], extra_scales: int
+) -> dict[_FitScale, Fraction]:
     """Per-observation weights with at most two scales beyond interpolation."""
     nodes = {factor: Fraction(factor) for factor in repeats}
     barycentric = {
@@ -339,7 +348,7 @@ def _centered_intercept_weights(
     ]
 
 
-def _intercept_weights(factors: Sequence[float], degree: int) -> list[Fraction]:
+def _intercept_weights(factors: Sequence[_FitScale], degree: int) -> list[Fraction]:
     """Weights mapping measured values to the fitted polynomial at zero."""
     if degree == 0:
         return [Fraction(1, len(factors))] * len(factors)
@@ -455,7 +464,7 @@ def _inverse_fold_segment(
         return circuit.inverse()
 
     from qiskit.circuit import ForLoopOp, Gate
-    from qiskit.circuit.library import CXGate, RXGate, SwapGate, XGate
+    from qiskit.circuit.library import CXGate, SwapGate, XGate
 
     data = [instruction_parts(entry) for entry in circuit.data]
     named_sources: dict[int, Gate] = {}
@@ -501,10 +510,10 @@ def _inverse_fold_segment(
                 inverse_operation = operation
             else:
                 inverse_operation = native.inverse()
-                if native.base_class is RXGate:
-                    inverse_operation.label = (
-                        operation.label if operation.label is not None else native.label
-                    )
+                label = operation.label if operation.label is not None else native.label
+                if label is not None and isinstance(inverse_operation, Gate):
+                    inverse_operation = inverse_operation.to_mutable()
+                    inverse_operation.label = label
         else:
             inverse_operation = operation.inverse()
         inverse.append(inverse_operation, qubits, clbits)
@@ -537,7 +546,8 @@ def fold_global(circuit: Any, scale: float) -> Any:
 
     Raises:
         ValueError: If ``scale`` is invalid, a measurement is not terminal,
-            or a factor above 1 has no quantum operation or idle time to fold.
+            a factor above 1 has no quantum operation or idle time to fold,
+            or the output instruction count exceeds Python's sequence limit.
         CircuitError: If the part to fold cannot be inverted (a reset after
             other operations on its qubit, say).
     """
@@ -557,6 +567,15 @@ def _fold_global(circuit: Any, scale: float, *, target: Any = None) -> Any:
         raise ValueError("Global folding found no foldable quantum operations.")
     inv = _inverse_fold_segment(base, target)
     if callable(copy_empty_like):
+        pairs = (k - 1) // 2
+        output_size = (
+            (pairs + 1) * len(base.data)
+            + pairs * len(inv.data)
+            + len(leading_preparation)
+            + len(terminal_suffix)
+        )
+        if output_size > maxsize:
+            raise ValueError("Folded circuit instruction count exceeds Python's limit.")
         # Build on one set of classical declarations. Composing circuit
         # copies would try to declare the same standalone variable again.
         # The copy has U's global phase; each U† U pair adds zero phase.
@@ -921,11 +940,11 @@ def _pooled_scale_counts(samples: Sequence[Dict[str, int]]) -> Mapping[str, int]
 
 
 def _extrapolated_parity_masses(
-    factors: Sequence[float],
+    factors: Sequence[_FitScale],
     counts_per_factor: Sequence[Dict[str, int]],
     degree: int,
     clbits: Sequence[int] | None,
-) -> tuple[float, float]:
+) -> tuple[Fraction, Fraction]:
     odd_rates = []
     for counts in counts_per_factor:
         even, odd = _parity_counts(counts, validate=True, clbits=clbits)
@@ -942,7 +961,7 @@ def _extrapolated_parity_masses(
             (weight * rate for weight, rate in zip(weights, odd_rates)), Fraction()
         )
     odd_mass = max(Fraction(0), min(Fraction(1), odd_mass))
-    return float(1 - odd_mass), float(odd_mass)
+    return 1 - odd_mass, odd_mass
 
 
 def zne_extrapolate_counts(
@@ -990,14 +1009,14 @@ def zne_extrapolate_counts(
     if len(factors) < degree + 1:
         raise ValueError("not enough points for requested polynomial degree")
 
-    scales: list[float] = []
-    for factor in factors:
-        scale = _finite_scale_or_none(factor)
+    scales: list[_FitScale] = []
+    for requested_factor in factors:
+        scale = _finite_scale_or_none(requested_factor)
         if scale is None:
             raise ValueError("factors must be finite real numbers")
-        if scale < 1.0:
+        if scale < 1:
             raise ValueError("factors must be >= 1.0")
-        scales.append(scale)
+        scales.append(Fraction(scale) if isinstance(scale, Decimal) else scale)
     if degree > 0 and len(set(scales)) < degree + 1:
         raise ValueError("factors must contain at least degree + 1 distinct values")
 
@@ -1007,7 +1026,7 @@ def zne_extrapolate_counts(
 
     # Build a pseudo distribution from the least-noisy (factor closest to 1) counts,
     # then adjust its parity masses to their fitted values.
-    samples_by_scale: dict[float, list[Dict[str, int]]] = {}
+    samples_by_scale: dict[_FitScale, list[Dict[str, int]]] = {}
     for factor, counts in zip(scales, counts_per_factor):
         samples_by_scale.setdefault(factor, []).append(counts)
     ordered_scales = sorted(samples_by_scale)
@@ -1032,7 +1051,7 @@ def zne_extrapolate_counts(
                     break
         mass = sum(weights.values())
         for key, count in weights.items():
-            probs[key] = target * (count / mass)
+            probs[key] = float(target * Fraction(count, mass))
 
     # renormalize against roundoff and degenerate polynomial outputs.
     s = fsum(probs.values()) or 1.0

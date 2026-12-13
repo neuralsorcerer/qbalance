@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 
 from qbalance import cli
+from qbalance.errors import QBalanceError
 from qbalance.execution import ensemble
 from qbalance.mitigation import zne
 from qbalance.objectives import default_objective
@@ -197,7 +198,7 @@ def test_remaining_branch_coverage(monkeypatch, tmp_path):
     )
     assert met["estimated_error"] is None
 
-    # cli branches: overwrite existing output (shutil.rmtree), qiskit import failure branch, and __main__ invocation
+    # A missing QPY writer must leave the previous compile output intact.
     rec = types.SimpleNamespace(name="c0", artifact="c0.qpy")
     ds = types.SimpleNamespace(
         root=tmp_path, records=[rec], load_circuits=lambda: [_Circ()]
@@ -218,6 +219,8 @@ def test_remaining_branch_coverage(monkeypatch, tmp_path):
 
     out = tmp_path / "compiled_existing"
     out.mkdir()
+    previous_meta = out / "meta.json"
+    previous_meta.write_text("{}", encoding="utf-8")
 
     orig_import = builtins.__import__
 
@@ -228,19 +231,22 @@ def test_remaining_branch_coverage(monkeypatch, tmp_path):
         return orig_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", _fake_import)
-    cli.compile_cmd(
-        tmp_path,
-        "b",
-        out,
-        optimization_level=1,
-        routing_method="sabre",
-        layout_method=None,
-        pauli_twirling=False,
-        num_twirls=1,
-        dynamical_decoupling=False,
-        measurement_twirling=False,
-        overwrite=True,
-    )
+    with pytest.raises(QBalanceError, match="Qiskit QPY is required"):
+        cli.compile_cmd(
+            tmp_path,
+            "b",
+            out,
+            optimization_level=1,
+            routing_method="sabre",
+            layout_method=None,
+            pauli_twirling=False,
+            num_twirls=1,
+            dynamical_decoupling=False,
+            measurement_twirling=False,
+            overwrite=True,
+        )
+    assert list(out.iterdir()) == [previous_meta]
+    assert previous_meta.read_text(encoding="utf-8") == "{}"
 
     monkeypatch.setattr(builtins, "__import__", orig_import)
     monkeypatch.setattr(cli.Workload, "from_path", original_from_path)

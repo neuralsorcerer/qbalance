@@ -81,9 +81,8 @@ class _Record:
         )
 
 
-def _normalize_pauli_time(
-    data: bytes, version: int, normalize_parameter: Callable[[bytes, bytes], bytes]
-) -> bytes:
+def pauli_time_field(data: bytes, version: int) -> tuple[bytes, int, int]:
+    """Return the binary type tag and bounds of a Pauli evolution time."""
     if len(data) < _PAULI_EVOLUTION.size:
         raise ValueError("Truncated QPY Pauli evolution definition")
     count, standalone, time_tag, time_size, synthesis_size = (
@@ -106,11 +105,24 @@ def _normalize_pauli_time(
     ):
         raise ValueError("Invalid QPY Pauli evolution definition")
 
+    return time_tag, time_start, synthesis_start
+
+
+def _normalize_pauli_time(
+    data: bytes, version: int, normalize_parameter: Callable[[bytes, bytes], bytes]
+) -> bytes:
+    time_tag, time_start, synthesis_start = pauli_time_field(data, version)
+    count, standalone, _, _, synthesis_size = _PAULI_EVOLUTION.unpack_from(data)
     time = normalize_parameter(time_tag, data[time_start:synthesis_start])
     header = _PAULI_EVOLUTION.pack(
         count, standalone, time_tag, len(time), synthesis_size
     )
-    return header + data[operators_start:time_start] + time + data[synthesis_start:]
+    return (
+        header
+        + data[_PAULI_EVOLUTION.size : time_start]
+        + time
+        + data[synthesis_start:]
+    )
 
 
 def normalize_registry(

@@ -538,6 +538,12 @@ def compile_cmd(
     # --overwrite replaces a previous output directory only: never a file,
     # and never a directory holding the dataset being compiled.
     replaces_existing = _check_output_dir(out, overwrite, source=dataset_dir)
+    try:
+        from qiskit import qpy
+    except ImportError as exc:
+        raise QBalanceError(
+            "Qiskit QPY is required to write compiled circuits"
+        ) from exc
     ds = load_dataset(dataset_dir)
     if replaces_existing:
         _check_dataset_overwrite(ds, out)
@@ -552,10 +558,6 @@ def compile_cmd(
         # makes impossible to infer from the names alone.
         "artifacts": {},
     }
-    try:
-        from qiskit import qpy
-    except Exception:
-        qpy = None
     # Artifact names are unique, but their stems need not be ("bell.qpy" and
     # "bell.qasm"), and case-insensitive filesystems merge "Bell" and "bell".
     used_outputs: set[str] = set()
@@ -583,13 +585,12 @@ def compile_cmd(
                     f"{reason}"
                 ) from e
             meta["circuits"][rec.name] = m
-            if qpy is not None:
-                output_name, handle = _open_compiled_artifact(
-                    compiled_dir, Path(rec.artifact).stem, used_outputs
-                )
-                with handle:
-                    dump_qpy(qpy, instances, handle)
-                meta["artifacts"][rec.name] = f"compiled/{output_name}"
+            output_name, handle = _open_compiled_artifact(
+                compiled_dir, Path(rec.artifact).stem, used_outputs
+            )
+            with handle:
+                dump_qpy(qpy, instances, handle)
+            meta["artifacts"][rec.name] = f"compiled/{output_name}"
         (staging / "meta.json").write_text(
             json.dumps(strict_json_value(meta), indent=2, allow_nan=False),
             encoding="utf-8",
