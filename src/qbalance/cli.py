@@ -9,6 +9,7 @@ from __future__ import annotations
 import errno
 import json
 import sys
+from functools import partial
 from os.path import realpath
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional
@@ -24,7 +25,9 @@ from qbalance.builtin_data import _make_tiny
 from qbalance.cache import cache_dir
 from qbalance.dataset import (
     CircuitDataset,
+    _artifact_name_key,
     _build_unique_artifact,
+    _is_portable_artifact_name,
     _sanitize_artifact_stem,
     _save_dataset,
     check_dataset_output_directory,
@@ -153,14 +156,15 @@ def _cache_path_overlaps_output(
 def _open_compiled_artifact(
     directory: Path, stem: str, used_outputs: set[str]
 ) -> tuple[str, BinaryIO]:
-    """Create a unique artifact, shortening a stem if the filesystem needs it."""
+    """Create a portable, unique artifact, shortening the stem when needed."""
+    if not _is_portable_artifact_name(f"{stem}.qpy"):
+        stem = _sanitize_artifact_stem(stem, fallback="circuit")
     while True:
         name = _build_unique_artifact(stem, used_outputs)
         try:
             handle = (directory / name).open("xb")
         except FileExistsError:
-            # The filesystem can also equate names through Unicode normalization.
-            used_outputs.add(name.casefold())
+            used_outputs.add(_artifact_name_key(name))
             continue
         except OSError as exc:
             winerror = getattr(exc, "winerror", None)
@@ -182,7 +186,7 @@ def _open_compiled_artifact(
                 raise
             stem = shortened
             continue
-        used_outputs.add(name.casefold())
+        used_outputs.add(_artifact_name_key(name))
         return name, handle
 
 
@@ -381,7 +385,7 @@ def matrix_cmd(
         False, "--profile", help="Record pass-level transpiler profiles"
     ),
     seed: int = typer.Option(
-        0, "--seed", help="Simulator seed; twirl instance i runs with seed + i"
+        0, "--seed", help="Base seed for reproducible simulator streams"
     ),
 ):
     """Evaluate every circuit under a fixed strategy list on each backend.
@@ -558,13 +562,15 @@ def compile_cmd(
         # makes impossible to infer from the names alone.
         "artifacts": {},
     }
-    # Artifact names are unique, but their stems need not be ("bell.qpy" and
-    # "bell.qasm"), and case-insensitive filesystems merge "Bell" and "bell".
+    # Artifacts can share a stem across formats, case, or Unicode spellings.
     used_outputs: set[str] = set()
     # Written beside --out and swapped in at the end, so a circuit that fails
     # to compile leaves a previous output intact rather than deleted.
     with replacing_directory(
-        out, overwrite=overwrite, require_directory=True
+        out,
+        overwrite=overwrite,
+        require_directory=True,
+        check_destination=partial(_check_dataset_overwrite, ds) if overwrite else None,
     ) as staging:
         compiled_dir = staging / "compiled"
         compiled_dir.mkdir()

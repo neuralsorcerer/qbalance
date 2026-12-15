@@ -85,7 +85,7 @@ Options:
 - `--strategies PATH`: strategy JSON file. Repeated entries in an explicit strategy list get separate trials in order. When reusing a saved result file, each distinct strategy gets one trial per circuit and backend. If omitted, the matrix runs five built-in strategies: optimization level 1 with SABRE routing, and at optimization level 2 with SABRE routing the noise-aware layout, Pauli twirling (8 instances), dynamical decoupling (`XY4`), and measurement twirling (8 instances).
 - `--execute`: execute compiled circuits and include counts/shot data.
 - `--shots INTEGER`: execution shots; must be a positive integer.
-- `--seed INTEGER`: non-negative simulator seed; twirl instance `i` runs with `seed + i`.
+- `--seed INTEGER`: non-negative base seed for reproducible simulator streams across twirl instances and mitigation runs.
 - `--profile`: record pass-level transpiler profiling where supported.
 
 ## `report`
@@ -142,6 +142,6 @@ Options:
 - `--meas-twirl`: twirl the terminal measurements.
 - `--overwrite`: replace a previous output directory.
 
-The command writes compiled QPY artifacts when Qiskit QPY support is available and always writes `meta.json` with compile metrics per record and, under `artifacts`, the compiled file each record was written to. With `--pauli-twirling` or `--meas-twirl`, each artifact holds all `--num-twirls` instances, and `meta.json` records one entry of `measurement_flip_maps` per instance, in the same order. Each compiled artifact is named after its source artifact's stem (`bell.qpy` -> `compiled/bell.qpy`). Stems that collide, including case-only differences, get a `_N` suffix. Names that exceed the filesystem limit are shortened. `--overwrite` replaces a previous output directory after all circuits compile. The command refuses to replace a directory that holds the source dataset or a linked source artifact.
+The command writes compiled QPY artifacts when Qiskit QPY support is available and always writes `meta.json` with compile metrics per record and, under `artifacts`, the compiled file each record was written to. With `--pauli-twirling` or `--meas-twirl`, each artifact holds all `--num-twirls` instances, and `meta.json` records one entry of `measurement_flip_maps` per instance, in the same order. Each compiled artifact is named after its source artifact's stem (`bell.qpy` -> `compiled/bell.qpy`). Stems that collide through case or Unicode normalization get a `_N` suffix. Filesystem-incompatible names are sanitized, and names that exceed the filesystem limit are shortened. `--overwrite` replaces a previous output directory after all circuits compile. The command refuses to replace a directory that holds the source dataset or a linked source artifact.
 
 Use `qbalance.load_qpy_circuits(path)` to load the list of compiled circuits and restore any unbound `Delay` parameters. Qiskit's `qpy.load` can read concrete physical delays as native duration expressions. For direct use with `qpy.load`, bind any delay parameters before compiling. [Artifact details](artifacts.md#qpy-circuit-artifacts)

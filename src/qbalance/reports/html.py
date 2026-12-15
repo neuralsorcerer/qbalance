@@ -95,10 +95,10 @@ code { background: #f3f3f3; padding: 1px 4px; border-radius: 4px; }
 {% for r in b.rows %}
 <tr>
 <td><code>{{ r.strategy }}</code></td>
-<td>{{ "%.4g"|format(r.depth) }}</td>
-<td>{{ "%.4g"|format(r.twoq) }}</td>
-<td>{{ "%.4g"|format(r.err) }}</td>
-<td>{{ "%.4g"|format(r.compile) }}</td>
+<td>{{ r.depth }}</td>
+<td>{{ r.twoq }}</td>
+<td>{{ r.err }}</td>
+<td>{{ r.compile }}</td>
 <td>{{ r.failed }}</td>
 </tr>
 {% endfor %}

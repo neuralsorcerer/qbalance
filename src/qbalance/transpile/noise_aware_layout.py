@@ -257,10 +257,21 @@ def _uses_canonical_u_registration(
 
 
 def _matched_target_gate_error(
-    target: Any, instruction: Any, qubits: tuple[int, ...], names: list[str] | None
+    target: Any,
+    instruction: Any,
+    qubits: tuple[int, ...],
+    names: list[str] | None,
+    *,
+    use_emitted_names: bool,
 ) -> Optional[float]:
     """Resolve calibration by operation, parameters and ordered physical qubits."""
     native = getattr(instruction, "name", "")
+    if (
+        use_emitted_names
+        and callable(getattr(target, "instruction_supported", None))
+        and _gate_registration_supported(target, native, instruction, qubits)
+    ):
+        return _target_instruction_error(target, native, qubits)
     if names and _uses_canonical_u_registration(target, instruction, qubits):
         return _target_instruction_error(target, native, qubits)
     if (
@@ -342,7 +353,9 @@ def _coerce_error_rate(value: Any) -> Optional[float]:
     return float(np.clip(rate, 0.0, 1.0))
 
 
-def estimate_circuit_error(backend: Any, circuit: Any) -> float:
+def estimate_circuit_error(
+    backend: Any, circuit: Any, *, use_emitted_names: bool | None = None
+) -> float:
     """Return the probability that at least one instruction of ``circuit`` fails.
 
     That is ``1 - prod(1 - e_i)`` over the instructions one shot executes,
@@ -359,18 +372,23 @@ def estimate_circuit_error(backend: Any, circuit: Any) -> float:
     Args:
         backend: Backend whose calibration data prices the instructions.
         circuit: Circuit compiled for ``backend``.
+        use_emitted_names: Prefer the registration emitted by the compiler.
+            The default enables this for circuits that carry a transpile layout.
 
     Returns:
         The estimate, in ``[0, 1]``; 1.0 when the circuit cannot be read.
     """
     try:
         target = _backend_target(backend)
+        if use_emitted_names is None:
+            use_emitted_names = getattr(circuit, "layout", None) is not None
         log_survival = _log_survival(
             backend,
             target,
             circuit,
             lambda qubit: bit_index(circuit, qubit),
             _registered_gate_names(target),
+            use_emitted_names=use_emitted_names,
         )
     except Exception:
         return 1.0
@@ -395,6 +413,8 @@ def _log_survival(
     circuit: Any,
     physical: Callable[[Any], int],
     registered_names: dict[str, list[str]],
+    *,
+    use_emitted_names: bool,
 ) -> float:
     """Log probability that no instruction fails (``sum(log1p(-e_i))``).
 
@@ -417,6 +437,7 @@ def _log_survival(
                 block,
                 lambda block_bit: outer[bit_index(block, block_bit)],
                 registered_names,
+                use_emitted_names=use_emitted_names,
             )
 
         nested = control_flow_cost(
@@ -434,7 +455,11 @@ def _log_survival(
             total_log_survival += _instruction_log_survival(e)
         elif qargs:
             e = _matched_target_gate_error(
-                target, inst, outer, registered_names.get(name)
+                target,
+                inst,
+                outer,
+                registered_names.get(name),
+                use_emitted_names=use_emitted_names,
             )
             if e is None:
                 e = _legacy_gate_error(backend, name, outer)
@@ -856,6 +881,7 @@ def _local_alias_eligibility(
     named_only: bool,
     realize_fixed_x: bool = False,
     allow_canonical_rx: bool = False,
+    include_sparse_native: bool = False,
 ) -> dict[int, np.ndarray]:
     """Find suitable wires for local aliases and verified named pulses."""
     registrations = _registered_gate_names(target)
@@ -871,6 +897,8 @@ def _local_alias_eligibility(
         if name != intrinsic
     }
     intrinsic = {} if named_only else aliases
+    if include_sparse_native:
+        intrinsic = registrations
     canonical_for_x = False
     if realize_fixed_x and allow_canonical_rx and "rx" in registrations.get("rx", []):
         from qbalance.transpile._target_rx import (
@@ -944,6 +972,7 @@ def sparse_alias_initial_layout(
     *,
     realize_fixed_x: bool = False,
     allow_canonical_rx: bool = False,
+    include_sparse_native: bool = False,
 ) -> Any:
     """Find distinct physical wires for local gates, measurements, and resets."""
     target = _backend_target(backend)
@@ -957,6 +986,7 @@ def sparse_alias_initial_layout(
         named_only=False,
         realize_fixed_x=realize_fixed_x,
         allow_canonical_rx=allow_canonical_rx,
+        include_sparse_native=include_sparse_native,
     )
     eligible = _qubit_eligibility(target, circuit, size, aliases=aliases)
     if not eligible:
@@ -999,8 +1029,8 @@ def _sparse_layout(
     return Layout(layout)
 
 
-def _ordered_alias_requirements(
-    target: Any, circuit: Any
+def _ordered_gate_requirements(
+    target: Any, circuit: Any, *, include_sparse_native: bool
 ) -> tuple[dict[tuple[int, ...], set[frozenset[str]]], dict[tuple[int, int], set[str]]]:
     """Match each two-qubit operation to its eligible registration names."""
     from qiskit.circuit import Gate
@@ -1017,17 +1047,18 @@ def _ordered_alias_requirements(
         for intrinsic, names in registrations.items()
         if any(name != intrinsic for name in names)
     }
-    if not aliases:
+    intrinsic = registrations if include_sparse_native else aliases
+    if not intrinsic:
         return {}, {}
     named = {
         name
-        for intrinsic, names in aliases.items()
+        for gate_name, names in aliases.items()
         for name in names
-        if name != intrinsic and None not in target[name]
+        if name != gate_name and None not in target[name]
     }
     required: dict[tuple[int, ...], set[frozenset[str]]] = {}
     for operation, pair in _logical_operations(
-        circuit, lambda bit: bit_index(circuit, bit), aliases.keys() | named
+        circuit, lambda bit: bit_index(circuit, bit), intrinsic.keys() | named
     ):
         if len(pair) != 2 or not isinstance(operation, Gate):
             continue
@@ -1047,12 +1078,14 @@ def _ordered_alias_requirements(
                 canonical.add("cx")
             candidates = frozenset(
                 name
-                for name in aliases.get(native, ())
+                for name in intrinsic.get(native, ())
                 if (name in canonical or target_alias_name_is_safe(name, operation))
                 and _gate_registration_supported(target, name, operation, None)
             )
-            if candidates <= canonical or any(
-                None in target[name] for name in candidates
+            if (
+                not candidates
+                or (not include_sparse_native and candidates <= canonical)
+                or any(None in target[name] for name in candidates)
             ):
                 continue
         required.setdefault(pair, set()).add(candidates)
@@ -1065,15 +1098,21 @@ def _ordered_alias_requirements(
     return required, edges
 
 
-def _sparse_ordered_alias_layouts(
-    backend: Any, circuit: Any, *, allow_canonical_rx: bool
+def _sparse_ordered_layouts(
+    backend: Any,
+    circuit: Any,
+    *,
+    allow_canonical_rx: bool,
+    include_sparse_native: bool,
 ) -> Iterator[Any]:
     """Match ordered calibrated edges, then place the unconstrained wires."""
     target = _backend_target(backend)
     size = getattr(target, "num_qubits", None)
     if size is None or circuit.num_qubits > size:
         return
-    required, edges = _ordered_alias_requirements(target, circuit)
+    required, edges = _ordered_gate_requirements(
+        target, circuit, include_sparse_native=include_sparse_native
+    )
     if not required:
         return
 
@@ -1087,6 +1126,7 @@ def _sparse_ordered_alias_layouts(
         named_only=False,
         realize_fixed_x=True,
         allow_canonical_rx=allow_canonical_rx,
+        include_sparse_native=include_sparse_native,
     )
     eligible = _qubit_eligibility(target, circuit, size, aliases=aliases)
 

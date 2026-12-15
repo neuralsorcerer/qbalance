@@ -364,6 +364,35 @@ def test_aer_batch_retry_preserves_shots_and_seeded_readout(memory):
     assert backend.options.enable_truncation is True
 
 
+def test_aer_derived_seeds_do_not_reuse_the_previous_shot_stream():
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.h(0)
+    circuit.measure(0, 0)
+    with circuit.if_test((circuit.clbits[0], 1)):
+        circuit.x(1)
+    circuit.measure(1, 1)
+
+    backend = aer.AerSimulator(max_parallel_threads=1)
+
+    def memory(seed):
+        result = backend.run(
+            circuit, shots=128, memory=True, seed_simulator=seed
+        ).result()
+        assert not result.results[0].metadata["measure_sampling"]
+        return result.get_memory()
+
+    first = runner._offset_simulator_seed(91, 0)
+    second = runner._offset_simulator_seed(91, 1)
+    assert first == 91
+    first_memory, second_memory = memory(first), memory(second)
+    # Adjacent seeds can replay the same measurements shifted by one shot.
+    assert first_memory[1:] != second_memory[:-1]
+    assert second_memory == memory(second)
+
+
 @pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
 def test_run_counts_rejects_circuit_with_only_unreachable_measurements(jump):
     from qiskit import QuantumCircuit
@@ -393,6 +422,33 @@ def test_run_counts_recovers_loose_classical_slots():
     counts = runner.run_counts(BasicSimulator(), circuit, shots=50, seed_simulator=1)
     assert set(counts) == {"00", "01"}
     assert sum(counts.values()) == 50
+
+
+@pytest.mark.parametrize(
+    ("reorder", "expected"), [(False, {"01": 7}), (True, {"001": 7})]
+)
+def test_run_counts_merges_binary_result_aliases_before_register_formatting(
+    reorder, expected
+):
+    from qiskit import ClassicalRegister, QuantumCircuit
+    from qiskit.circuit import Clbit
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    class BinaryResultBackend(BasicSimulator):
+        def run(self, run_input, **options):
+            result = super().run(run_input, **options).result()
+            result.results[0].data.counts = {"0b1": 2, "0b001": 5}
+            return types.SimpleNamespace(result=lambda: result)
+
+    readout = ClassicalRegister(2, "readout")
+    circuit = QuantumCircuit(1)
+    if reorder:
+        circuit.add_bits([readout[1], Clbit(), readout[0]])
+    circuit.add_register(readout)
+    circuit.x(0)
+    circuit.measure(0, 0)
+
+    assert runner.run_counts(BinaryResultBackend(), circuit, shots=7) == expected
 
 
 @pytest.mark.parametrize("batch_auxiliary_experiment", [False, True])
@@ -1058,4 +1114,6 @@ def test_zne_folded_runs_use_separate_seeds(monkeypatch, factors, realized, exec
     assert [factor for factor, _ in seeds] == [
         factor for factor in executed for _ in instances
     ]
-    assert [seed for _, seed in seeds] == list(range(10, 10 + len(seeds)))
+    assert [seed for _, seed in seeds] == [
+        runner._offset_simulator_seed(10, index) for index in range(len(seeds))
+    ]

@@ -90,7 +90,7 @@ def schedule_requires_repair(
 
 
 class RepairScheduledOverlaps(AnalysisPass):
-    """Propagate shifted start times to successors that now overlap."""
+    """Align start times and propagate shifts through dependent operations."""
 
     def __init__(self, target: Any) -> None:
         super().__init__()
@@ -110,13 +110,12 @@ class RepairScheduledOverlaps(AnalysisPass):
             earliest = _earliest_start(
                 operation, node.qargs, node.cargs, available, clbit_latency
             )
-            start = starts[node]
-            if start < earliest:
-                alignment = _alignment(
-                    operation, self._pulse_alignment, self._acquire_alignment
-                )
-                start = earliest + (-earliest % alignment)
-                starts[node] = start
+            start = max(starts[node], earliest)
+            alignment = _alignment(
+                operation, self._pulse_alignment, self._acquire_alignment
+            )
+            start += -start % alignment
+            starts[node] = start
 
             qubits = [dag.find_bit(bit).index for bit in node.qargs]
             end = start + _duration_in_ticks(operation, qubits, self._durations)

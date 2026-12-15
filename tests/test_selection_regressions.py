@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from qiskit import QuantumCircuit
+from qiskit.circuit import Gate
 from qiskit.circuit.classical import expr
 
 from qbalance.diagnostics.distribution import cvm_1d, emd_1d, ks_1d, weighted_cdf
@@ -24,6 +25,7 @@ from qbalance.transpile.noise_aware_layout import (
     _logical_interactions,
     estimate_circuit_error,
 )
+from qbalance.utils import instruction_parts, is_terminal_measurement
 
 
 @pytest.mark.parametrize("branches", ["if_else", "nested_if", "switch", "default"])
@@ -109,6 +111,217 @@ def test_indexed_classical_stores_only_synchronize_the_bits_they_use(operand):
     assert extract_circuit_metrics(circuit)["depth"] == 4
 
 
+@pytest.mark.parametrize("name", ["barrier", "delay"])
+def test_custom_gate_named_like_a_scheduling_directive_retains_its_cost(name):
+    definition = QuantumCircuit(2)
+    definition.cx(0, 1)
+    gate = Gate(name, 2, [])
+    gate.definition = definition
+
+    circuit = QuantumCircuit(2, 1)
+    circuit.measure(0, 0)
+    circuit.delay(4, 0)
+    circuit.barrier(0, 1)
+    scheduled_readout = list(map(instruction_parts, circuit.data))
+    assert is_terminal_measurement(scheduled_readout, 0)
+
+    circuit.append(gate, [0, 1])
+    metrics = extract_circuit_metrics(circuit)
+    assert metrics["depth"] == metrics["size"] == 2
+    assert metrics["two_qubit_ops"] == 1
+    assert not is_terminal_measurement(list(map(instruction_parts, circuit.data)), 0)
+
+
+@pytest.mark.parametrize(
+    "name", ["for_loop", "break_loop", "continue_loop", "switch_case"]
+)
+def test_custom_gate_named_like_control_flow_does_not_change_metric_paths(name):
+    definition = QuantumCircuit(2)
+    definition.cx(0, 1)
+    gate = Gate(name, 2, [])
+    gate.definition = definition
+
+    circuit = QuantumCircuit(2, 1)
+    circuit.x(0)
+    circuit.append(gate, [0, 1])
+    circuit.measure(0, 0)
+    reference = circuit.decompose()
+    assert extract_circuit_metrics(circuit) == extract_circuit_metrics(reference)
+
+
+def test_custom_gate_names_do_not_add_measurements_or_t_gates():
+    circuit = QuantumCircuit(1)
+    definition = QuantumCircuit(1)
+    definition.x(0)
+    for name in ("t", "tdg", "measure"):
+        gate = Gate(name, 1, [])
+        gate.definition = definition
+        circuit.append(gate, [0])
+
+    assert extract_circuit_metrics(circuit) == extract_circuit_metrics(
+        circuit.decompose()
+    )
+
+
+def test_renamed_measurement_and_t_gates_keep_their_type_specific_counts():
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import TdgGate, TGate
+
+    circuit = QuantumCircuit(1, 1)
+    for operation, name in ((TGate(), "backend_t"), (TdgGate(), "backend_tdg")):
+        gate = operation.to_mutable()
+        gate.name = name
+        circuit.append(gate, [0])
+    measure = Measure().to_mutable()
+    measure.name = "backend_readout"
+    circuit.append(measure, [0], [0])
+
+    reference = QuantumCircuit(1, 1)
+    reference.t(0)
+    reference.tdg(0)
+    reference.measure(0, 0)
+    assert extract_circuit_metrics(circuit) == extract_circuit_metrics(reference)
+
+
+@pytest.mark.parametrize("iterations", [3, 2**53 + 1])
+def test_static_loop_depth_allows_layers_to_overlap_between_iterations(iterations):
+    body = QuantumCircuit(2)
+    body.h(0)
+    body.cx(0, 1)
+    body.h(1)
+
+    circuit = QuantumCircuit(2)
+    circuit.for_loop(range(iterations), None, body, [0, 1], [])
+
+    # The final H on qubit 1 shares a layer with the following H on qubit 0.
+    assert extract_circuit_metrics(circuit)["depth"] == 2 * iterations + 1
+    if iterations == 3:
+        expanded = QuantumCircuit(2)
+        for _ in range(iterations):
+            expanded.compose(body, inplace=True)
+        assert extract_circuit_metrics(circuit) == extract_circuit_metrics(expanded)
+
+
+def test_static_loop_depth_matches_expansion_with_classical_feedback():
+    body = QuantumCircuit(2, 1)
+    body.h(0)
+    body.measure(0, 0)
+    with body.if_test((body.clbits[0], 1)):
+        body.x(1)
+
+    loop = QuantumCircuit(3, 2)
+    loop.h(2)
+    expanded = loop.copy()
+    loop.for_loop(range(4), None, body, [2, 0], [1])
+    for _ in range(4):
+        expanded.compose(body, qubits=[2, 0], clbits=[1], inplace=True)
+    loop.h(0)
+    expanded.h(0)
+
+    assert extract_circuit_metrics(loop) == extract_circuit_metrics(expanded)
+
+
+@pytest.mark.parametrize("captured", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+def test_loop_depth_preserves_classical_variable_scope(captured, nested):
+    def build(use_loop):
+        circuit = QuantumCircuit(2, 1)
+        circuit.h(0)
+        circuit.measure(0, 0)
+        readout = circuit.clbits[0]
+        external = circuit.add_var("external", False) if captured else None
+
+        def body(name):
+            if external is None:
+                scratch = circuit.add_var(name, readout)
+            else:
+                scratch = external
+                circuit.store(scratch, readout)
+            with circuit.if_test(scratch):
+                circuit.x(0)
+            with circuit.if_test(scratch):
+                circuit.y(1)
+
+        if use_loop:
+            with circuit.for_loop(range(4)):
+                if nested:
+                    with circuit.if_test(expr.lift(True)):
+                        body("scratch")
+                else:
+                    body("scratch")
+        else:
+            for index in range(4):
+                body(f"scratch_{index}")
+        return circuit
+
+    metrics = extract_circuit_metrics(build(True))
+    assert metrics == extract_circuit_metrics(build(False))
+    assert metrics["depth"] == (10 if captured else 7)
+
+
+@pytest.mark.parametrize("branch", ["if", "else", "switch", "default"])
+def test_literal_branch_depth_preserves_the_selected_block_dependencies(branch):
+    from qiskit.circuit.classical import types
+    from qiskit.circuit.controlflow import CASE_DEFAULT
+
+    selected = QuantumCircuit(2, 1)
+    selected.x(0)
+    selected.y(1)
+    selected.measure(1, 0)
+    skipped = QuantumCircuit(2, 1)
+    skipped.cx(0, 1)
+
+    circuit = QuantumCircuit(3, 2)
+    for _ in range(3):
+        circuit.h(2)
+    expanded = circuit.copy()
+    qubits, clbits = [2, 0], [1]
+    if branch == "if":
+        circuit.if_else(expr.lift(True), selected, skipped, qubits, clbits)
+    elif branch == "else":
+        circuit.if_else(expr.lift(False), skipped, selected, qubits, clbits)
+    else:
+        target = expr.lift(2, types.Uint(2))
+        cases = (
+            [(2, selected), (CASE_DEFAULT, skipped)]
+            if branch == "switch"
+            else [(1, skipped), (CASE_DEFAULT, selected)]
+        )
+        circuit.switch(target, cases, qubits, clbits)
+    expanded.compose(selected, qubits=qubits, clbits=clbits, inplace=True)
+
+    for _ in range(4):
+        circuit.z(0)
+        expanded.z(0)
+    metrics = extract_circuit_metrics(circuit)
+    assert metrics["depth"] == 6
+    assert metrics == extract_circuit_metrics(expanded)
+
+
+@pytest.mark.parametrize(
+    ("iterations", "nesting", "count_type"),
+    [(3, 1, float), (2**53 + 1, 1, int), (10**18, 18, int)],
+)
+def test_static_loop_metrics_preserve_exact_counts(iterations, nesting, count_type):
+    circuit = QuantumCircuit(2, 1)
+    circuit.cx(0, 1)
+    circuit.t(1)
+    circuit.measure(1, 0)
+    for _ in range(nesting):
+        wrapped = QuantumCircuit(2, 1)
+        wrapped.for_loop(range(iterations), None, circuit, [0, 1], [0])
+        circuit = wrapped
+
+    metrics = extract_circuit_metrics(circuit)
+    count = iterations**nesting
+    assert metrics["depth"] == metrics["size"] == 3 * count
+    assert (
+        metrics["two_qubit_ops"] == metrics["measures"] == metrics["t_count"] == count
+    )
+    assert type(metrics["depth"]) is type(metrics["two_qubit_ops"]) is count_type
+    assert type(metrics["width"]) is float
+
+
 def test_finite_distances_can_span_more_than_float_max():
     limit = float(np.finfo(float).max)
     sample = [-limit, limit]
@@ -184,9 +397,20 @@ def test_objective_snapshots_scalar_array_weights(weight, expected):
     assert restored.score({"depth": 3}) == expected
 
 
-def test_pareto_treats_unrepresentable_numeric_metrics_as_missing():
-    items = [("huge", {"depth": 10**400}), ("small", {"depth": 1})]
-    assert pareto_front(items, ["depth"]) == [1]
+@pytest.mark.parametrize("keys", [("depth",), ("depth", "error")])
+def test_pareto_compares_finite_values_beyond_float_range(keys):
+    large = 10**400
+    items = [
+        ("integer", {"depth": large, "error": 1}),
+        ("fraction", {"depth": Fraction(large * 3 - 1, 3), "error": 1}),
+        ("decimal", {"depth": np.asarray(Decimal(large - 1)), "error": 1}),
+        ("infinite", {"depth": float("inf"), "error": 1}),
+        ("missing", {"error": 1}),
+    ]
+    with localcontext() as context:
+        context.traps[FloatOperation] = True
+        assert pareto_front(items, keys) == [2]
+        assert not context.flags[FloatOperation]
 
 
 @pytest.mark.parametrize("keys", [("count",), ("count", "error")])
@@ -238,6 +462,18 @@ def test_pareto_distinguishes_extended_numpy_float_metrics():
         ("lower", {"error": 0.5, "depth": 1}),
     ]
     assert pareto_front(items, ["error", "depth"]) == [2]
+
+
+def test_pareto_compares_finite_extended_numpy_values_beyond_float_range():
+    if np.finfo(np.longdouble).maxexp == np.finfo(float).maxexp:
+        pytest.skip("longdouble has the same exponent range as float")
+    large = np.longdouble("1e400")
+    items = [
+        ("extended", {"error": -large}),
+        ("finite", {"error": -1.0}),
+        ("infinite", {"error": np.longdouble("-inf")}),
+    ]
+    assert pareto_front(items, ["error"]) == [0]
 
 
 def test_every_valid_strategy_has_serializable_fold_factors():

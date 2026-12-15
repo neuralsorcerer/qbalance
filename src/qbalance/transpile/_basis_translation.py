@@ -37,6 +37,8 @@ from qbalance.transpile.noise_aware_layout import (
 )
 from qbalance.utils import finite_float_or_none
 
+_PHYSICAL_BLOCK_BASIS = "qbalance_physical_block_basis"
+
 
 def _missing_equivalence(error: TranspilerError) -> bool:
     return bool(
@@ -125,6 +127,19 @@ def _has_unavailable_gate(dag: DAGCircuit, target: Target) -> bool:
     return False
 
 
+def _has_remapped_native_gate(dag: DAGCircuit, target: Target) -> bool:
+    """Detect a native block gate whose local indices would pick the wrong wires."""
+    return any(
+        local != physical
+        and isinstance(operation, Gate)
+        and _gate_registration_supported(target, operation.name, operation, physical)
+        and not _gate_registration_supported(target, operation.name, operation, local)
+        for operation, local, physical in _operation_wires(
+            dag, tuple(range(dag.num_qubits()))
+        )
+    )
+
+
 def _compact_physical_fragment(
     translated: DAGCircuit, target: Target, qubits: tuple[int, ...]
 ) -> DAGCircuit | None:
@@ -144,20 +159,18 @@ def _compact_physical_fragment(
     return circuit_to_dag(compact)
 
 
-def _recover_bounded_u_basis(
-    dag: DAGCircuit, target: Target, run: Callable[[DAGCircuit], DAGCircuit]
+def _recover_physical_basis(
+    dag: DAGCircuit,
+    target: Target,
+    run: Callable[[DAGCircuit], DAGCircuit],
+    *,
+    normalize: Callable[[DAGCircuit], DAGCircuit] | None = None,
 ) -> DAGCircuit | None:
+    """Keep native leaves and translate the others on their physical operands."""
     physical = tuple(range(dag.num_qubits()))
-    if not dag.control_flow_op_nodes():
-        return None
-    native_angles = _bounded_u_angles_on_misindexed_wire(dag, target, physical)
-    if native_angles is None:
-        return None
-
     check = CheckTargetAliasBasis(target)
     if check._in_basis(dag, physical):
         return dag
-    normalize = _NormalizeUPhases(target, bounded=True)
 
     def translate_gate(operation: Any, qubits: tuple[int, ...], _: bool) -> Any | None:
         if not isinstance(operation, Gate) or _gate_registration_supported(
@@ -169,16 +182,36 @@ def _recover_bounded_u_basis(
         isolated = QuantumCircuit(len(physical))
         isolated.append(operation, qubits)
         try:
-            translated = normalize.run(run(circuit_to_dag(isolated)))
+            translated = run(circuit_to_dag(isolated))
+            if normalize is not None:
+                translated = normalize(translated)
         except TranspilerError:
             return None
 
         return _compact_physical_fragment(translated, target, qubits)
 
     candidate = copy(dag)
-    if (
-        _rewrite_pulses(candidate, physical, translate_gate)
-        and check._in_basis(candidate, physical)
+    if _rewrite_pulses(candidate, physical, translate_gate) and check._in_basis(
+        candidate, physical
+    ):
+        return candidate
+    return None
+
+
+def _recover_bounded_u_basis(
+    dag: DAGCircuit, target: Target, run: Callable[[DAGCircuit], DAGCircuit]
+) -> DAGCircuit | None:
+    physical = tuple(range(dag.num_qubits()))
+    if not dag.control_flow_op_nodes():
+        return None
+    native_angles = _bounded_u_angles_on_misindexed_wire(dag, target, physical)
+    if native_angles is None:
+        return None
+
+    normalize = _NormalizeUPhases(target, bounded=True)
+    candidate = _recover_physical_basis(dag, target, run, normalize=normalize.run)
+    if candidate is dag or (
+        candidate is not None
         and _bounded_parameters_are_supported(
             (operation for operation, _, _ in _operation_wires(candidate, physical)),
             target,
@@ -212,6 +245,51 @@ def _preserve_bounded_u_basis(
             recovered = _recover_bounded_u_basis(dag, target, run)
             if recovered is not None:
                 return recovered
+        return translated
+
+    return translate
+
+
+def _basis_with_sparse_block_recovery(
+    task: BasisTranslator, run: Callable[[DAGCircuit], DAGCircuit]
+) -> Callable[[DAGCircuit], DAGCircuit]:
+    target = task._target
+    if (
+        not isinstance(target, Target)
+        or task._equiv_lib is not SessionEquivalenceLibrary
+        or task._min_qubits > 2
+        or not target.get_non_global_operation_names()
+    ):
+        return run
+
+    def recover(dag: DAGCircuit) -> DAGCircuit | None:
+        recovered = _recover_physical_basis(dag, target, run)
+        if recovered is not None:
+            task.property_set[_PHYSICAL_BLOCK_BASIS] = True
+        return recovered
+
+    @wraps(run)
+    def translate(dag: DAGCircuit) -> DAGCircuit:
+        if not dag.control_flow_op_nodes():
+            return run(dag)
+        try:
+            translated = run(dag)
+        except TranspilerError as error:
+            if _missing_equivalence(error):
+                recovered = recover(dag)
+                if recovered is not None:
+                    return recovered
+                if task.property_set[_PHYSICAL_BLOCK_BASIS]:
+                    error._qbalance_rejected_sparse_block = True
+            raise
+        if _has_unavailable_gate(translated, target):
+            recovered = recover(dag)
+            if recovered is not None:
+                return recovered
+        elif not task.property_set[_PHYSICAL_BLOCK_BASIS] and _has_remapped_native_gate(
+            translated, target
+        ):
+            task.property_set[_PHYSICAL_BLOCK_BASIS] = True
         return translated
 
     return translate
@@ -312,6 +390,8 @@ def preserve_sparse_bounded_u_basis(preset: Any) -> None:
             run = _preserve_bounded_u_basis(
                 _basis_with_switch_labels(task.run), task._target
             )
-            task.run = _basis_with_nested_swap_repair(task, run)
+            task.run = _basis_with_nested_swap_repair(
+                task, _basis_with_sparse_block_recovery(task, run)
+            )
         elif isinstance(task, BaseController):
             tasks.extend(getattr(task, "tasks", ()))

@@ -79,7 +79,8 @@ def _render_markdown_content(results: List[Dict[str, Any]], matrix_name: str) ->
         lines.append("|---|---:|---:|---:|---:|---:|")
         for sk, agg, failed in items:
             lines.append(
-                f"| {_code_span(_table_cell(sk))} | {agg['depth']:.4g} | {agg['two_qubit_ops']:.4g} | {agg['estimated_error']:.4g} | {agg['compile_time_s']:.4g} | {failed} |"
+                f"| {_code_span(_table_cell(sk))} | {agg['depth']} | {agg['two_qubit_ops']} | "
+                f"{agg['estimated_error']} | {agg['compile_time_s']} | {failed} |"
             )
         lines.append("")
     return "\n".join(lines)

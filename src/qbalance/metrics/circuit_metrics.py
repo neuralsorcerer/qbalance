@@ -8,6 +8,9 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+from qiskit.circuit import Measure, Operation
+from qiskit.circuit.library import TdgGate, TGate
+
 from qbalance.utils import (
     executed_operation_count,
     operation_depth,
@@ -16,8 +19,26 @@ from qbalance.utils import (
 )
 
 
-def extract_circuit_metrics(circuit: Any) -> Dict[str, float]:
-    """Return structural metrics of ``circuit``, as floats.
+def _representable_count(count: int) -> int | float:
+    """Use the usual float representation when it preserves the count."""
+    try:
+        value = float(count)
+    except OverflowError:
+        return count
+    return value if value == count else count
+
+
+def _matches_instruction(
+    operation: Any, instruction_types: tuple[type, ...], names: tuple[str, ...]
+) -> bool:
+    """Recognize typed instructions and lightweight circuit stand-ins."""
+    if isinstance(operation, Operation):
+        return isinstance(operation, instruction_types)
+    return getattr(operation, "name", "") in names
+
+
+def extract_circuit_metrics(circuit: Any) -> Dict[str, int | float]:
+    """Return structural metrics of ``circuit``.
 
     ``depth`` and ``size`` count operations only: barriers and delays are
     directives, not operations (see :func:`qbalance.utils.operation_depth`).
@@ -32,20 +53,27 @@ def extract_circuit_metrics(circuit: Any) -> Dict[str, float]:
 
     Returns:
         ``depth``, ``size``, ``width``, ``two_qubit_ops``, ``measures`` and
-        ``t_count``.
+        ``t_count``. Counts are floats when exactly representable and integers
+        otherwise.
     """
     meas = executed_operation_count(
-        circuit, lambda operation, qargs: getattr(operation, "name", "") == "measure"
+        circuit,
+        lambda operation, qargs: _matches_instruction(
+            operation, (Measure,), ("measure",)
+        ),
     )
     t = executed_operation_count(
         circuit,
-        lambda operation, qargs: getattr(operation, "name", "") in ("t", "tdg"),
+        lambda operation, qargs: _matches_instruction(
+            operation, (TGate, TdgGate), ("t", "tdg")
+        ),
     )
-    return {
-        "depth": float(operation_depth(circuit)),
-        "size": float(operation_size(circuit)),
-        "width": float(circuit.num_qubits),
-        "two_qubit_ops": float(two_qubit_operation_count(circuit)),
-        "measures": float(meas),
-        "t_count": float(t),
+    counts = {
+        "depth": operation_depth(circuit),
+        "size": operation_size(circuit),
+        "width": int(circuit.num_qubits),
+        "two_qubit_ops": two_qubit_operation_count(circuit),
+        "measures": meas,
+        "t_count": t,
     }
+    return {name: _representable_count(count) for name, count in counts.items()}

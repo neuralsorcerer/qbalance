@@ -116,6 +116,11 @@ def test_remaining_branch_coverage(monkeypatch, tmp_path):
     ]:
         setattr(passes, name, type(name, (), {"__init__": lambda self, *a, **k: None}))
     monkeypatch.setitem(sys.modules, "qiskit.transpiler.passes", passes)
+    monkeypatch.setitem(
+        sys.modules,
+        "qbalance.transpile._dd_padding",
+        types.SimpleNamespace(preserve_padding_clbits=lambda pm: None),
+    )
     assert suppression.build_dd_pass_manager(BNoTarget())
 
     qiskit = types.ModuleType("qiskit")
@@ -555,6 +560,54 @@ def test_compile_overwrite_refuses_to_delete_the_source_dataset(tmp_path):
         assert (dataset_dir / "qbalance_dataset.json").is_file()
 
 
+def test_compile_overwrite_preserves_source_artifact_linked_during_compilation(
+    tmp_path, monkeypatch
+):
+    from qiskit import QuantumCircuit
+    from typer.testing import CliRunner
+
+    from qbalance.dataset import save_dataset
+
+    circuit = QuantumCircuit(1, name="input")
+    circuit.x(0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    source = dataset.root / dataset.records[0].artifact
+    out = tmp_path / "existing"
+    out.mkdir()
+    linked = out / source.name
+    probe = tmp_path / "probe"
+    try:
+        probe.symlink_to(source)
+    except (NotImplementedError, OSError):
+        pytest.skip("file symlinks are unavailable")
+    probe.unlink()
+
+    def compile_after_relinking_input(circuit, **kwargs):
+        source.rename(linked)
+        source.symlink_to(linked)
+        return [circuit], {}
+
+    monkeypatch.setattr(pipeline, "compile_ensemble", compile_after_relinking_input)
+    response = CliRunner().invoke(
+        cli.app,
+        [
+            "compile",
+            str(dataset.root),
+            "-b",
+            "fake:generic:2",
+            "-o",
+            str(out),
+            "--overwrite",
+        ],
+    )
+
+    assert response.exit_code == 2, response.exception
+    assert "source dataset" in response.output
+    assert source.is_symlink() and source.samefile(linked)
+    assert dataset.load_circuits() == [circuit]
+    assert list(out.iterdir()) == [linked]
+
+
 @pytest.mark.parametrize("command", ["adjust", "compile"])
 def test_cli_overwrite_preserves_symlinked_source_artifact(
     tmp_path, monkeypatch, command
@@ -792,10 +845,15 @@ def test_cli_report_escapes_unencodable_labels(tmp_path, html, raw_filename):
         assert "backend-é" in contents
 
 
-@pytest.mark.parametrize("stem", ["bell", "b" * 250], ids=["short-stem", "long-stem"])
-def test_compile_keeps_one_output_per_record_when_stems_collide(tmp_path, stem):
+@pytest.mark.parametrize(
+    "stems",
+    [("bell", "bell"), ("b" * 250, "b" * 250), ("Café", "Cafe\u0301")],
+    ids=["short-stem", "long-stem", "unicode-normalization"],
+)
+def test_compile_keeps_one_output_per_record_when_stems_collide(tmp_path, stems):
     """QPY and QASM inputs with the same stem each get their own output file."""
     import json
+    from unicodedata import normalize
 
     from qiskit import QuantumCircuit, qpy
     from typer.testing import CliRunner
@@ -807,7 +865,7 @@ def test_compile_keeps_one_output_per_record_when_stems_collide(tmp_path, stem):
     first = QuantumCircuit(1, 1)
     first.x(0)
     first.measure(0, 0)
-    qpy_name, qasm_name = f"{stem}.qpy", f"{stem}.qasm"
+    qpy_name, qasm_name = f"{stems[0]}.qpy", f"{stems[1]}.qasm"
     try:
         with (dataset_dir / qpy_name).open("wb") as handle:
             qpy.dump(first, handle)
@@ -817,7 +875,7 @@ def test_compile_keeps_one_output_per_record_when_stems_collide(tmp_path, stem):
             encoding="utf-8",
         )
     except OSError as exc:
-        if stem != "bell" and (
+        if len(stems[0]) > 200 and (
             exc.errno == errno.ENAMETOOLONG or getattr(exc, "winerror", None) == 206
         ):
             pytest.skip("filesystem does not support the long source filenames")
@@ -847,16 +905,67 @@ def test_compile_keeps_one_output_per_record_when_stems_collide(tmp_path, stem):
     meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
     artifacts = meta["artifacts"]
     assert set(artifacts) == {"a", "b"}
-    assert len(set(artifacts.values())) == 2
+    assert len({normalize("NFC", name.casefold()) for name in artifacts.values()}) == 2
     assert {p.relative_to(out).as_posix() for p in (out / "compiled").iterdir()} == set(
         artifacts.values()
     )
-    if stem == "bell":
+    if stems[0] == "bell":
         assert artifacts == {"a": "compiled/bell.qpy", "b": "compiled/bell_1.qpy"}
     with (out / artifacts["a"]).open("rb") as handle:
         assert qpy.load(handle)[0].count_ops().get("x", 0) == 1
     with (out / artifacts["b"]).open("rb") as handle:
         assert qpy.load(handle)[0].count_ops().get("x", 0) == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="fixture requires POSIX filenames")
+@pytest.mark.parametrize(
+    ("raw_name", "portable_name"),
+    [(b"legacy-\xff.qpy", "legacy.qpy"), (b"readout?.qpy", "readout.qpy")],
+)
+def test_compile_uses_portable_names_for_legacy_artifacts(
+    tmp_path, raw_name, portable_name
+):
+    from zipfile import ZipFile
+
+    from qiskit import QuantumCircuit, qpy
+    from typer.testing import CliRunner
+
+    from qbalance.dataset import DATASET_INDEX, save_dataset
+
+    circuit = QuantumCircuit(1, name="input")
+    circuit.x(0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    source = dataset.root / dataset.records[0].artifact
+    legacy = dataset.root / os.fsdecode(raw_name)
+    try:
+        source.rename(legacy)
+    except OSError as exc:
+        if exc.errno in {errno.EILSEQ, errno.EINVAL}:
+            pytest.skip("filesystem does not support the legacy filename")
+        raise
+    index = dataset.root / DATASET_INDEX
+    payload = json.loads(index.read_bytes())
+    payload["records"][0]["artifact"] = legacy.name
+    index.write_text(json.dumps(payload), encoding="utf-8")
+    out = tmp_path / "compiled"
+
+    result = CliRunner().invoke(
+        cli.app,
+        ["compile", str(dataset.root), "-b", "fake:generic:2", "-o", str(out)],
+    )
+
+    assert result.exit_code == 0, result.exception
+    metadata = json.loads((out / "meta.json").read_bytes())
+    artifact = metadata["artifacts"]["input"]
+    assert artifact == f"compiled/{portable_name}"
+    with ZipFile(tmp_path / "compiled.zip", "w") as archive:
+        archive.write(out / artifact, artifact)
+    with (
+        ZipFile(tmp_path / "compiled.zip") as archive,
+        archive.open(artifact) as stream,
+    ):
+        (restored,) = qpy.load(stream)
+    assert restored.count_ops().get("x", 0) == 1
 
 
 @pytest.mark.parametrize("stem", ["b" * 250, "😀" * 125], ids=["ascii", "utf16"])

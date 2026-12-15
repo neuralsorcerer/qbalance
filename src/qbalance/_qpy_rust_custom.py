@@ -15,6 +15,11 @@ from hashlib import sha256
 from struct import Struct
 from typing import Any, Protocol
 
+from qbalance._qpy_sparse_observable import (
+    _SPARSE_FIELDS,
+    sparse_observable_lengths,
+)
+
 _COUNT = Struct("!Q")
 _RECORD = Struct("!HcIIBQIIQ")
 _PAULI_EVOLUTION = Struct("!QBcQQ")
@@ -123,6 +128,39 @@ def _normalize_pauli_time(
         + time
         + data[synthesis_start:]
     )
+
+
+def sparse_evolution_header_patches(
+    data: bytes, operator_end: int, *, in_bytes: bool
+) -> list[tuple[int, bytes]]:
+    """Find same-size header replacements in a v17 Pauli evolution payload."""
+    count, _, _, _, _ = _PAULI_EVOLUTION.unpack_from(data)
+    offset = _PAULI_EVOLUTION.size
+    patches: list[tuple[int, bytes]] = []
+    for _ in range(count):
+        if offset >= operator_end:
+            raise ValueError("Truncated QPY Pauli evolution operators")
+        kind = data[offset]
+        offset += 1
+        if kind == 0:
+            (size,) = _COUNT.unpack_from(data, offset)
+            offset += _COUNT.size + size
+        elif kind == 1:
+            fields = _SPARSE_FIELDS.unpack_from(data, offset)
+            fields_in_bytes = sparse_observable_lengths(fields, in_bytes=True)
+            normalized = (
+                fields_in_bytes
+                if in_bytes
+                else sparse_observable_lengths(fields, in_bytes=False)
+            )
+            if fields != normalized:
+                patches.append((offset, _SPARSE_FIELDS.pack(*normalized)))
+            offset += _SPARSE_FIELDS.size + sum(fields_in_bytes[1:])
+        else:
+            raise ValueError("Unknown QPY Pauli evolution operator")
+    if offset != operator_end:
+        raise ValueError("Invalid QPY Pauli evolution operator lengths")
+    return patches
 
 
 def normalize_registry(

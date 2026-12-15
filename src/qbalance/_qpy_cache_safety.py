@@ -13,6 +13,7 @@ from typing import Any
 
 from qbalance._qpy import _has_unsafe_complex_replay, _uses_rust_qpy
 from qbalance._qpy_library_instructions import needs_library_transport
+from qbalance.utils import _circuit_schedule
 
 
 @cache
@@ -142,9 +143,13 @@ def cache_safe_circuit(circuit: Any, *, for_storage: bool = False) -> bool:
                     visible.update(getattr(argument, "parameters", ()))
             if not set(value.parameters).issubset(visible):
                 return False
-        # Wrapped definitions outside the QBalance writer's traversal do
-        # not get the ancilla graph needed to distinguish them in QPY.
-        if not rewritten and has_ancilla_graph(value):
+        # Definitions outside the QBalance writer's traversal cannot rely
+        # on its sidecar for wire, layout, or schedule details.
+        if not rewritten and (
+            has_ancilla_graph(value)
+            or value.layout is not None
+            or _circuit_schedule(value) is not None
+        ):
             return False
         visiting.add(identity)
         try:

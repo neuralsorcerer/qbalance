@@ -18,10 +18,10 @@ import numpy as np
 
 from qbalance.errors import QBalanceError
 from qbalance.utils import (
-    SCHEDULING_DIRECTIVES,
     _classical_store_operation,
     _is_inactive_control_flow,
     _is_operation,
+    _is_scheduling_directive,
     _replace_control_flow_blocks,
     bit_index,
     executed_operation_count,
@@ -32,18 +32,12 @@ from qbalance.utils import (
     validate_integral,
 )
 
-# Scheduling directives: they neither change the state nor read a classical bit,
-# so they never disqualify a trailing measurement block.
-_SUFFIX_TRANSPARENT_OPS = SCHEDULING_DIRECTIVES
-
-
 _NON_TERMINAL_MEASUREMENT_ERROR = (
     "Global folding supports circuits with measurements only when all "
     "measurements are terminal."
 )
 
 
-_InstructionParts = tuple[Any, tuple[Any, ...], tuple[Any, ...]]
 _FitScale = float | Fraction
 
 
@@ -69,13 +63,13 @@ def _drop_inactive_control_flow(circuit: Any) -> Any:
         return circuit
     active = circuit.copy_empty_like()
     for entry in entries:
-        active.append(entry)
+        active._append(entry)
     return active
 
 
 def _split_terminal_suffix(
     circuit: Any,
-) -> tuple[list[_InstructionParts], Any, list[_InstructionParts]]:
+) -> tuple[list[Any], Any, list[Any]]:
     """Return the leading state preparation, invertible part, and terminal instructions.
 
     Every measurement must be terminal (see
@@ -101,26 +95,25 @@ def _split_terminal_suffix(
     if not callable(copy_empty_like):
         return [], circuit, []
 
+    from qiskit.circuit import Delay, Measure, Reset
     from qiskit.circuit.exceptions import CircuitError
     from qiskit.circuit.library import Initialize
 
-    data = [
-        instruction_parts(entry) for entry in _drop_inactive_control_flow(circuit).data
-    ]
+    entries = list(_drop_inactive_control_flow(circuit).data)
+    data = list(map(instruction_parts, entries))
     unitary = copy_empty_like()
     leading_indices: set[int] = set()
     unitary_indices: list[int] = []
     pending_delays: dict[Any, list[int]] = {}
-    terminal: list[_InstructionParts] = []
+    terminal = []
     measured_qubits: list[Any] = []
     touched_qubits: list[Any] = []
-    for index, (inst, qargs, cargs) in enumerate(data):
-        name = getattr(inst, "name", "")
-        if name == "store" or _classical_store_operation(inst) is not None:
-            terminal.append((inst, qargs, cargs))
+    for index, (inst, qargs, _) in enumerate(data):
+        if _classical_store_operation(inst) is not None:
+            terminal.append(entries[index])
             continue
         is_initialize = isinstance(inst, Initialize)
-        if name == "reset" or is_initialize:
+        if isinstance(inst, Reset) or is_initialize:
             if not shares_bit(qargs, touched_qubits):
                 leading_indices.add(index)
                 for qubit in qargs:
@@ -131,29 +124,30 @@ def _split_terminal_suffix(
                     "Global folding cannot invert an Initialize after a gate "
                     "on any of its qubits."
                 )
-        if name not in _SUFFIX_TRANSPARENT_OPS:
+        directive = _is_scheduling_directive(inst)
+        if not directive:
             touched_qubits.extend(qargs)
-        if name == "measure":
+        if isinstance(inst, Measure):
             if not is_terminal_measurement(data, index):
                 raise ValueError(_NON_TERMINAL_MEASUREMENT_ERROR)
-            terminal.append((inst, qargs, cargs))
+            terminal.append(entries[index])
             measured_qubits.extend(qargs)
             continue
         if (
-            name in _SUFFIX_TRANSPARENT_OPS
+            directive
             and qargs
             and all(shares_bit((qubit,), measured_qubits) for qubit in qargs)
         ):
-            terminal.append((inst, qargs, cargs))
+            terminal.append(entries[index])
             continue
         unitary_indices.append(index)
-        if name == "delay" and qargs:
+        if isinstance(inst, Delay) and qargs:
             pending_delays.setdefault(qargs[0], []).append(index)
 
     for index in unitary_indices:
         if index not in leading_indices:
-            unitary.append(*data[index])
-    leading = [data[index] for index in sorted(leading_indices)]
+            unitary._append(entries[index])
+    leading = [entries[index] for index in sorted(leading_indices)]
     return leading, unitary, terminal
 
 
@@ -522,10 +516,17 @@ def _inverse_fold_segment(
 
 def _is_foldable_instruction(operation: Any, qubits: tuple[Any, ...]) -> bool:
     """Whether repeating an instruction can scale gate or idle noise."""
-    return bool(qubits) and (
-        _is_operation(operation)
-        or (operation.name == "delay" and operation.duration != 0)
-    )
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    if not qubits:
+        return False
+    if isinstance(operation, Delay):
+        duration = operation.duration
+        if isinstance(duration, expr.Value) and isinstance(duration.value, Duration):
+            duration = duration.value.value()
+        return bool(duration != 0)
+    return _is_operation(operation)
 
 
 def fold_global(circuit: Any, scale: float) -> Any:
@@ -580,19 +581,22 @@ def _fold_global(circuit: Any, scale: float, *, target: Any = None) -> Any:
         # copies would try to declare the same standalone variable again.
         # The copy has U's global phase; each U† U pair adds zero phase.
         out = copy_empty_like()
-        for inst, qargs, cargs in leading_preparation:
-            out.append(inst, qargs, cargs)
+        # Entries and their wires already belong to the copied circuit's
+        # scope. Keep their packed operation types, including custom gates
+        # whose Python names coincide with Qiskit instructions.
+        for entry in leading_preparation:
+            out._append(entry)
         for index in range(k):
             segment = inv if index % 2 else base
             for entry in segment.data:
-                out.append(*instruction_parts(entry))
+                out._append(entry)
     else:
         out = base.copy()
         for _ in range((k - 1) // 2):
             out = out.compose(inv).compose(base)
 
-    for inst, qargs, cargs in terminal_suffix:
-        out.append(inst, qargs, cargs)
+    for entry in terminal_suffix:
+        out._append(entry)
 
     out.name = f"{getattr(circuit, 'name', 'circuit')}_fold{k}"
     return out

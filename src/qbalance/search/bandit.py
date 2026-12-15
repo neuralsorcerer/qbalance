@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -16,7 +17,7 @@ from qbalance.strategies import StrategySpec, _validate_strategy_spec
 from qbalance.utils import finite_float_or_none
 
 
-def _featurize(spec: StrategySpec) -> np.ndarray:
+def _feature_values(spec: StrategySpec) -> tuple[int, ...]:
     """Return the surrogate's feature vector of ``spec``.
 
     A constant, the optimization level, indicators for SABRE routing, SABRE
@@ -27,36 +28,65 @@ def _featurize(spec: StrategySpec) -> np.ndarray:
     if not isinstance(spec, StrategySpec):
         raise ValueError("spec must be a StrategySpec")
     spec = _validate_strategy_spec(spec)
-    return np.asarray(
-        [
-            1.0,
-            float(spec.optimization_level),
-            1.0 if spec.routing_method == "sabre" else 0.0,
-            1.0 if spec.layout_method == "sabre" else 0.0,
-            1.0 if spec.layout_method == "qbalance_noise_aware" else 0.0,
-            1.0 if spec.pauli_twirling else 0.0,
-            # num_twirls is the ensemble size for Pauli and measurement twirling.
-            (
-                float(spec.num_twirls)
-                if spec.pauli_twirling or spec.measurement_twirling
-                else 0.0
-            ),
-            1.0 if spec.dynamical_decoupling else 0.0,
-            1.0 if spec.measurement_twirling else 0.0,
-            1.0 if spec.mthree else 0.0,
-            1.0 if spec.zne else 0.0,
-            1.0 if spec.cutting else 0.0,
-        ],
-        dtype=float,
+    return (
+        1,
+        spec.optimization_level,
+        int(spec.routing_method == "sabre"),
+        int(spec.layout_method == "sabre"),
+        int(spec.layout_method == "qbalance_noise_aware"),
+        int(spec.pauli_twirling),
+        spec.num_twirls if spec.pauli_twirling or spec.measurement_twirling else 0,
+        int(spec.dynamical_decoupling),
+        int(spec.measurement_twirling),
+        int(spec.mthree),
+        int(spec.zne),
+        int(spec.cutting),
     )
+
+
+def _featurize(spec: StrategySpec) -> np.ndarray:
+    """Return the float feature vector used by the posterior solver."""
+    return np.asarray(_feature_values(spec), dtype=float)
 
 
 # Observation-noise variance assumed before two scores have been observed.
 _PRIOR_NOISE_VARIANCE = 1.0
 _MIN_NOISE_VARIANCE = 1e-6
-# A normal-equation precision can round away the prior along directions the
-# observed strategies do not span. Switch bases before approaching that limit.
-_MIN_RELATIVE_PRIOR = math.sqrt(np.finfo(float).eps)
+# Switch away from operations that may lose half the float significand.
+_RELATIVE_ROUNDING_TOLERANCE = math.sqrt(np.finfo(float).eps)
+
+
+def _cancelled_observation_rhs(
+    X: np.ndarray, y: np.ndarray, normalized: np.ndarray, scale: float
+) -> tuple[np.ndarray, float] | None:
+    """Recover a scaled X.T @ y when opposing observations nearly cancel."""
+    if not (np.any(y < 0) and np.any(y > 0)):
+        return None
+
+    columns = X.T / np.maximum(np.max(X, axis=0), 1.0)[:, None]
+    rhs = columns @ normalized
+    magnitudes = columns @ np.abs(normalized)
+    if not np.any(
+        (magnitudes > 0) & (np.abs(rhs) <= magnitudes * _RELATIVE_ROUNDING_TOLERANCE)
+    ):
+        return None
+
+    # Integer-valued features and binary64 scores admit exact dot products.
+    # Normalize the residual after summation so a large observation cannot
+    # round it to zero before the solve.
+    scores = [Fraction(value) for value in y.tolist()]
+    exact_rhs = [
+        sum(
+            (int(feature) * score for feature, score in zip(column, scores)), Fraction()
+        )
+        for column in X.T
+    ]
+    try:
+        scale = float(max(map(abs, exact_rhs))) or 1.0
+    except OverflowError:
+        pass  # The original observation scale still applies to a large RHS.
+    divisor = Fraction(scale)
+    return np.asarray([float(term / divisor) for term in exact_rhs]), scale
 
 
 @dataclass
@@ -64,7 +94,7 @@ class BanditSearcher:
     """Thompson-sampling search over candidate strategies.
 
     A Bayesian linear regression of a candidate's score on its features
-    (see :func:`_featurize`), with prior ``w ~ N(0, I / alpha)`` and
+    (see :func:`_feature_values`), with prior ``w ~ N(0, I / alpha)`` and
     observation noise of variance ``sigma2``; each proposal samples ``w``
     from the posterior and picks the candidate it scores lowest.
 
@@ -138,7 +168,12 @@ class BanditSearcher:
         # Normalize the observations for the solve. Even a finite posterior
         # mean can have an unrepresentable unscaled X.T @ y.
         score_scale = float(np.max(np.abs(y))) or 1.0
-        rhs = X.T @ (y / score_scale)
+        normalized = y / score_scale
+        recovered = _cancelled_observation_rhs(X, y, normalized, score_scale)
+        if recovered is None:
+            rhs = X.T @ normalized
+        else:
+            rhs, score_scale = recovered
         if inverse_std > 1.0:
             # Factor the noise precision out of both sides of the solve.
             mean = np.linalg.solve(precision / inverse_std / inverse_std, rhs)
@@ -185,7 +220,7 @@ class BanditSearcher:
                 with np.errstate(over="raise", invalid="raise"):
                     mean, precision = self._posterior()
                     largest_diagonal = float(np.max(np.diag(precision)))
-                    if largest_diagonal * _MIN_RELATIVE_PRIOR < self.alpha:
+                    if largest_diagonal * _RELATIVE_ROUNDING_TOLERANCE < self.alpha:
                         # If precision = L L.T, solve(L.T, z) has covariance
                         # precision^-1 without explicitly inverting the matrix.
                         chol = np.linalg.cholesky(precision)
@@ -206,24 +241,54 @@ class BanditSearcher:
         rank = int(np.count_nonzero(singular_values > resolution))
         observed = singular_values[:rank]
         prior_root = math.sqrt(self.alpha)
-        regularization = prior_root / self._inverse_noise_std()
+        inverse_std = self._inverse_noise_std()
+        regularization = prior_root / inverse_std
         posterior_root = np.hypot(observed, regularization)
 
         y = np.asarray(self._y)
         score_scale = float(np.max(np.abs(y))) or 1.0
+        normalized = y / score_scale
+        recovered = _cancelled_observation_rhs(X, y, normalized, score_scale)
+        if recovered is not None:
+            score_scale = recovered[1]
         prior_std = 1.0 / prior_root
         scale = max(score_scale, prior_std)
+
+        if rank < min(X.shape) and 0 < regularization < math.inf:
+            columns = np.maximum(np.max(X, axis=0), 1.0)
+            scaled_X = X / columns
+            if np.linalg.matrix_rank(scaled_X) > rank:
+                # Large feature scales can hide an observed direction in the
+                # raw SVD. Factor the ridge system with balanced columns and
+                # scale the prior consistently with the design.
+                try:
+                    with np.errstate(over="raise", invalid="raise", divide="raise"):
+                        ridge = np.diag(regularization / columns)
+                        q, r = np.linalg.qr(np.vstack((scaled_X, ridge)))
+                        if recovered is None:
+                            projected = q[: len(X)].T @ normalized
+                        else:
+                            projected = np.linalg.solve(r.T, recovered[0] / columns)
+                        target = projected * (score_scale / scale)
+                        target += z / scale / inverse_std
+                        weights = np.linalg.solve(r, target) / columns
+                        if np.all(np.isfinite(weights)):
+                            return weights
+                except (FloatingPointError, np.linalg.LinAlgError):
+                    pass
+
         draw = (right @ z) * (prior_std / scale)
         if math.isfinite(regularization):
-            projected = left[:, :rank].T @ (y / score_scale)
             # With r² = alpha * sigma², the posterior mean multiplier is
             # s / (s² + r²), and the standard deviation relative to the
             # prior is r / sqrt(s² + r²).
-            shrinkage = observed / posterior_root
             draw[:rank] *= regularization / posterior_root
-            draw[:rank] += (projected * shrinkage / posterior_root) * (
-                score_scale / scale
-            )
+            if recovered is None:
+                projected = left[:, :rank].T @ normalized
+                mean = projected * (observed / posterior_root) / posterior_root
+            else:
+                mean = (right[:rank] @ recovered[0]) / posterior_root / posterior_root
+            draw[:rank] += mean * (score_scale / scale)
         return right.T @ draw
 
     def propose(
@@ -244,7 +309,9 @@ class BanditSearcher:
         if not candidates:
             raise ValueError("candidates must contain at least one strategy")
 
-        features = np.vstack([_featurize(candidate) for candidate in candidates])
+        features = np.asarray(
+            [_feature_values(candidate) for candidate in candidates], dtype=object
+        )
         z = rng.standard_normal(self._feature_dim)
         # Scaling a very small score or precision alongside a much larger one
         # can round it to zero without invalidating the posterior or its ranks.

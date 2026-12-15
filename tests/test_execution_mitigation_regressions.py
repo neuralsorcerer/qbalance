@@ -311,6 +311,69 @@ def test_mthree_calibrates_on_a_native_basis_without_x(backend_kind):
     assert backend.options.noise_model is noise_model
 
 
+@pytest.mark.parametrize("method", ["automatic", "stabilizer"])
+def test_mthree_calibrates_when_aer_filters_native_x_from_its_runtime_basis(method):
+    pytest.importorskip("mthree")
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import SXGate, XGate
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, ReadoutError
+
+    target = Target(num_qubits=2)
+    for gate in (XGate(), SXGate(), Measure()):
+        target.add_instruction(gate, {(0,): None, (1,): None})
+    noise = NoiseModel(basis_gates=["sx"])
+    noise.add_readout_error(ReadoutError([[0.8, 0.2], [0.3, 0.7]]), [1])
+    backend = aer.AerSimulator(
+        target=target, method=method, noise_model=noise, max_parallel_threads=1
+    )
+    basis = backend.configuration().basis_gates
+    assert "x" in target.operation_names and "x" not in basis
+    circuit = QuantumCircuit(2, 1)
+    circuit.sx(1)
+    circuit.sx(1)
+    circuit.measure(1, 0)
+
+    result = run_ensemble(backend, [circuit], {}, shots=15_000, seed=8, mthree=True)
+
+    assert result.counts["1"] / 15_000 == pytest.approx(0.7, abs=0.03)
+    assert result.mthree_error is None
+    assert result.mthree_probs["1"] > 0.97
+    assert backend.options.noise_model is noise
+    assert backend.configuration().basis_gates == basis
+
+
+def test_mthree_calibration_representation_keeps_x_noise_outside_aer_basis():
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import SXGate, XGate
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, pauli_error
+
+    from qbalance.mitigation.mthree import _calibration_system
+
+    target = Target(num_qubits=1)
+    for gate in (XGate(), SXGate(), Measure()):
+        target.add_instruction(gate, {(0,): None})
+    noise = NoiseModel(basis_gates=["sx"])
+    noise.add_quantum_error(pauli_error([("X", 1.0)]), "x", [0])
+    backend = aer.AerSimulator(target=target, noise_model=noise, max_parallel_threads=1)
+    backend.set_options(basis_gates=["sx"])
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+
+    calibration = _calibration_system(backend, seed=11)
+    result = calibration.run([circuit], shots=8).result()
+
+    assert result.get_counts() == {"0": 8}
+    assert circuit.count_ops() == {"x": 1, "measure": 1}
+    assert "x" not in backend.configuration().basis_gates
+
+
 def test_mthree_calibrates_on_the_measured_qubits_native_basis():
     pytest.importorskip("mthree")
     aer = pytest.importorskip("qiskit_aer")

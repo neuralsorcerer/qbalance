@@ -184,7 +184,7 @@ def _register_value_paths(
 def _value_paths(
     value: Any, expected: int, state: _State
 ) -> tuple[_State | None, _State | None]:
-    """Refine matching and other paths for supported classical comparisons."""
+    """Refine matching and other paths for supported classical expressions."""
     known = _known_value(value, state)
     if known is not None:
         return (state, None) if known == expected else (None, state)
@@ -206,13 +206,17 @@ def _value_paths(
             requires_equal = (value.op == expr.Binary.Op.EQUAL) == bool(expected)
             return (equal, unequal) if requires_equal else (unequal, equal)
 
-    if (
-        isinstance(value, expr.Cast)
-        and isinstance(value.type, types.Uint)
-        and isinstance(value.operand.type, types.Uint)
-        and value.type.width >= value.operand.type.width
-    ):
-        return _value_paths(value.operand, expected, state)
+    if isinstance(value, expr.Cast) and isinstance(value.operand.type, types.Uint):
+        if isinstance(value.type, types.Bool):
+            if expected not in (0, 1):
+                return None, state
+            zero_path, nonzero_path = _value_paths(value.operand, 0, state)
+            return (nonzero_path, zero_path) if expected else (zero_path, nonzero_path)
+        if (
+            isinstance(value.type, types.Uint)
+            and value.type.width >= value.operand.type.width
+        ):
+            return _value_paths(value.operand, expected, state)
     if isinstance(value, ClassicalRegister):
         return _register_value_paths(value, expected, state)
     if (
@@ -240,14 +244,16 @@ def _condition_paths(
     condition: Any, state: _State
 ) -> tuple[_State | None, _State | None]:
     value, expected = condition if isinstance(condition, tuple) else (condition, 1)
-    if isinstance(value, ClassicalRegister) and (
-        not isinstance(expected, Integral)
-        or expected < 0
-        or int(expected).bit_length() > len(value)
-    ):
-        # Some backends mask an out-of-range legacy tuple value to the
-        # register width. Keep both paths when its meaning can vary.
-        return state, state
+    if isinstance(value, (ClassicalRegister, Clbit)):
+        width = 1 if isinstance(value, Clbit) else len(value)
+        if (
+            not isinstance(expected, Integral)
+            or expected < 0
+            or int(expected).bit_length() > width
+        ):
+            # Some backends mask out-of-range legacy tuple values to the
+            # operand width. Keep both paths when their meaning can vary.
+            return state, state
     return _value_paths(value, expected, state)
 
 

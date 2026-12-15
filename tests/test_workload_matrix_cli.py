@@ -23,6 +23,7 @@ from qbalance.benchmarking import matrix as matrix_mod
 from qbalance.cutting import addon_cutting
 from qbalance.errors import OptionalDependencyError
 from qbalance.execution import ensemble
+from qbalance.execution.runner import _offset_simulator_seed
 from qbalance.mitigation import zne
 from qbalance.objectives import Objective, default_objective
 from qbalance.reports import common as report_common
@@ -2595,7 +2596,7 @@ def test_mitigation_receives_raw_counts_and_each_instance_flip_map(
 
     def _capture(backend, raw_counts, flip_maps, measured_qubits, seed, clbits):
 
-        assert seed == 3
+        assert seed == _offset_simulator_seed(3, -1)
         # The stub circuit's measurement writes no classical bit it can name.
         assert clbits is None
         seen.append((list(raw_counts), list(flip_maps)))
@@ -2634,7 +2635,7 @@ def test_mitigation_receives_raw_counts_and_each_instance_flip_map(
     )
 
     # Every instance ran, on its own share of the shots and its own seed ...
-    assert shots_seen == [(10, 3), (10, 4)]
+    assert shots_seen == [(10, 3), (10, _offset_simulator_seed(3, 1))]
     # ... mitigation saw each instance's counts exactly as measured, paired
     # with the flip map that instance was compiled with ...
     assert seen == [([{"0": 8, "1": 2}, {"0": 1, "1": 9}], [{0: 1}, {}])]
@@ -3566,9 +3567,9 @@ def test_zne_folds_and_runs_every_twirl_instance(tmp_path, monkeypatch):
     # its own share (6 + 5 = 11) and seed.
     assert [(shots, seed) for _, shots, seed in runs] == [
         (6, 5),
-        (5, 6),
-        (6, 7),
-        (5, 8),
+        (5, _offset_simulator_seed(5, 1)),
+        (6, _offset_simulator_seed(5, 2)),
+        (5, _offset_simulator_seed(5, 3)),
     ]
     # Instance 0 was flipped: its "0" counts come back as "1".
     assert captured == [([1.0, 3.0], [{"1": 6, "0": 5}, {"1": 6, "0": 5}])]
@@ -3970,7 +3971,7 @@ def test_matrix_runs_every_twirl_instance(tmp_path, monkeypatch):
         seed=2,
     )
 
-    assert runs == [(first, 5, 2), (second, 4, 3)]
+    assert runs == [(first, 5, 2), (second, 4, _offset_simulator_seed(2, 1))]
     row = json.loads(out.read_text(encoding="utf-8"))["results"][0]
     assert row["metrics"]["counts"] == {"1": 5, "0": 4}
     assert row["metrics"]["shots"] == 9
@@ -4039,7 +4040,7 @@ def test_matrix_applies_mthree_to_raw_instance_counts(tmp_path, monkeypatch):
         "raw_counts": [{"0": 5}, {"0": 4}],
         "flip_maps": [{0: 1}, {}],
         "measured_qubits": [2],
-        "seed": 4,
+        "seed": _offset_simulator_seed(4, -1),
         "clbits": [0],
     }
     assert metrics["mthree_probs"] == {"0": 0.5, "1": 0.5}

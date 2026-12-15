@@ -17,7 +17,11 @@ from struct import error as StructError
 from typing import Any, BinaryIO
 from uuid import uuid4
 
-from qbalance._qpy_rust_custom import _RECORD, pauli_time_field
+from qbalance._qpy_rust_custom import (
+    _RECORD,
+    pauli_time_field,
+    sparse_evolution_header_patches,
+)
 from qbalance._qpy_rust_fingerprint import (
     _ANNOTATION,
     _CIRCUIT,
@@ -375,11 +379,14 @@ class _Reader:
         single_qubit_only: bool = False,
         visit_expression: Callable[[bytes, int, int], None] | None = None,
         visit_circuit_argument: Callable[[int, int], None] | None = None,
+        sparse_lengths_in_bytes: bool | None = None,
     ) -> None:
         self.version = version
         self.single_qubit_only = single_qubit_only
         self.visit_expression = visit_expression
         self.visit_circuit_argument = visit_circuit_argument
+        self.sparse_lengths_in_bytes = sparse_lengths_in_bytes
+        self.sparse_headers: list[tuple[int, bytes]] = []
         self.recover_gates = visit_expression is None and visit_circuit_argument is None
         self.templates = (
             {}
@@ -654,13 +661,27 @@ class _Reader:
                 raise ValueError("Invalid QPY custom operation definition")
             if kind in (b"g", b"i", b"c") and size:
                 self._nested(cursor, offset, size, self.circuit)
-            elif kind == b"p" and size and self.visit_expression is not None:
+            elif (
+                kind == b"p"
+                and size
+                and (
+                    self.visit_expression is not None
+                    or self.sparse_lengths_in_bytes is not None
+                )
+            ):
                 start = offset + cursor.offset
                 payload = cursor.take(size)
                 tag, time_start, time_end = pauli_time_field(payload, self.version)
-                if tag == b"e":
+                if tag == b"e" and self.visit_expression is not None:
                     self.visit_expression(
                         payload[time_start:time_end], start + time_start, self.version
+                    )
+                if self.version == 17 and self.sparse_lengths_in_bytes is not None:
+                    self.sparse_headers.extend(
+                        (start + position, blob)
+                        for position, blob in sparse_evolution_header_patches(
+                            payload, time_start, in_bytes=self.sparse_lengths_in_bytes
+                        )
                     )
             elif kind in (b"g", b"i", b"c", b"a", b"p"):
                 cursor.take(size)
@@ -785,6 +806,7 @@ def _read_programs(
     single_qubit_only: bool = False,
     visit_expression: Callable[[bytes, int, int], None] | None = None,
     visit_circuit_argument: Callable[[int, int], None] | None = None,
+    sparse_lengths_in_bytes: bool | None = None,
 ) -> _Reader:
     cursor = _Cursor(data)
     magic, version, _, _, _, count, _, kind = cursor.unpack(_FILE)
@@ -795,6 +817,7 @@ def _read_programs(
         single_qubit_only=single_qubit_only,
         visit_expression=visit_expression,
         visit_circuit_argument=visit_circuit_argument,
+        sparse_lengths_in_bytes=sparse_lengths_in_bytes,
     )
     if version >= 16:
         offsets = [cursor.unpack(_U64)[0] for _ in range(count)]
@@ -816,7 +839,7 @@ def _read_programs(
 
 
 def native_qpy_readable_payload(
-    data: bytes, *, reverse_complex: bool
+    data: bytes, *, reverse_complex: bool, sparse_lengths_in_bytes: bool | None = None
 ) -> tuple[bytes | None, dict[str, bytes]]:
     """Repair native reader hazards without changing archive offsets."""
     ranges: list[tuple[int, int]] = []
@@ -835,6 +858,7 @@ def native_qpy_readable_payload(
             data,
             visit_circuit_argument=visit_argument,
             visit_expression=visit_expression if reverse_complex else None,
+            sparse_lengths_in_bytes=sparse_lengths_in_bytes,
         )
     except (OverflowError, RecursionError, StructError, ValueError) as exc:
         if ranges:
@@ -846,10 +870,12 @@ def native_qpy_readable_payload(
                 "Cannot safely repair complex QPY replay operands"
             ) from exc
         return None, {}
-    if not ranges and not offsets:
+    if not ranges and not offsets and not reader.sparse_headers:
         return data, {}
 
     patched = bytearray(data)
+    for offset, blob in reader.sparse_headers:
+        patched[offset : offset + len(blob)] = blob
     for offset in offsets:
         patched[offset : offset + 16] = (
             data[offset + 8 : offset + 16] + data[offset : offset + 8]

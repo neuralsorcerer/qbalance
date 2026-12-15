@@ -10,6 +10,7 @@ import io
 import json
 import os
 import shutil
+import stat
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,7 @@ from qbalance.utils import (
     _directory_write_lock,
     _grant_directory_owner_access,
     _replace_with_retry,
+    _unique_json_object,
     atomic_write_bytes,
     default_cache_dir,
     restore_circuit_schedule,
@@ -172,7 +174,12 @@ def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]
     # during its first update to the new format.
     try:
         payload = qpy_path.read_bytes()
-        stored = json.loads(meta.read_text(encoding="utf-8"))
+        stored = json.loads(
+            meta.read_text(encoding="utf-8"),
+            object_pairs_hook=lambda pairs: _unique_json_object(
+                pairs, description="cache metadata"
+            ),
+        )
     except FileNotFoundError:
         return None
 
@@ -234,17 +241,30 @@ def _publish_compiled(directory: Path, payload: bytes, metadata: bytes) -> None:
     meta_path = directory / "meta.json"
     recovery = None
     backup = None
+    restore_metadata = False
     preserve_backup = False
     try:
         if os.path.lexists(meta_path):
             recovery = Path(mkdtemp(prefix=".qbalance-cache-", dir=directory))
             _grant_directory_owner_access(recovery)
             backup = recovery / meta_path.name
-            _retain_cache_metadata(meta_path, backup)
-        atomic_write_bytes(meta_path, metadata)
+            try:
+                _retain_cache_metadata(meta_path, backup)
+            except PermissionError:
+                if not stat.S_ISREG(meta_path.lstat().st_mode):
+                    raise
+                # A restrictive mode can prevent copying an old entry on a
+                # filesystem without hard links. Readers can miss while the
+                # unreadable file is held aside for rollback.
+                _replace_with_retry(meta_path, backup)
+                restore_metadata = True
         try:
+            atomic_write_bytes(meta_path, metadata)
+            restore_metadata = True
             atomic_write_bytes(directory / "compiled.qpy", payload)
         except BaseException as error:
+            if not restore_metadata:
+                raise
             try:
                 if backup is None:
                     meta_path.unlink(missing_ok=True)

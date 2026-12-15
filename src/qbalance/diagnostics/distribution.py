@@ -523,10 +523,11 @@ def _distance(
             return float(np.max(heights))
         return _integrate_piecewise_constant(heights, grid, squared=metric == "cvm")
 
+    float_info = np.finfo(float)
     # Extremely disparate weights can underflow during normalization before
     # any subtraction is attempted.
     if any(
-        float(np.min(w[w > 0])) / float(np.max(w)) < np.finfo(float).tiny
+        float(np.min(w[w > 0])) / float(np.max(w)) < float_info.tiny
         for w in (wa, wb)
         if w is not None and np.any(w > 0)
     ):
@@ -538,12 +539,19 @@ def _distance(
         # A rounded CDF can push an area just beyond float range even when
         # the exact statistic fits. Validation already ran on these inputs.
         return _exact_distance(a, b, wa, wb, metric)
+    # Round once from the exact integral near either limit of the float range.
+    # Integrating rounded CDFs can hide an overflow or round a small area to zero.
+    if metric != "ks" and (
+        result >= float_info.max / 2 or (result < float_info.tiny and np.any(delta))
+    ):
+        return _exact_distance(a, b, wa, wb, metric)
+
     # An interval whose difference is smaller than sqrt(eps) times the
     # operands may have lost half its significant digits. Compare the
     # magnitude of these uncertain intervals with the whole statistic, so an
     # isolated crossing in two otherwise different CDFs stays vectorized.
     with np.errstate(under="ignore"):
-        bound = np.maximum(np.abs(c1), np.abs(c2)) * np.sqrt(np.finfo(float).eps)
+        bound = np.maximum(np.abs(c1), np.abs(c2)) * np.sqrt(float_info.eps)
     uncertain = (bound > 0.0) & (delta <= bound)
     if np.any(uncertain) and measure(np.where(uncertain, bound, 0.0)) >= result:
         return _exact_distance(a, b, wa, wb, metric)

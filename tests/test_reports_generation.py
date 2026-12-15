@@ -227,6 +227,12 @@ def test_aggregate_rounds_large_integer_mean_after_averaging():
     assert f"{result:.4g}" == "1.001e+18"
 
 
+def test_aggregate_preserves_large_integer_counts_until_float_conversion():
+    rows = [{"metrics": {"depth": 10**324}}, {"metrics": {"depth": 1}}]
+
+    assert report_common.aggregate(rows)["depth"] == math.inf
+
+
 @pytest.fixture(params=[report_md.render_markdown, report_html.render_html])
 def render_report(request):
     if request.param is report_html.render_html:
@@ -289,6 +295,29 @@ def test_reports_keep_tie_order_and_sort_missing_means_last(tmp_path, render_rep
         < report.index("opt2")
         < report.index("opt0")
     )
+
+
+def test_reports_render_finite_counts_outside_float_range(tmp_path, render_report):
+    rows = [
+        {
+            "backend": "backend",
+            "strategy": {"optimization_level": level},
+            "metrics": metrics,
+        }
+        for level, metrics in (
+            (3, {"depth": 10**325}),
+            (0, {}),
+            (1, {"depth": 2 * 10**324}),
+        )
+    ]
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text(json.dumps({"results": rows}), encoding="utf-8")
+
+    report = render_report(matrix, tmp_path / "report").read_text(encoding="utf-8")
+
+    assert report.index("opt1") < report.index("opt3") < report.index("opt0")
+    assert "2e+324" in report
+    assert "1e+325" in report
 
 
 @pytest.mark.parametrize(
@@ -405,6 +434,23 @@ def test_report_rendering_rejects_malformed_matrix_files(tmp_path):
     # The matrix is read before the output directory is created, so a bad
     # one leaves no empty report directory behind.
     assert not (tmp_path / "out").exists()
+
+
+def test_report_rejects_duplicate_metric_keys(tmp_path, render_report):
+    matrix = tmp_path / "matrix.json"
+    original = '{"results":[{"backend":"backend","strategy":{},"metrics":{"depth":3}}]}'
+    matrix.write_text(original, encoding="utf-8")
+    out = tmp_path / "out"
+    report = render_report(matrix, out)
+    previous = report.read_bytes()
+    matrix.write_text(
+        original.replace('"depth":3', '"depth":8,"depth":3'), encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="Invalid matrix JSON.*Duplicate key 'depth'"):
+        render_report(matrix, out)
+
+    assert report.read_bytes() == previous
 
 
 def test_html_report_leaves_no_directory_for_a_bad_matrix(tmp_path):

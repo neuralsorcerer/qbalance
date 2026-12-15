@@ -21,7 +21,12 @@ from qiskit.providers.fake_provider import GenericBackendV2
 from qiskit.transpiler import CouplingMap, Layout, TranspileLayout
 
 from qbalance import load_dataset, load_qpy_circuits, save_dataset
-from qbalance.cache import get_entry, load_compiled_ensemble, save_compiled
+from qbalance.cache import (
+    fingerprint_circuit,
+    get_entry,
+    load_compiled_ensemble,
+    save_compiled,
+)
 
 
 def _bit_details(bit):
@@ -148,12 +153,15 @@ def test_ancilla_standalone_preserves_nested_control_flow_and_definition(tmp_pat
     assert tuple(restored_loop.params[0]) == (0, 1)
 
 
-def test_standalone_qpy_restores_sparse_layout_and_layout_only_registers(tmp_path):
+@pytest.mark.parametrize("register_type", [QuantumRegister, AncillaRegister])
+def test_standalone_qpy_restores_sparse_layout_and_layout_only_registers(
+    tmp_path, register_type
+):
     source = QuantumCircuit(1, name="sparse")
     source.x(0)
     wire = source.qubits[0]
-    empty_owner = AncillaRegister(0, "layout_owner")
-    empty_alias = AncillaRegister(bits=[], name="layout_alias")
+    empty_owner = register_type(0, "layout_owner")
+    empty_alias = register_type(bits=[], name="layout_alias")
     initial = Layout({3: wire, 7: None})
     initial.add_register(empty_alias)
     initial.add_register(empty_owner)
@@ -177,11 +185,64 @@ def test_standalone_qpy_restores_sparse_layout_and_layout_only_registers(tmp_pat
     assert layout.input_qubit_mapping == {restored.qubits[0]: 0}
     assert layout._output_qubit_list == restored.qubits
     restored_alias, restored_owner = layout.initial_layout._regs
-    assert type(restored_alias) is type(restored_owner) is AncillaRegister
+    assert type(restored_alias) is type(restored_owner) is register_type
     assert restored_alias.__getnewargs__() == empty_alias.__getnewargs__()
     assert restored_owner.__getnewargs__() == empty_owner.__getnewargs__()
     assert layout.final_layout._regs[0] is restored_owner
     assert layout.final_layout._regs[1] is restored_alias
+
+
+def test_qpy_preserves_output_wire_order_of_ordinary_layout(tmp_path):
+    def program(reverse_outputs):
+        circuit = QuantumCircuit(2, name="tracked_output")
+        circuit.cx(0, 1)
+        first, second = circuit.qubits
+        initial = Layout({0: first, 1: second})
+        initial.add_register(circuit.qregs[0])
+        final = Layout({0: second, 1: first})
+        output_wires = [second, first] if reverse_outputs else [first, second]
+        circuit._layout = TranspileLayout(
+            initial, {first: 0, second: 1}, final, 2, output_wires
+        )
+        return circuit
+
+    source = program(True)
+    alternate = program(False)
+    assert source.layout.final_index_layout() == [0, 1]
+    assert alternate.layout.final_index_layout() == [1, 0]
+    assert fingerprint_circuit(source) != fingerprint_circuit(alternate)
+
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+    assert restored.layout.final_index_layout() == [0, 1]
+    assert restored.layout._output_qubit_list == restored.qubits[::-1]
+    assert restored.layout.initial_layout.get_registers() == set(restored.qregs)
+    assert restored.layout.initial_layout._regs == restored.qregs
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+
+
+def test_qpy_preserves_same_named_ordinary_layout_registers(tmp_path):
+    physical = QuantumRegister(2, "register")
+    virtual = QuantumRegister(3, "register")
+    source = QuantumCircuit(physical, name="mapped")
+    source.add_bits([Qubit()])
+    source.cx(1, 0)
+    initial = Layout({0: virtual[2], 1: virtual[1], 2: virtual[0]})
+    initial.add_register(virtual)
+    inputs = {virtual[2]: 0, virtual[1]: 1, virtual[0]: 2}
+    source._layout = TranspileLayout(initial, inputs, None, 3, source.qubits)
+
+    saved = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = saved.load_circuits()
+    assert restored.qregs == [physical]
+    assert restored.layout.initial_layout.get_registers() == {virtual}
+    assert restored.layout.initial_layout.get_physical_bits() == {
+        0: virtual[2],
+        1: virtual[1],
+        2: virtual[0],
+    }
+    assert restored.layout.input_qubit_mapping == inputs
+    assert restored.data[0].qubits == (restored.qubits[1], restored.qubits[0])
 
 
 def _layout_details(circuit):

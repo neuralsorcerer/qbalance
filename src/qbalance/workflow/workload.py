@@ -37,6 +37,7 @@ from typing import (
     cast,
 )
 from unicodedata import normalize
+from uuid import NAMESPACE_OID, uuid5
 
 import numpy as np
 
@@ -62,6 +63,7 @@ from qbalance.dataset import CircuitRecord as DatasetCircuitRecord
 from qbalance.dataset import (
     _build_unique_artifact,
     _directory_identity,
+    _EvaluatedArtifact,
     _has_custom_qasm_includes,
     _index_digest,
     _index_payload,
@@ -88,7 +90,11 @@ from qbalance.mitigation.zne import parity_expectation_value
 from qbalance.objectives import Objective, _sum_finite_terms, default_objective
 from qbalance.search import BanditSearcher, default_candidate_strategies, pareto_front
 from qbalance.strategies import Strategy, StrategySpec, coerce_strategy_specs
-from qbalance.transpile.pipeline import _backend_basis_gates, compile_ensemble
+from qbalance.transpile.pipeline import (
+    _backend_basis_gates,
+    _twirl_instance_count,
+    compile_ensemble,
+)
 from qbalance.transpile.suppression import (
     _backend_instruction_durations,
     restore_measurement_flip_maps,
@@ -96,7 +102,9 @@ from qbalance.transpile.suppression import (
 from qbalance.utils import (
     _HARD_LINK_UNAVAILABLE,
     _grant_directory_owner_access,
+    _has_numpy_mask,
     _try_posix_rename_noreplace,
+    _unique_json_object,
     backend_display_name,
     dump_json,
     finite_float_or_none,
@@ -136,6 +144,9 @@ class BalancedWorkload:
     baseline_metrics: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     objective: Objective = field(default_factory=default_objective)
     evaluation_history: Dict[str, List[Strategy]] = field(default_factory=dict)
+    _evaluated_artifacts: dict[str, _EvaluatedArtifact] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     def summary(self) -> str:
         """Return a plain-text comparison of the baseline and the selection.
@@ -160,27 +171,23 @@ class BalancedWorkload:
                     f"total={sum(counts)} mean_per_circuit={float(np.mean(counts)):.4g}"
                 )
 
-        def agg(ms: List[Dict[str, Any]]) -> Dict[str, float]:
-            """Return the mean of each summary metric over its finite values."""
-            out: Dict[str, float] = {}
-            for k in keys:
-                vals: List[float] = []
-                for m in ms:
-                    value = finite_float_or_none(m.get(k))
-                    if value is not None:
-                        vals.append(value)
-                out[k] = mean(vals) if vals else float("nan")
-            return out
+        def format_mean(ms: List[Dict[str, Any]], key: str) -> str:
+            """Average exact metrics before rounding for display."""
+            values = [
+                Fraction(value)
+                for m in ms
+                if (value := _finite_comparison_value(m.get(key))) is not None
+            ]
+            return f"{mean(values):.4g}" if values else "nan"
 
         sel_ms = [s.metrics for s in self.selections.values()]
         base_ms = [self.baseline_metrics.get(n, {}) for n in self.selections.keys()]
 
-        a_sel = agg(sel_ms)
-        a_base = agg(base_ms)
-
         lines.append("  mean metrics (baseline -> balanced):")
         for k in keys:
-            lines.append(f"    {k}: {a_base.get(k):.4g} -> {a_sel.get(k):.4g}")
+            lines.append(
+                f"    {k}: {format_mean(base_ms, k)} -> {format_mean(sel_ms, k)}"
+            )
 
         # Distribution diagnostics inspired by balance's EMD/CVMD/KS additions
         for k in ["depth", "two_qubit_ops"]:
@@ -446,8 +453,14 @@ class BalancedWorkload:
 
         # Written beside out_dir and swapped in at the end, so a save that
         # fails midway leaves an existing one intact rather than deleted.
+        def check_destination(target: Path) -> None:
+            check_dataset_output_directory(self.dataset, target)
+
         with replacing_directory(
-            out_dir, overwrite=overwrite, require_directory=True
+            out_dir,
+            overwrite=overwrite,
+            require_directory=True,
+            check_destination=check_destination if overwrite else None,
         ) as staging:
             self._write_to(staging)
 
@@ -489,9 +502,23 @@ class BalancedWorkload:
                         destination.chmod(copied_mode, follow_symlinks=False)
                 try:
                     copied._verify_artifact_digest(digest)
+                    evaluated = self._evaluated_artifacts.get(original.name)
+                    if evaluated is not None and digest != evaluated.sha256:
+                        raise ValueError(
+                            f"{copied.format.upper()} file changed after evaluation"
+                        )
                     if payload is not None and _has_custom_qasm_includes(payload):
                         copied_records[index] = _export_qasm_with_includes(
-                            copied, source, destination, payload, reserved_artifacts
+                            copied,
+                            source,
+                            destination,
+                            payload,
+                            reserved_artifacts,
+                            (
+                                evaluated.include_circuit
+                                if evaluated is not None
+                                else None
+                            ),
                         )
                     elif not copied._has_artifact_digest():
                         copied_records[index] = replace(copied, artifact_sha256=digest)
@@ -516,8 +543,6 @@ class BalancedWorkload:
                 for name, s in self.selections.items()
             },
             "baseline_metrics": self.baseline_metrics,
-            "selection_diagnostics": self.selection_diagnostics(),
-            "candidate_rankings": self.candidate_rankings(),
             "evaluation_history": {
                 name: [
                     {"spec": strategy.spec.model_dump(), "metrics": strategy.metrics}
@@ -528,18 +553,41 @@ class BalancedWorkload:
         }
         # An infeasible candidate scores +inf in memory; written as null, so
         # results.json stays strict JSON (strategy_failed still marks it).
-        payload = strict_json_value(results)
+        # JSON stringifies object keys. Catch collisions such as 0 and "0"
+        # before a public artifact can silently lose a measurement correction.
+        payload = json.loads(
+            json.dumps(strict_json_value(results), allow_nan=False),
+            object_pairs_hook=_unique_json_object,
+        )
+        # Every exported report describes the metrics a reload will see,
+        # including any extended floats narrowed by JSON serialization.
+        saved = copy.copy(self)
+        saved.objective = Objective(payload["objective"])
+        saved.baseline_metrics = {
+            name: restore_measurement_flip_maps(metrics)
+            for name, metrics in payload["baseline_metrics"].items()
+        }
+        saved.selections = {
+            name: Strategy(
+                strategy.spec,
+                restore_measurement_flip_maps(payload["selections"][name]["metrics"]),
+            )
+            for name, strategy in self.selections.items()
+        }
+        saved.evaluation_history = {
+            name: [
+                Strategy(strategy.spec, restore_measurement_flip_maps(entry["metrics"]))
+                for strategy, entry in zip(
+                    history, payload["evaluation_history"][name], strict=True
+                )
+            ]
+            for name, history in self.evaluation_history.items()
+        }
+        payload["selection_diagnostics"] = saved.selection_diagnostics()
+        payload["candidate_rankings"] = strict_json_value(saved.candidate_rankings())
         (out_dir / "results.json").write_bytes(
             json.dumps(payload, indent=2, allow_nan=False).encode("utf-8")
         )
-        # The saved summary must describe the metrics a reload will see,
-        # including any extended floats narrowed by JSON serialization.
-        saved = copy.copy(self)
-        saved.baseline_metrics = payload["baseline_metrics"]
-        saved.selections = {
-            name: Strategy(strategy.spec, payload["selections"][name]["metrics"])
-            for name, strategy in self.selections.items()
-        }
         (out_dir / "summary.txt").write_text(saved.summary() + "\n", encoding="utf-8")
         if dataset_mode is not None:
             dataset_out.chmod(dataset_mode, follow_symlinks=False)
@@ -585,6 +633,7 @@ class BalancedWorkload:
             # Moved into place only once complete, so a failed export leaves
             # an existing archive intact rather than truncated.
             if overwrite:
+                check_dataset_output_file(self.dataset, zip_path)
                 archive.replace(zip_path)
             elif os.name == "nt":
                 # Windows rename already refuses an existing destination.
@@ -610,15 +659,17 @@ def _export_qasm_with_includes(
     staged: Path,
     payload: bytes,
     reserved_artifacts: set[str],
+    circuit: Any = None,
 ) -> DatasetCircuitRecord:
     """Serialize a QASM circuit with its included definitions resolved."""
     from qiskit import qpy
     from qiskit.qasm2 import QASM2ParseError
 
-    try:
-        circuit = _load_qasm_snapshot(payload, source)
-    except QASM2ParseError as exc:
-        raise ValueError(f"Could not resolve QASM includes: {exc}") from exc
+    if circuit is None:
+        try:
+            circuit = _load_qasm_snapshot(payload, source)
+        except QASM2ParseError as exc:
+            raise ValueError(f"Could not resolve QASM includes: {exc}") from exc
     stem = _sanitize_artifact_stem(staged.stem, fallback="circuit")
     artifact = _build_unique_artifact(stem, reserved_artifacts)
     reserved_artifacts.add(artifact.casefold())
@@ -812,7 +863,7 @@ def load_balanced_workload(out_dir: Path | str) -> BalancedWorkload:
         raise ValueError(
             f"Could not read balanced workload results from {results_path}"
         ) from exc
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except ValueError as exc:
         raise ValueError(
             f"Invalid balanced workload JSON in {results_path}: {exc}"
         ) from exc
@@ -988,7 +1039,7 @@ class Workload:
             cache_root (default: None): Compile-cache directory; the platform
                 cache when ``None``.
             seed (default: 0): Seeds the candidate shuffle, the bandit, and the
-                simulator (instance ``i`` of an ensemble runs with ``seed + i``).
+                simulator streams for an ensemble and its mitigation runs.
             strategies (default: None): Explicit candidate strategies. When
                 provided, max_candidates is ignored and the supplied order is
                 used for grid search.
@@ -1085,8 +1136,12 @@ class Workload:
         baseline_metrics: Dict[str, Dict[str, Any]] = {}
         evaluation_history: Dict[str, List[Strategy]] = {}
 
-        circuits = self.dataset.load_circuits()
-        if len(circuits) != len(self.dataset.records):
+        # Keep this evaluation's ordered records, including the artifact
+        # digests and schedule sidecars, independent of later source edits.
+        dataset = copy.copy(self.dataset)
+        dataset.records = copy.deepcopy(self.dataset.records)
+        circuits, evaluated_artifacts = dataset._load_for_evaluation()
+        if len(circuits) != len(dataset.records):
             raise RuntimeError(
                 "Dataset load_circuits() returned a circuit count that does not match "
                 "the number of dataset records"
@@ -1097,7 +1152,7 @@ class Workload:
         # guard and the diagnostics compare executed metrics with executed
         # metrics rather than with compile-only ones.
         baseline_spec = StrategySpec(optimization_level=1, routing_method="sabre")
-        for qc, rec in zip(circuits, self.dataset.records):
+        for qc, rec in zip(circuits, dataset.records):
             baseline_m = _evaluate_candidate(
                 qc,
                 backend,
@@ -1112,7 +1167,7 @@ class Workload:
             )
             baseline_metrics[rec.name] = baseline_m
 
-        for qc, rec in zip(circuits, self.dataset.records):
+        for qc, rec in zip(circuits, dataset.records):
             evals: List[Tuple[StrategySpec, Dict[str, Any]]] = []
 
             def _evaluate_and_record(
@@ -1209,14 +1264,16 @@ class Workload:
                 (s.metrics for history in evaluation_history.values() for s in history),
             )
 
-        return BalancedWorkload(
-            dataset=self.dataset,
+        balanced = BalancedWorkload(
+            dataset=dataset,
             backend_spec=self.backend_spec,
             selections=selections,
             baseline_metrics=baseline_metrics,
             objective=obj,
             evaluation_history=evaluation_history,
         )
+        balanced._evaluated_artifacts = evaluated_artifacts
+        return balanced
 
 
 def _warn_about_unused_objective_terms(
@@ -1621,12 +1678,15 @@ def _strategy_failure_reason(
 
 
 def _finite_comparison_value(value: Any) -> int | float | Fraction | None:
-    """Keep metric precision before comparison within the supported finite range."""
+    """Keep exact integer counts and other metrics within the finite float range."""
     converted = finite_float_or_none(value)
-    if converted is None or converted == 0.0:
-        return converted
-    if isinstance(value, np.ndarray):
+    if isinstance(value, np.ndarray) and value.ndim == 0 and not _has_numpy_mask(value):
         value = value[()]
+    if converted is None:
+        # Static loop counts can be finite integers outside the float range.
+        return value if type(value) is int else None
+    if converted == 0.0:
+        return converted
     exact = _exact_value(value, converted)
     return converted if exact == converted else exact
 
@@ -1736,10 +1796,10 @@ def _is_infeasible_metrics(metrics: Mapping[str, Any] | None) -> bool:
     """Recognize failed candidates, including results saved before the flag."""
     if not isinstance(metrics, Mapping):
         return True
-    if "strategy_failed" in metrics:
-        return bool(metrics["strategy_failed"])
     # Older results stored str(exc) in stage errors, including empty messages.
-    return any(isinstance(metrics.get(key), str) for key in _STAGE_ERROR_METRICS)
+    return bool(metrics.get("strategy_failed")) or any(
+        isinstance(metrics.get(key), str) for key in _STAGE_ERROR_METRICS
+    )
 
 
 def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) -> float:
@@ -1772,12 +1832,19 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 
 # Bump when compilation output, cache keys, or artifact transport changes.
-_COMPILE_CACHE_VERSION = 68
+_COMPILE_CACHE_VERSION = 74
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:
     """Identify the operation, its parameter constraints, and any custom definition."""
-    from qiskit.circuit import ControlledGate, Gate, Instruction, ParameterExpression
+    from qiskit.circuit import (
+        ControlledGate,
+        Gate,
+        Instruction,
+        Parameter,
+        ParameterExpression,
+        QuantumCircuit,
+    )
 
     if isinstance(operation, type):
         return operation.__module__, operation.__qualname__
@@ -1787,7 +1854,18 @@ def _target_operation_key(operation: Any) -> tuple[Any, ...]:
     base_class = getattr(operation, "base_class", type(operation))
     params: list[Any] = []
     for param in operation.params:
-        if isinstance(param, np.ndarray) and not param.dtype.hasobject:
+        if isinstance(param, ParameterExpression) and not isinstance(param, Parameter):
+            # Target formals can receive new UUIDs each time the backend is
+            # resolved. QPY keeps the expression's exact arithmetic where
+            # repr can round constants or show only the object address.
+            symbols = {
+                symbol: Parameter(symbol.name, uuid=uuid5(NAMESPACE_OID, symbol.name))
+                for symbol in param.parameters
+            }
+            probe = QuantumCircuit(1, name="qbalance_target_parameter")
+            probe.append(Instruction("parameter", 1, 0, [param.subs(symbols)]), [0])
+            params.append(("parameter_expression", fingerprint_circuit(probe)))
+        elif isinstance(param, np.ndarray) and not param.dtype.hasobject:
             params.append(
                 (param.dtype.str, param.shape, stable_hash_bytes(param.tobytes()))
             )
@@ -1869,6 +1947,7 @@ def _calibration_fingerprint(backend: Any) -> str:
                 "min_length",
                 "pulse_alignment",
                 "acquire_alignment",
+                "concurrent_measurements",
             ):
                 items.append((attr, getattr(target, attr, None)))
             for name in sorted(str(n) for n in target.operation_names):
@@ -1946,10 +2025,18 @@ def _calibration_fingerprint(backend: Any) -> str:
 
 
 def _transpiler_plugin_fingerprint() -> str | None:
-    """Identify the installed Qiskit compiler plugins and their versions."""
+    """Identify Qiskit compiler plugins and the effective SABRE trial counts."""
     plugins: list[tuple[str, str, str, str, str]] = []
     providers: dict[Distribution, tuple[str, str]] = {}
     try:
+        from qiskit.transpiler.preset_passmanagers.builtin_plugins import (
+            _get_trial_count,
+        )
+
+        # The built-in presets use five trials at lower optimization levels and
+        # twenty at higher ones. User settings can raise them, changing seeded
+        # layout and routing results even with the same compiler version.
+        sabre_trials = (_get_trial_count(5), _get_trial_count(20))
         for entry in entry_points():
             if not entry.group.startswith("qiskit.transpiler.") and entry.group not in (
                 "qiskit.synthesis",
@@ -1966,10 +2053,12 @@ def _transpiler_plugin_fingerprint() -> str | None:
                     return None
                 providers[dist] = (name, version)
             plugins.append((entry.group, entry.name, entry.value, *providers[dist]))
-    except (OSError, TypeError, ValueError):
+    except (ImportError, OSError, TypeError, ValueError):
         return None
     # Keep discovery order for plugins registered under the same name.
-    return stable_hash_str(repr(sorted(plugins, key=lambda plugin: plugin[:2])))
+    return stable_hash_str(
+        repr((sabre_trials, sorted(plugins, key=lambda plugin: plugin[:2])))
+    )
 
 
 def _uses_standard_equivalences() -> bool:
@@ -2075,8 +2164,26 @@ def _compile_cached(
         return compile_ensemble(circuit, backend=backend, spec=spec, profile=profile)
     try:
         hit = load_compiled_ensemble(entry)
-        if hit is not None and len(hit[0]) != hit[1].get("twirl_instances", 1):
-            raise ValueError("circuit count does not match the recorded ensemble")
+        if hit is not None:
+            instances, metrics = hit
+            expected = _twirl_instance_count(spec)
+            recorded = metrics.get("twirl_instances", 1)
+            if (
+                type(recorded) is not int
+                or recorded != expected
+                or len(instances) != expected
+            ):
+                raise ValueError("circuit count does not match the requested ensemble")
+            if "measurement_flip_maps" not in metrics and (
+                expected > 1
+                or spec.measurement_twirling
+                and "measurement_flip_map" not in metrics
+            ):
+                # Execution otherwise assumes an unflipped single instance
+                # or rejects a multi-instance ensemble after loading it.
+                raise ValueError(
+                    "missing measurement flip maps for the requested ensemble"
+                )
     except Exception as e:
         # An entry left corrupt by an interrupted run (or written by an
         # incompatible qiskit) must not abort this one; recompiling is always

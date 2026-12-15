@@ -21,6 +21,10 @@ Each index record contains:
 
 When a QPY circuit is scheduled, its version 2 index record stores `schedule` with the instruction start times, circuit duration, time unit, and `qpy_sha256`. `CircuitDataset.load_circuits()` verifies the exact artifact bytes it deserializes against any recorded digest. Workload saves verify the copied bytes before publication and retain the digest in the copied index. Older indexes without either digest still load.
 
+The dataset loader supports index versions 1 and 2. An index without a version is read as version 1.
+
+JSON objects in saved artifacts must have unique keys. Dataset SHA-256 digests accept uppercase and lowercase hexadecimal digits.
+
 QASM programs with custom `include` references need those files on Qiskit's include path when reloading. Each digest covers the artifact it identifies.
 
 Create datasets programmatically with `qbalance.save_dataset(...)` and load them with `qbalance.load_dataset(...)` or `qbalance.load_data("tiny")`.
@@ -31,7 +35,7 @@ Dataset objects returned by `load_dataset()` or `save_dataset()` and their split
 
 ## QPY circuit artifacts
 
-`qbalance.load_qpy_circuits(path)` loads every circuit in a standalone QPY file, including compiled ensembles. It restores the original delay units, labels, and bindable durations recorded by QBalance. It also rebuilds parameter bindings that the Rust QPY reader omits for annotated operations. The dataset loader restores schedule timing from the dataset index when available.
+`qbalance.load_qpy_circuits(path)` loads every circuit in a standalone QPY file, including compiled ensembles. It restores the original delay units, labels, and bindable durations recorded by QBalance. It also rebuilds parameter bindings that the Rust QPY reader omits for annotated operations. QBalance preserves valid schedules on nested circuits in QPY metadata, including control-flow bodies, custom definitions, and circuit-valued arguments. The dataset loader restores top-level schedule timing from the dataset index when available.
 
 When saving with the legacy Python QPY writer, QBalance preserves operand order in compound subtraction, division, and exponentiation. Those expressions can also be read and bound by plain Qiskit QPY readers.
 
@@ -47,9 +51,17 @@ In historical QPY v13 artifacts, QBalance restores legacy `c_if` conditions as `
 
 QBalance records the types, ownership, and positions of ancilla wires and registers, including those used by a transpilation layout. `qbalance.load_qpy_circuits()` and the dataset loader restore this information. When a QPY writer cannot represent the ancillas directly, a plain Qiskit reader sees ordinary quantum wires in the same positions. Older files may lack the information needed to restore the original ancillas.
 
+Transpilation layouts also retain their register memberships and output-wire order on circuits without ancillas. When native QPY cannot represent a layout, as with sparse physical positions, QBalance stores it separately and restores it on load.
+
 These restorations also apply inside annotated base instructions and user-defined controlled gates. Open-controlled gates retain their control state. Delays used directly as an annotation base may appear as temporary instructions to plain QPY readers. The QBalance loader restores them as delays. A control-flow operation used directly as the base of a wrapper raises an error when saving with Rust QPY. Control flow inside a wrapped instruction's definition is supported.
 
-QBalance preserves the names, metadata, and parameter bindings of circuits used as instruction arguments. Native QPY exports wrap direct circuit arguments in temporary tuples when the Rust reader would interpret the argument list as control-flow blocks. QBalance unwraps those tuples on load. It also recovers direct arguments from supported stock QPY files that trigger the same reader failure. Metadata or names omitted by the original writer cannot be recovered.
+QBalance preserves the names, metadata, and parameter bindings of circuits used as instruction arguments. It also preserves custom definition names that the Rust reader otherwise replaces. Native QPY exports wrap direct circuit arguments in temporary tuples when the Rust reader would interpret the argument list as control-flow blocks. QBalance unwraps those tuples on load. It also recovers direct arguments from supported stock QPY files that trigger the same reader failure. Metadata or names omitted by the original writer cannot be recovered.
+
+QBalance also preserves the exact integer and Boolean arguments of ordinary custom gates and instructions, along with standard NumPy numeric scalar types. In particular, QBalance avoids the precision loss that occurs when native QPY converts a large integer argument to a floating-point value. Plain Qiskit readers can still load the carrier values and may apply that conversion.
+
+QBalance stores the register widths of arithmetic adders and multipliers and the piecewise parameters of linear amplitude function gates. It also preserves Boolean gate flags, exact XOR masks, comparator thresholds and directions, weighted sums, and quadratic form coefficients. It restores the base gate, control state, target count, and label of multi-controlled multi-target gates. Rotation vector gates retain their Euler decomposition basis, and Mølmer–Sørensen gates retain scalar and matrix interaction angles. When reading stock QPY v17 on Qiskit 2.4, QBalance also restores Pauli product measurements and bindable Pauli product rotations.
+
+For QPY versions 14 through 16, QBalance stores sparse observable Pauli evolution operators as exact arrays with their synthesis settings. Use the QBalance loader to reconstruct those gates. For QPY v17, QBalance translates the sparse observable lengths recorded by the writer into the format the local Qiskit reader expects.
 
 Plain Qiskit QPY readers see concrete non-tick delays as native duration expressions. Use the qbalance reader for unbound delays, or bind their parameters before exporting for use with plain Qiskit. Older artifacts whose writer discarded units need to be regenerated from the original circuits to recover those units.
 
@@ -70,7 +82,7 @@ The copied `dataset/` holds exactly the workload's own records: its index is wri
 
 Exports disambiguate copied filenames that differ only in case or Unicode normalization. They also assign safe names to files with undecodable bytes, Windows-incompatible characters, trailing periods or spaces, or reserved device names. The copied index records the resulting names and adds a digest for any legacy artifact that lacked one.
 
-If a QASM circuit uses custom `include` files, the export resolves the circuit using Qiskit's include search path and stores it as a self-contained QPY artifact. Standalone QASM files and those that use only `qelib1.inc` retain their original format.
+If a QASM circuit uses custom `include` files, the export stores it as a self-contained QPY artifact. After `Workload.adjust`, this QPY uses the definitions resolved during evaluation. The export also checks that the QASM source and legacy artifacts still match the bytes read during evaluation. Standalone QASM files and those that use only `qelib1.inc` retain their original format.
 
 `results.json` includes:
 

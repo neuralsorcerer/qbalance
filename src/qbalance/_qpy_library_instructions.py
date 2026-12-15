@@ -9,11 +9,39 @@
 from __future__ import annotations
 
 from functools import cache
-from numbers import Complex, Integral
-from typing import Any
+from math import isfinite
+from numbers import Complex, Integral, Real
+from typing import Any, cast
+
+from qbalance._qpy_sparse_observable import (
+    decode_sparse_evolution,
+    encode_sparse_evolution,
+    needs_sparse_evolution_transport,
+)
 
 _CARRIER_NAME = "qbalance_library_instruction"
 _INVALID = "Invalid QBalance QPY library instruction record"
+_ADDERS = ("FullAdderGate", "HalfAdderGate", "ModularAdderGate")
+_FLAG_GATES = ("AndGate", "OrGate")
+_FUNCTION_ARRAYS = ("slope", "offset", "domain", "image", "breakpoints")
+
+
+def _integer(value: Any) -> int:
+    if not isinstance(value, Integral):
+        raise ValueError("QPY gate constructor requires an integer value")
+    return int(value)
+
+
+def _coefficient(value: Any) -> int | float:
+    if isinstance(value, Integral):
+        return int(value)
+    if isinstance(value, Real) and isfinite(number := float(value)):
+        return number
+    raise ValueError("Quadratic form QPY transport requires finite real coefficients")
+
+
+def _valid_coefficient(value: Any) -> bool:
+    return type(value) is int or (type(value) is float and isfinite(value))
 
 
 @cache
@@ -23,11 +51,24 @@ def library_instruction_types() -> dict[str, type[Any]]:
     return {
         name: kind
         for name in (
+            *_ADDERS,
+            *_FLAG_GATES,
+            "BitwiseXorGate",
+            "InnerProductGate",
+            "IntegerComparatorGate",
             "Isometry",
+            "LinearAmplitudeFunctionGate",
+            "MCMTGate",
+            "MSGate",
+            "MultiplierGate",
+            "PauliEvolutionGate",
+            "QuadraticFormGate",
+            "RVGate",
             "StatePreparation",
             "UCGate",
             "UCPauliRotGate",
             "UniformSuperpositionGate",
+            "WeightedSumGate",
         )
         if (kind := getattr(library, name, None)) is not None
     }
@@ -40,11 +81,17 @@ def needs_library_transport(operation: Any) -> bool:
         # Native QPY can write forward state preparation, but the reader
         # reconstructs an inverse as the forward operation.
         return bool(operation._inverse)
+    if kind is classes.get("RVGate"):
+        return bool(operation._decomposer.basis != "U")
+    if kind is classes.get("PauliEvolutionGate"):
+        return needs_sparse_evolution_transport(operation)
     return kind in classes.values()
 
 
-def encode_library_instruction(operation: Any) -> tuple[Any, dict[str, Any]]:
-    from qiskit.circuit import Instruction
+def encode_library_instruction(
+    operation: Any, *, fingerprint: bool = False
+) -> tuple[Any, dict[str, Any]]:
+    from qiskit.circuit import ControlledGate, Instruction, QuantumCircuit
 
     kind = type(operation).__name__
     record: dict[str, Any] = {
@@ -81,19 +128,92 @@ def encode_library_instruction(operation: Any) -> tuple[Any, dict[str, Any]]:
             raise ValueError("Uniform superposition needs an integer state count")
         record["states"] = int(params[0])
         params = []
+    elif kind in _ADDERS or kind == "MultiplierGate":
+        record["state_qubits"] = int(operation._num_state_qubits)
+        if kind == "MultiplierGate":
+            record["result_qubits"] = int(operation._num_result_qubits)
+    elif kind in _FLAG_GATES:
+        flags = operation.flags
+        record["flags"] = None if flags is None else [_integer(flag) for flag in flags]
+    elif kind == "BitwiseXorGate":
+        record["amount"] = _integer(operation.amount)
+    elif kind == "IntegerComparatorGate":
+        record["value"] = _integer(operation.value)
+        record["geq"] = bool(operation.geq)
+    elif kind == "WeightedSumGate":
+        record["state_qubits"] = int(operation.num_state_qubits)
+        record["weights"] = [_integer(weight) for weight in params]
+        params = []
+    elif kind == "QuadraticFormGate":
+        record.update(
+            result_qubits=int(operation.num_result_qubits),
+            quadratic=[
+                [_coefficient(item) for item in row] for row in operation.quadratic
+            ],
+            linear=[_coefficient(item) for item in operation.linear],
+            offset=_coefficient(operation.offset),
+        )
+    elif kind == "PauliEvolutionGate":
+        params = encode_sparse_evolution(operation, record)
+    elif kind == "RVGate":
+        record["basis"] = operation._decomposer.basis
+    elif kind == "MSGate" and isinstance(params[0], list):
+        # Matrix entries remain opaque to circuit parameter binding.
+        params = [tuple(tuple(row) for row in params[0])]
+    elif kind == "LinearAmplitudeFunctionGate":
+        record["state_qubits"] = (
+            operation.num_qubits - 1 - (len(operation.breakpoints) > 1)
+        )
+        for key in _FUNCTION_ARRAYS:
+            record[key] = [float(item) for item in getattr(operation, key)]
+        record["rescaling_factor"] = float(operation.rescaling_factor)
+        if not isfinite(record["rescaling_factor"]) or any(
+            not isfinite(item) for key in _FUNCTION_ARRAYS for item in record[key]
+        ):
+            raise ValueError("Amplitude function QPY transport requires finite values")
+    elif kind == "MCMTGate":
+        controls = operation.num_ctrl_qubits
+        definition = operation._definition
+        record.update(
+            name=operation._name,
+            controls=controls,
+            targets=operation.num_target_qubits,
+            control_state=operation.ctrl_state,
+            definition_supplied=definition is not None,
+        )
+        if definition is None:
+            if fingerprint:
+                definition = QuantumCircuit(
+                    operation.num_qubits, name="qbalance_mcmt_fingerprint"
+                )
+            else:
+                closed = operation.copy()
+                closed.ctrl_state = (1 << controls) - 1
+                definition = closed.definition
+        return (
+            ControlledGate(
+                _CARRIER_NAME,
+                operation.num_qubits,
+                params,
+                num_ctrl_qubits=controls,
+                definition=definition,
+                ctrl_state=operation.ctrl_state,
+                base_gate=operation.base_gate,
+            ),
+            record,
+        )
 
     # Store the numeric arguments using QPY's native array and scalar formats.
-    return Instruction(_CARRIER_NAME, operation.num_qubits, 0, params), record
+    carrier = Instruction(_CARRIER_NAME, operation.num_qubits, 0, params)
+    carrier.definition = operation._definition
+    return carrier, record
 
 
 def decode_library_instruction(carrier: Any, record: Any) -> Any:
-    from qiskit.circuit import Instruction
+    from qiskit.circuit import ControlledGate, Instruction
 
     if (
-        type(carrier) is not Instruction
-        or carrier.name != _CARRIER_NAME
-        or carrier.num_clbits
-        or not isinstance(record, dict)
+        not isinstance(record, dict)
         or not isinstance(record.get("name"), str)
         or not (record.get("label") is None or isinstance(record["label"], str))
     ):
@@ -103,10 +223,40 @@ def decode_library_instruction(carrier: Any, record: Any) -> Any:
     constructor = (
         library_instruction_types().get(kind) if isinstance(kind, str) else None
     )
-    if constructor is None:
+    expected = ControlledGate if kind == "MCMTGate" else Instruction
+    if (
+        constructor is None
+        or type(carrier) is not expected
+        or carrier._name != _CARRIER_NAME
+        or carrier.num_clbits
+    ):
         raise ValueError(_INVALID)
 
-    if kind == "Isometry":
+    definition = carrier._definition
+    if kind == "MCMTGate":
+        controls, targets, state, supplied = (
+            record.get("controls"),
+            record.get("targets"),
+            record.get("control_state"),
+            record.get("definition_supplied"),
+        )
+        if (
+            type(controls) is not int
+            or controls != carrier.num_ctrl_qubits
+            or type(targets) is not int
+            or targets < 1
+            or controls + targets != carrier.num_qubits
+            or type(state) is not int
+            or state != carrier.ctrl_state
+            or type(supplied) is not bool
+            or carrier.base_gate is None
+            or definition is None
+        ):
+            raise ValueError(_INVALID)
+        operation = constructor(carrier.base_gate, controls, targets, ctrl_state=state)
+        if not supplied:
+            definition = None
+    elif kind == "Isometry":
         zero, dirty, epsilon = (
             record.get("zero"),
             record.get("dirty"),
@@ -177,12 +327,122 @@ def decode_library_instruction(carrier: Any, record: Any) -> Any:
         if carrier.params or type(states) is not int:
             raise ValueError(_INVALID)
         operation = constructor(states, carrier.num_qubits)
+    elif kind in _FLAG_GATES:
+        flags = record.get("flags")
+        if (
+            carrier.params
+            or "flags" not in record
+            or (
+                flags is not None
+                and (
+                    not isinstance(flags, list)
+                    or any(type(flag) is not int for flag in flags)
+                )
+            )
+        ):
+            raise ValueError(_INVALID)
+        operation = constructor(carrier.num_qubits - 1, flags)
+    elif kind == "BitwiseXorGate":
+        amount = record.get("amount")
+        if carrier.params or type(amount) is not int:
+            raise ValueError(_INVALID)
+        operation = constructor(carrier.num_qubits, amount)
+    elif kind == "InnerProductGate":
+        if carrier.params or carrier.num_qubits % 2:
+            raise ValueError(_INVALID)
+        operation = constructor(carrier.num_qubits // 2)
+    elif kind == "IntegerComparatorGate":
+        value, geq = record.get("value"), record.get("geq")
+        if carrier.params or type(value) is not int or type(geq) is not bool:
+            raise ValueError(_INVALID)
+        operation = constructor(carrier.num_qubits - 1, value, geq)
+    elif kind == "WeightedSumGate":
+        states, weights = record.get("state_qubits"), record.get("weights")
+        if (
+            carrier.params
+            or type(states) is not int
+            or not isinstance(weights, list)
+            or any(type(weight) is not int for weight in weights)
+        ):
+            raise ValueError(_INVALID)
+        operation = constructor(states, weights)
+    elif kind == "QuadraticFormGate":
+        result, quadratic, linear, offset = (
+            record.get("result_qubits"),
+            record.get("quadratic"),
+            record.get("linear"),
+            record.get("offset"),
+        )
+        if (
+            carrier.params
+            or type(result) is not int
+            or not isinstance(quadratic, list)
+            or not all(
+                isinstance(row, list)
+                and len(row) == len(quadratic)
+                and all(_valid_coefficient(item) for item in row)
+                for row in quadratic
+            )
+            or not isinstance(linear, list)
+            or not all(_valid_coefficient(item) for item in linear)
+            or not _valid_coefficient(offset)
+        ):
+            raise ValueError(_INVALID)
+        operation = constructor(result, quadratic or None, linear or None, offset)
+    elif kind == "PauliEvolutionGate":
+        operation = decode_sparse_evolution(constructor, carrier.params, record)
+    elif kind == "RVGate":
+        basis = record.get("basis")
+        if len(carrier.params) != 3 or not isinstance(basis, str):
+            raise ValueError(_INVALID)
+        operation = constructor(*carrier.params, basis=basis)
+    elif kind == "MSGate":
+        if len(carrier.params) != 1:
+            raise ValueError(_INVALID)
+        operation = constructor(carrier.num_qubits, carrier.params[0])
+    elif kind in (*_ADDERS, "MultiplierGate", "LinearAmplitudeFunctionGate"):
+        states = record.get("state_qubits")
+        if carrier.params or type(states) is not int or states < 1:
+            raise ValueError(_INVALID)
+        if kind == "MultiplierGate":
+            result = record.get("result_qubits")
+            if type(result) is not int:
+                raise ValueError(_INVALID)
+            operation = constructor(states, result)
+        elif kind == "LinearAmplitudeFunctionGate":
+            options = [record.get(key) for key in _FUNCTION_ARRAYS]
+            factor = record.get("rescaling_factor")
+            if (
+                not all(
+                    isinstance(items, list)
+                    and items
+                    and all(
+                        type(item) in (int, float) and isfinite(item) for item in items
+                    )
+                    for items in options
+                )
+                or not isinstance(factor, (int, float))
+                or not isfinite(factor)
+            ):
+                raise ValueError(_INVALID)
+            slope, offset, domain, image, breakpoints = cast(list[list[float]], options)
+            operation = constructor(
+                states,
+                slope,
+                offset,
+                tuple(domain),
+                tuple(image),
+                rescaling_factor=factor,
+                breakpoints=breakpoints,
+            )
+        else:
+            operation = constructor(states)
     else:
         raise ValueError(_INVALID)
 
     if operation.num_qubits != carrier.num_qubits:
         raise ValueError(_INVALID)
-    operation.definition = carrier.definition
+    operation.definition = definition
     operation.name = record["name"]
     operation.label = record.get("label")
     return operation

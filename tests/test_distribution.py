@@ -811,6 +811,38 @@ def test_distance_metrics_stay_exact_at_subnormal_magnitudes():
     assert ks_1d(x1, x2) == pytest.approx(1.0, rel=1e-12, abs=0.0)
 
 
+def test_emd_raises_when_cdf_rounding_hides_overflow():
+    maximum = float(np.finfo(float).max)
+    weights = [1.0, 1.0 - 2.0**-52, 2.0**-54]
+    area = 2 * Fraction(maximum) / sum(map(Fraction, weights))
+
+    with pytest.raises(OverflowError):
+        float(area)
+    with np.errstate(all="raise"), pytest.raises(ValueError, match="not finite"):
+        emd_1d([-maximum, maximum, maximum], [maximum], weights)
+
+
+@pytest.mark.parametrize(
+    ("distance", "weight", "other_weight", "width", "power"),
+    [
+        (emd_1d, 1.0, 1.0 - 2.0**-53, 1, 1),
+        (cvm_1d, 0.23570226039551584, 0.7642977396044841, 9, 2),
+    ],
+)
+def test_subnormal_distance_rounds_after_exact_integration(
+    distance, weight, other_weight, width, power
+):
+    tiny = float(np.finfo(float).smallest_subnormal)
+    endpoint = width * tiny
+    weights = [weight, other_weight]
+    cdf = Fraction(weight) / sum(map(Fraction, weights))
+    expected = float(Fraction(endpoint) * cdf**power)
+
+    assert expected == tiny
+    with np.errstate(all="raise"):
+        assert distance([0.0, endpoint], [endpoint], weights) == expected
+
+
 def test_integrate_piecewise_constant_allows_a_flat_grid_segment():
     """ "Non-decreasing" admits repeated grid points, which contribute nothing.
 

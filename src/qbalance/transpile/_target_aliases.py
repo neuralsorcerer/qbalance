@@ -6,7 +6,7 @@
 
 from typing import Any
 
-from qiskit.circuit import Barrier, ControlFlowOp, Gate
+from qiskit.circuit import Barrier, ControlFlowOp, Gate, Store
 from qiskit.circuit.library import CXGate, RXGate, SwapGate, XGate
 from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.transpiler import AnalysisPass, TransformationPass
@@ -198,7 +198,7 @@ class CheckTargetAliasBasis(AnalysisPass):
     def _in_basis(self, dag: Any, physical: tuple[int, ...]) -> bool:
         for node in dag.op_nodes():
             operation = node.op
-            if isinstance(operation, Barrier):
+            if isinstance(operation, (Barrier, Store)):
                 continue
             qubits = tuple(physical[dag.find_bit(bit).index] for bit in node.qargs)
             source = (

@@ -190,17 +190,19 @@ def run_ensemble(
     """Run a compiled ensemble and apply the requested mitigation.
 
     A twirl only suppresses noise averaged over its instances, so the shot
-    budget is split across all of them (see ``split_shots``), instance ``i``
-    runs with ``seed_simulator=seed + i``, and each instance's counts are
-    untwirled with its own flip map before they are merged. Real circuit
-    members share the count-key format of the first such sampled member.
+    budget is split across all of them (see ``split_shots``). Simulator stream
+    indices start at zero and each instance's counts are untwirled with its own
+    flip map before they are merged. Real circuit members share the count-key
+    format of the first such sampled member.
 
     M3 corrects each instance's counts as measured and untwirls afterwards,
     because its calibration describes the physical readout channel.  ZNE folds
     every instance at each factor and reruns it with the same share. Each
-    folded run uses a fresh seed, including repeated folds. Specifically, the
-    ``j``-th folded sample (starting at 1) runs instance ``i`` with seed
-    ``seed + j * len(instances) + i``. Simulator seeds wrap modulo ``2**63``.
+    folded run uses a fresh stream, including repeated folds. Specifically, the
+    ``j``-th folded sample (starting at 1) runs instance ``i`` at stream index
+    ``j * len(instances) + i``. An odd stride separates the derived seeds modulo
+    ``2**63`` while preserving the caller's base seed at stream index zero.
+    M3 calibration jobs use negative stream indices.
     A factor that realizes 1 reuses the unfolded runs. The fit uses the
     realized factors. The factors and degree are checked before any folded
     circuit runs, so an invalid ZNE configuration keeps the raw counts.
@@ -280,7 +282,7 @@ def run_ensemble(
                 raw_counts,
                 [flip_map for _, _, flip_map, _ in runs],
                 measured_qubits=measured_qubits,
-                seed=_offset_simulator_seed(seed, 0),
+                seed=_offset_simulator_seed(seed, -1),
                 clbits=clbits,
             )
         except Exception as e:

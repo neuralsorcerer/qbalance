@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 from contextlib import suppress
@@ -44,7 +43,7 @@ def load_matrix(path: Path) -> Dict[str, Any]:
     source = Path(path)
     try:
         data = load_json(source)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except ValueError as exc:
         raise ValueError(f"Invalid matrix JSON in {source}: {exc}") from exc
     except OSError as exc:
         raise ValueError(f"Could not read matrix JSON from {source}: {exc}") from exc
@@ -346,8 +345,8 @@ def aggregate(rows: List[Dict[str, Any]]) -> Dict[str, float]:
 
     These are the means of ``depth``, ``two_qubit_ops``, ``estimated_error``
     and ``compile_time_s``, each over the rows whose metric is present and
-    finite, and NaN when no row has one; a failed trial therefore does not drag a mean
-    toward zero.
+    finite, and NaN when no row has one. A mean outside the float range
+    is returned as signed infinity.
 
     Args:
         rows: Matrix result rows, each with a ``metrics`` mapping.
@@ -370,14 +369,18 @@ def _metric_means(rows: List[Dict[str, Any]]) -> Dict[str, Fraction | None]:
             continue
         for key in keys:
             raw = metrics.get(key)
-            number = finite_float_or_none(raw)
-            if number is None:
-                continue
-            numerator, denominator = (
-                (int(raw), 1)
-                if isinstance(raw, Integral)
-                else number.as_integer_ratio()
-            )
+            if type(raw) is int:
+                # Counts from nested static loops can exceed the float range.
+                numerator, denominator = raw, 1
+            else:
+                number = finite_float_or_none(raw)
+                if number is None:
+                    continue
+                numerator, denominator = (
+                    (int(raw), 1)
+                    if isinstance(raw, Integral)
+                    else number.as_integer_ratio()
+                )
             grouped = terms[key]
             grouped[denominator] = grouped.get(denominator, 0) + numerator
             counts[key] += 1
@@ -396,15 +399,21 @@ def _metric_means(rows: List[Dict[str, Any]]) -> Dict[str, Fraction | None]:
 
 
 def _display_means(means: Mapping[str, Fraction | None]) -> Dict[str, float]:
-    return {
-        key: float(value) if value is not None else float("nan")
-        for key, value in means.items()
-    }
+    displayed = {}
+    for key, value in means.items():
+        if value is None:
+            displayed[key] = float("nan")
+            continue
+        try:
+            displayed[key] = float(value)
+        except OverflowError:
+            displayed[key] = float("inf") if value > 0 else float("-inf")
+    return displayed
 
 
 def _report_tables(
     results: List[Dict[str, Any]],
-) -> Iterator[tuple[str, list[tuple[str, Dict[str, float], str]]]]:
+) -> Iterator[tuple[str, list[tuple[str, Dict[str, str], str]]]]:
     """Group validated trials and order strategy rows by their exact means."""
     grouped: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     for row in results:
@@ -423,5 +432,13 @@ def _report_tables(
             )
         )
         yield backend, [
-            (label, _display_means(means), failures) for label, means, failures in items
+            (
+                label,
+                {
+                    key: f"{value:.4g}" if value is not None else "nan"
+                    for key, value in means.items()
+                },
+                failures,
+            )
+            for label, means, failures in items
         ]

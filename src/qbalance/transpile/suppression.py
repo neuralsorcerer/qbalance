@@ -91,6 +91,15 @@ def _clear_schedule(circuit: Any) -> None:
         circuit._duration = None
 
 
+def _restore_layout(result: Any, source: Any) -> Any:
+    """Restore the virtual-to-physical mapping after a wire-preserving transform."""
+    if getattr(result, "_layout", None) is None:
+        layout = getattr(source, "_layout", None)
+        if layout is not None:
+            result._layout = layout
+    return result
+
+
 def _first_unsupported_gate(
     circuit: Any,
     target: Any,
@@ -267,9 +276,14 @@ def build_twirl_translator(basis: list[str], target: Any = None) -> Any:
     from qiskit import QuantumCircuit
     from qiskit.circuit import EquivalenceLibrary
     from qiskit.circuit.equivalence_library import SessionEquivalenceLibrary
-    from qiskit.circuit.library import IGate, XGate, YGate, ZGate
+    from qiskit.circuit.library import IGate, SXGate, XGate, YGate, ZGate
     from qiskit.transpiler import PassManager
     from qiskit.transpiler.passes import BasisTranslator
+
+    from qbalance.transpile._target_operations import (
+        make_target_alias_gate,
+        target_alias_name_is_safe,
+    )
 
     # Qiskit's one-qubit synthesizer can leave inserted Paulis untouched
     # when the target's basis is not universal, even when these exact
@@ -288,6 +302,16 @@ def build_twirl_translator(basis: list[str], target: Any = None) -> Any:
     x_from_sx.sx(0)
     x_from_sx.sx(0)
     library.add_equivalence(XGate(), x_from_sx)
+    sx = SXGate()
+    for name in _registered_gate_names(target).get("sx", ()):
+        if (
+            name != sx.name
+            and target_alias_name_is_safe(name, sx)
+            and _gate_registration_supported(target, name, sx, None)
+        ):
+            physical_sx = QuantumCircuit(1)
+            physical_sx.append(make_target_alias_gate(name, sx), [0])
+            library.add_equivalence(sx, physical_sx)
     z = QuantumCircuit(1)
     z.h(0)
     z.x(0)
@@ -441,9 +465,7 @@ def translate_twirled_instances(
                     f"{transform} uses unsupported {name!r} on {qubits}"
                 )
             translated = recovered
-        if getattr(translated, "_layout", None) is None:
-            translated._layout = getattr(instance, "_layout", None)
-        instances[index] = translated
+        instances[index] = _restore_layout(translated, instance)
     return instances
 
 
@@ -496,6 +518,7 @@ def apply_pauli_twirling(
     instances = out if isinstance(out, list) else [out]
     instances = translate_twirled_instances(instances, target, transform="Pauli twirl")
     for instance in instances:
+        _restore_layout(instance, circuit)
         _clear_schedule(instance)
     return instances
 
@@ -857,9 +880,10 @@ def build_dd_pass_manager(backend: Any, sequence: str = "XY4") -> Any:
     pm.append(dd_pass)
     if restore:
         pm.append(restore)
-    from qbalance.transpile._dd_padding import preserve_padding_clbits
+    if callable(getattr(pm, "to_flow_controller", None)):
+        from qbalance.transpile._dd_padding import preserve_padding_clbits
 
-    preserve_padding_clbits(pm)
+        preserve_padding_clbits(pm)
     return pm
 
 
@@ -931,6 +955,8 @@ def apply_measurement_twirling(
         # Appending an X after the measurement would not flip the result.
         return circuit.copy(), flip_map
 
+    from qiskit.circuit import Measure, Operation
+
     # Measurement twirling is only semantics-preserving for the terminal
     # measurement block when correction is represented as a final count-key
     # permutation. Mid-circuit measurements may feed classical control flow or
@@ -942,6 +968,7 @@ def apply_measurement_twirling(
     for index, (inst, qargs, cargs) in enumerate(data):
         should_twirl = (
             getattr(inst, "name", "") == "measure"
+            and (isinstance(inst, Measure) or not isinstance(inst, Operation))
             and len(qargs) == 1
             and len(cargs) == 1
             and is_terminal_measurement(data, index)
@@ -960,7 +987,7 @@ def apply_measurement_twirling(
             qc.x(qargs[0])
         qc.append(inst, qargs, cargs)
     _clear_schedule(qc)
-    return qc, flip_map
+    return _restore_layout(qc, circuit), flip_map
 
 
 def apply_measurement_untwirl_counts(

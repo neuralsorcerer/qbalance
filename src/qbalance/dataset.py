@@ -10,12 +10,14 @@ import hashlib
 import json
 import math
 import re
+from copy import copy
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 from fractions import Fraction
 from io import BufferedRandom, BytesIO
 from numbers import Rational
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import (
     Any,
     Dict,
@@ -36,6 +38,7 @@ from qbalance.errors import OptionalDependencyError
 from qbalance.logging import get_logger
 from qbalance.utils import (
     _circuit_schedule,
+    _grant_directory_owner_access,
     dump_json,
     linked_path_targets,
     load_json,
@@ -49,8 +52,9 @@ from qbalance.utils import (
 log = get_logger(__name__)
 
 _SCHEDULED_INDEX_VERSION = 2
+# Qiskit's QASM 2 line comments run through LF, including any bare CRs.
 _QASM_INCLUDE = re.compile(
-    rb'//[^\r\n]*|"[^"\r\n]*"|\binclude\b(?:\s|//[^\r\n]*)*"([^"\r\n]*)"'
+    rb'//[^\n]*|"[^"\r\n]*"|\binclude\b(?:\s|//[^\n]*)*"([^"\r\n]*)"'
 )
 
 
@@ -66,12 +70,24 @@ def _load_qasm_snapshot(payload: bytes, path: Path) -> Any:
     """Parse bytes using the same include search as Qiskit's file loader."""
     from qiskit import qasm2
 
-    return qasm2.loads(
-        payload.decode("utf-8"),
-        include_path=(*qasm2.LEGACY_INCLUDE_PATH, path.parent),
-        custom_instructions=qasm2.LEGACY_CUSTOM_INSTRUCTIONS,
-        custom_classical=qasm2.LEGACY_CUSTOM_CLASSICAL,
-    )
+    options = {
+        "include_path": (*qasm2.LEGACY_INCLUDE_PATH, path.parent),
+        "custom_instructions": qasm2.LEGACY_CUSTOM_INSTRUCTIONS,
+        "custom_classical": qasm2.LEGACY_CUSTOM_CLASSICAL,
+    }
+    try:
+        program = payload.decode("utf-8")
+    except UnicodeDecodeError:
+        # The file parser accepts arbitrary bytes inside comments. Keep the
+        # checked bytes and the source file's include search order.
+        with TemporaryDirectory(prefix="qbalance-qasm-") as temporary:
+            directory = Path(temporary)
+            _grant_directory_owner_access(directory)
+            snapshot = directory / "snapshot.qasm"
+            snapshot.write_bytes(payload)
+            snapshot.chmod(0o600)
+            return qasm2.load(snapshot, include_input_directory=None, **options)
+    return qasm2.loads(program, **options)
 
 
 def _directory_identity(path: Path, index_name: str) -> tuple[int, ...] | None:
@@ -139,9 +155,11 @@ class CircuitRecord:
 
     def _verify_artifact_digest(self, digest: str) -> None:
         schedule_digest = self._schedule_digest()
-        if schedule_digest is not None and digest != schedule_digest:
+        if schedule_digest is not None and (
+            not isinstance(schedule_digest, str) or digest != schedule_digest.lower()
+        ):
             raise ValueError("QPY file does not match its schedule")
-        if self.artifact_sha256 is not None and digest != self.artifact_sha256:
+        if self.artifact_sha256 is not None and digest != self.artifact_sha256.lower():
             raise ValueError(
                 f"{self.format.upper()} file does not match its dataset digest"
             )
@@ -171,6 +189,14 @@ def _index_digest(index: dict[str, Any]) -> str:
     return stable_hash_str(canonical)
 
 
+@dataclass(frozen=True)
+class _EvaluatedArtifact:
+    """Input bytes and any include definitions observed during adjustment."""
+
+    sha256: str
+    include_circuit: Any = None
+
+
 @dataclass
 class CircuitDataset:
     """Dataset of serialized circuits with metadata.
@@ -196,6 +222,9 @@ class CircuitDataset:
     _root_identity: tuple[int, ...] | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _evaluated_artifacts: dict[str, _EvaluatedArtifact] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __len__(self) -> int:
         """Return the number of records."""
@@ -219,6 +248,18 @@ class CircuitDataset:
         view = CircuitDataset(self.root, records)
         view._root_identity = self._root_identity
         return view
+
+    def _load_for_evaluation(self) -> tuple[list[Any], dict[str, _EvaluatedArtifact]]:
+        """Capture evaluated inputs that are not fully fixed by the index."""
+        artifacts: dict[str, _EvaluatedArtifact] = {}
+        if all(
+            rec.format == "qpy" and rec._has_artifact_digest() for rec in self.records
+        ):
+            return self.load_circuits(), artifacts
+        # One adjustment owns its snapshots even when a dataset is shared.
+        view = copy(self)
+        view._evaluated_artifacts = artifacts
+        return view.load_circuits(), artifacts
 
     def load_circuits(self) -> List[Any]:
         """Deserialize every record's circuit, in dataset order.
@@ -256,11 +297,17 @@ class CircuitDataset:
             # loader can hit names the offending record.
             try:
                 payload = None
-                if rec._has_artifact_digest():
+                digest = None
+                has_digest = rec._has_artifact_digest()
+                capture = self._evaluated_artifacts is not None and (
+                    rec.format == "qasm" or not has_digest
+                )
+                if has_digest or capture:
                     # Check and deserialize one snapshot, even if an open
                     # artifact is rewritten between verification and parsing.
                     payload = path.read_bytes()
-                    rec._verify_artifact_digest(stable_hash_bytes(payload))
+                    digest = stable_hash_bytes(payload)
+                    rec._verify_artifact_digest(digest)
                 if rec.format == "qpy":
                     if payload is None:
                         with path.open("rb") as f:
@@ -283,6 +330,18 @@ class CircuitDataset:
                 raise ValueError(
                     f"Empty QPY file: record at index {index} ({rec.name!r}) has "
                     f"no circuit in {rec.artifact!r}"
+                )
+            if capture:
+                assert self._evaluated_artifacts is not None
+                assert digest is not None and payload is not None
+                # Include files are not covered by the program's digest.
+                includes = (
+                    loaded[0].copy()
+                    if rec.format == "qasm" and _has_custom_qasm_includes(payload)
+                    else None
+                )
+                self._evaluated_artifacts[rec.name] = _EvaluatedArtifact(
+                    digest, includes
                 )
             circuits.append(loaded[0])
         self._verify_root()
@@ -451,19 +510,24 @@ def _is_safe_artifact_path(artifact: str) -> bool:
     return component not in {"", ".", ".."}
 
 
+def _artifact_name_key(artifact: str) -> str:
+    """Compare filenames across case-insensitive and normalizing filesystems."""
+    return normalize("NFC", artifact.casefold())
+
+
 def _build_unique_artifact(
     base_name: str, used_artifacts: set[str], *, extension: str = "qpy"
 ) -> str:
-    """Return an artifact filename not yet taken, ignoring case.
+    """Return an artifact filename unique across case and Unicode normalization.
 
     macOS and Windows filesystems are case-insensitive by default, so
     ``Bell.qpy`` and ``bell.qpy`` are one file there: the second circuit would
     overwrite the first while both records still pointed at it.  Uniqueness is
-    therefore decided on the case-folded name.
+    therefore decided on the normalized, case-folded name.
 
     Args:
         base_name: Sanitized artifact stem.
-        used_artifacts: Case-folded artifact names already assigned.
+        used_artifacts: Normalized, case-folded artifact names already assigned.
         extension: Artifact format suffix without a leading dot.
 
     Returns:
@@ -474,7 +538,7 @@ def _build_unique_artifact(
     while True:
         stem = base_name if suffix == 0 else f"{base_name}_{suffix}"
         artifact = f"{stem}.{extension}"
-        if artifact.casefold() not in used_artifacts:
+        if _artifact_name_key(artifact) not in used_artifacts:
             return artifact
         suffix += 1
 
@@ -496,24 +560,22 @@ def _is_portable_artifact_name(artifact: str) -> bool:
 
 def _unique_export_records(records: Sequence[CircuitRecord]) -> list[CircuitRecord]:
     """Give copied records distinct, portable artifact filenames."""
-
-    def key(artifact: str) -> str:
-        return normalize("NFC", artifact.casefold())
-
     copied_records = []
-    used = {key(DATASET_INDEX)}
-    reserved = used | {key(record.artifact) for record in records}
+    used = {_artifact_name_key(DATASET_INDEX)}
+    reserved = used | {_artifact_name_key(record.artifact) for record in records}
     for record in records:
         artifact = record.artifact
-        if key(artifact) in used or not _is_portable_artifact_name(artifact):
+        if _artifact_name_key(artifact) in used or not _is_portable_artifact_name(
+            artifact
+        ):
             stem = _sanitize_artifact_stem(
                 Path(artifact.rstrip(" .")).stem, fallback="circuit"
             )
             artifact = _build_unique_artifact(stem, reserved, extension=record.format)
             record = replace(record, artifact=artifact)
-            reserved.add(key(artifact))
+            reserved.add(_artifact_name_key(artifact))
         copied_records.append(record)
-        used.add(key(artifact))
+        used.add(_artifact_name_key(artifact))
     return copied_records
 
 
@@ -652,7 +714,7 @@ def _save_dataset(
 
             safe_stem = _sanitize_artifact_stem(name, fallback=f"circuit_{i}")
             artifact = _build_unique_artifact(safe_stem, used_artifacts)
-            used_artifacts.add(artifact.casefold())
+            used_artifacts.add(_artifact_name_key(artifact))
             out = tmp_dir / artifact
             schedule = _circuit_schedule(qc)
             with out.open("w+b") as f:
@@ -691,7 +753,8 @@ def load_dataset(dataset_dir: Path) -> CircuitDataset:
     record needs a unique non-empty ``name``, a unique ``artifact`` that is
     a plain file name present in the directory, a ``format`` of ``"qpy"``
     or ``"qasm"``, and ``metadata`` and ``schedule`` that are objects or
-    ``null`` if supplied.
+    ``null`` if supplied. Versions 1 and 2 are supported. An index without
+    a version is read as version 1.
 
     Args:
         dataset_dir: Directory holding ``qbalance_dataset.json``.
@@ -719,9 +782,13 @@ def _load_dataset(
         raise ValueError("Dataset index must be a JSON object.")
     if (
         expected_index_digest is not None
-        and _index_digest(idx) != expected_index_digest
+        and _index_digest(idx) != expected_index_digest.lower()
     ):
         raise ValueError("Dataset index does not match the balanced workload results.")
+
+    version = idx.get("version", 1)
+    if type(version) is not int or version not in (1, _SCHEDULED_INDEX_VERSION):
+        raise ValueError(f"Dataset index has an unsupported version: {version!r}.")
 
     records_data = idx.get("records")
     if not isinstance(records_data, list):
@@ -774,9 +841,7 @@ def _load_dataset(
             raise ValueError(f"Record at index {i} has non-object metadata.")
 
         schedule = (
-            raw_record.get("schedule")
-            if idx.get("version") == _SCHEDULED_INDEX_VERSION
-            else None
+            raw_record.get("schedule") if version == _SCHEDULED_INDEX_VERSION else None
         )
         if schedule is not None and not isinstance(schedule, dict):
             raise ValueError(f"Record at index {i} has non-object schedule.")

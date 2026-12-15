@@ -4,6 +4,7 @@ import errno
 import json
 import multiprocessing
 import os
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from io import BytesIO
@@ -379,6 +380,55 @@ def test_cache_metadata_recovery_without_hard_links(
         assert list(entry.dir.glob(".qbalance-cache-*")) == []
 
 
+@pytest.mark.parametrize("fail_at", [None, "meta.json", "compiled.qpy"])
+def test_cache_recovers_unreadable_metadata_without_hard_links(
+    tmp_path, monkeypatch, fail_at
+):
+    from qbalance import cache
+
+    entry = get_entry("unreadable-cache", tmp_path)
+    original = QuantumCircuit(1, name="original")
+    replacement = QuantumCircuit(1, name="replacement")
+    save_compiled(entry, original, {"source": "original"})
+    metadata = entry.dir / "meta.json"
+    if os.name == "posix":
+        metadata.chmod(0)
+    previous = metadata.stat()
+    link, copy, write = cache.os.link, cache.shutil.copy2, cache.atomic_write_bytes
+
+    def reject_metadata_link(source, destination):
+        if source == metadata:
+            raise OSError(errno.EOPNOTSUPP, "hard links are unavailable")
+        return link(source, destination)
+
+    def reject_metadata_copy(source, destination, **kwargs):
+        if source == metadata:
+            raise PermissionError(errno.EACCES, "cache metadata is unreadable")
+        return copy(source, destination, **kwargs)
+
+    def write_with_failure(path, payload):
+        if path.name == fail_at:
+            raise OSError(errno.ENOSPC, "cache publication failed")
+        write(path, payload)
+
+    monkeypatch.setattr(cache.os, "link", reject_metadata_link)
+    monkeypatch.setattr(cache.shutil, "copy2", reject_metadata_copy)
+    monkeypatch.setattr(cache, "atomic_write_bytes", write_with_failure)
+    if fail_at is None:
+        save_compiled(entry, replacement, {"source": "replacement"})
+        assert load_compiled(entry) == (replacement, {"source": "replacement"})
+    else:
+        with pytest.raises(OSError, match="cache publication failed"):
+            save_compiled(entry, replacement, {"source": "replacement"})
+        assert os.path.samestat(metadata.stat(), previous)
+        assert stat.S_IMODE(metadata.stat().st_mode) == stat.S_IMODE(previous.st_mode)
+        if os.name == "posix":
+            metadata.chmod(stat.S_IRUSR)
+        assert load_compiled(entry) == (original, {"source": "original"})
+
+    assert {path.name for path in entry.dir.iterdir()} == {"compiled.qpy", "meta.json"}
+
+
 def _numeric_metrics():
     return {
         "depth": np.int64(3),
@@ -604,6 +654,20 @@ def test_cache_rejects_conflicting_spellings_for_the_same_measurement_flip(tmp_p
     metadata.write_text(json.dumps(payload), encoding="utf-8")
 
     with pytest.raises(ValueError, match="conflicting values for bit 0"):
+        load_compiled(entry)
+
+
+def test_cache_rejects_repeated_json_measurement_flip_keys(tmp_path):
+    circuit = QuantumCircuit(1, 1)
+    circuit.measure(0, 0)
+    entry = get_entry("duplicate-key", tmp_path)
+    save_compiled(entry, circuit, {"measurement_flip_map": {0: 1}})
+    metadata = entry.dir / "meta.json"
+    digest, _ = json.loads(metadata.read_bytes())
+    conflicting = '{"measurement_flip_map": {"0": 1, "0": 0}}'
+    metadata.write_text(f"[{json.dumps(digest)}, {conflicting}]", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Duplicate key '0' in cache metadata"):
         load_compiled(entry)
 
 
@@ -2506,6 +2570,22 @@ def test_legacy_dataset_still_ignores_unknown_record_fields(tmp_path):
     assert getattr(restored.load_circuits()[0], "op_start_times", None) is None
 
 
+@pytest.mark.parametrize("version", [3, "2", True])
+def test_dataset_rejects_index_versions_that_could_discard_schedule(tmp_path, version):
+    from qbalance.dataset import DATASET_INDEX
+
+    dataset = save_dataset(tmp_path / "dataset", [_scheduled_bell()])
+    index_path = dataset.root / DATASET_INDEX
+    index = json.loads(index_path.read_bytes())
+    assert index["version"] == 2
+    assert index["records"][0]["schedule"]["qpy_sha256"]
+    index["version"] = version
+    index_path.write_text(json.dumps(index), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Dataset index has an unsupported version"):
+        load_dataset(dataset.root)
+
+
 @pytest.mark.parametrize("invalid_field", ["circuits", "metadata"])
 def test_invalid_cache_update_keeps_previous_entry(tmp_path, invalid_field):
     entry = get_entry("b" * 64, tmp_path)
@@ -3539,6 +3619,62 @@ def test_load_balanced_workload_names_an_unreadable_dataset(tmp_path):
         load_balanced_workload(destination)
 
 
+def test_workload_rejects_duplicate_keys_in_bound_dataset_index(tmp_path):
+    from qbalance.dataset import DATASET_INDEX
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow.workload import BalancedWorkload, load_balanced_workload
+
+    circuit = QuantumCircuit(1, name="input")
+    dataset = save_dataset(tmp_path / "source", [circuit])
+    balanced = BalancedWorkload(
+        dataset, "fake:generic:2", {"input": Strategy(StrategySpec(), {})}
+    )
+    output = tmp_path / "output"
+    balanced.save(output)
+    index = output / "dataset" / DATASET_INDEX
+    original = index.read_text(encoding="utf-8")
+    ambiguous = original.replace(
+        '"artifact": "input.qpy"', '"artifact": "other.qpy", "artifact": "input.qpy"'
+    )
+    assert ambiguous != original
+    assert json.loads(ambiguous) == json.loads(original)
+    index.write_text(ambiguous, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Duplicate key 'artifact'"):
+        load_balanced_workload(output)
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_workload_accepts_uppercase_hex_digests(tmp_path, scheduled):
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow.workload import BalancedWorkload, load_balanced_workload
+
+    circuit = _scheduled_bell() if scheduled else QuantumCircuit(1, name="plain")
+    dataset = save_dataset(tmp_path / "source", [circuit])
+    record = dataset.records[0]
+    if scheduled:
+        assert record.schedule is not None
+        record.schedule["qpy_sha256"] = record.schedule["qpy_sha256"].upper()
+    else:
+        assert record.artifact_sha256 is not None
+        record.artifact_sha256 = record.artifact_sha256.upper()
+    balanced = BalancedWorkload(
+        dataset, "fake:generic:2", {record.name: Strategy(StrategySpec(), {})}
+    )
+    output = tmp_path / "output"
+    balanced.save(output)
+    results = output / "results.json"
+    payload = json.loads(results.read_bytes())
+    payload["dataset_index_sha256"] = payload["dataset_index_sha256"].upper()
+    results.write_text(json.dumps(payload), encoding="utf-8")
+
+    (reloaded,) = load_balanced_workload(output).dataset.load_circuits()
+    assert reloaded == circuit
+    assert getattr(reloaded, "op_start_times", None) == getattr(
+        circuit, "op_start_times", None
+    )
+
+
 @pytest.mark.parametrize("archive", [False, True], ids=["directory", "zip"])
 @pytest.mark.parametrize("file_format", ["qpy", "qasm"])
 def test_balanced_workload_rejects_swapped_same_name_dataset(
@@ -3591,12 +3727,13 @@ def test_balanced_workload_rejects_swapped_same_name_dataset(
         load_balanced_workload(original)
 
 
-def test_digest_bound_qasm_preserves_local_includes(tmp_path):
+@pytest.mark.parametrize("comment", [b"", b"// legacy note: \xff\n"])
+def test_digest_bound_qasm_preserves_local_includes(tmp_path, comment):
     from qbalance.dataset import CircuitRecord
     from qbalance.utils import stable_hash_bytes
 
     program = 'OPENQASM 2.0; include "local.inc"; qreg q[1]; local q[0];'
-    payload = program.encode("ascii")
+    payload = comment + program.encode("ascii")
     artifact = tmp_path / "circuit.qasm"
     artifact.write_bytes(payload)
     dataset = CircuitDataset(
@@ -3617,6 +3754,40 @@ def test_digest_bound_qasm_preserves_local_includes(tmp_path):
     artifact.write_bytes(payload + b"\n")
     with pytest.raises(ValueError, match="QASM file does not match its dataset digest"):
         dataset.load_circuits()
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [b"legacy note: \xff", b'continued after CR\rinclude "missing.inc";'],
+    ids=["non-utf8-byte", "bare-cr"],
+)
+def test_workload_preserves_qasm_with_legacy_comment_bytes(tmp_path, comment):
+    from qbalance.dataset import CircuitRecord
+    from qbalance.strategies import StrategySpec
+    from qbalance.workflow.workload import Workload, load_balanced_workload
+
+    source = tmp_path / "source"
+    source.mkdir()
+    program = (
+        b"OPENQASM 2.0; // " + comment + b'\ninclude "qelib1.inc"; qreg q[1]; x q[0];'
+    )
+    artifact = source / "circuit.qasm"
+    artifact.write_bytes(program)
+    dataset = CircuitDataset(source, [CircuitRecord("circuit", artifact.name, "qasm")])
+    expected = dataset.load_circuits()
+
+    balanced = (
+        Workload.from_dataset(dataset)
+        .set_target("fake:generic:2")
+        .adjust(strategies=[StrategySpec()], cache_root=tmp_path / "cache")
+    )
+    output = tmp_path / "output"
+    balanced.save(output)
+    artifact.unlink()
+    copied = load_balanced_workload(output).dataset
+
+    assert (copied.root / artifact.name).read_bytes() == program
+    assert copied.load_circuits() == expected
 
 
 @pytest.mark.parametrize("archive", [False, True], ids=["directory", "zip"])

@@ -4,7 +4,7 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Preserve a transpilation layout in the QPY ancilla graph."""
+"""Preserve a transpilation layout in the QPY wire graph."""
 
 from __future__ import annotations
 
@@ -100,7 +100,7 @@ def encode_layout(
     bit_id: Callable[[Qubit], int],
     register_id: Callable[[QuantumRegister], int],
 ) -> dict[str, Any] | None:
-    """Save layout order, positions, and references to the scoped ancilla graph."""
+    """Save layout order, positions, and references to the scoped wire graph."""
     if layout is None:
         return None
 

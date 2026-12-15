@@ -699,6 +699,89 @@ def test_bandit_proposal_is_deterministic_for_a_given_seed():
     assert run() == run()
 
 
+@pytest.mark.parametrize("noise_variance", [1.0, 1e-24])
+def test_bandit_preserves_a_finite_observation_residual(noise_variance):
+    from fractions import Fraction
+
+    high = StrategySpec(optimization_level=1)
+    low = StrategySpec(optimization_level=0)
+
+    class MeanDraw:
+        def standard_normal(self, size):
+            return np.zeros(size)
+
+    scores = [1e308, 1.0, -1e308]
+    # Three observations of (1, 1) have mean weights sum(y) / (sigma2 + 6).
+    mean = sum(map(Fraction, scores)) / (Fraction(noise_variance) + 6)
+    assert mean > 0
+    for order in permutations(scores):
+        searcher = BanditSearcher(sigma2=noise_variance)
+        for score in order:
+            searcher.observe(high, score)
+        with np.errstate(all="raise"):
+            assert searcher.propose([high, low], rng=MeanDraw()) is low
+        if noise_variance == 1.0:
+            actual, _ = searcher._posterior()
+            np.testing.assert_allclose(actual[:2], float(mean), rtol=1e-14, atol=0)
+
+
+def test_bandit_ranks_adjacent_large_integer_twirls():
+    smaller = StrategySpec(pauli_twirling=True, num_twirls=2**53)
+    larger = StrategySpec(pauli_twirling=True, num_twirls=2**53 + 1)
+
+    class PositiveTwirlWeight:
+        def standard_normal(self, size):
+            draw = np.zeros(size)
+            draw[6] = 1
+            return draw
+
+    proposal = BanditSearcher().propose([larger, smaller], rng=PositiveTwirlWeight())
+    assert proposal is smaller
+
+
+def test_bandit_preserves_a_weakly_observed_twirl_direction():
+    from fractions import Fraction
+
+    count = 10**8
+    smaller = StrategySpec(pauli_twirling=True, num_twirls=count)
+    larger = StrategySpec(pauli_twirling=True, num_twirls=count + 1)
+    noise = 1e-24
+    searcher = BanditSearcher(sigma2=noise)
+    searcher.observe(smaller, 1.0)
+    searcher.observe(larger, 0.0)
+
+    # With the same intercept, optimization level, and twirl flag on both
+    # rows, their three weights contribute a combined intercept of variance 3.
+    # Compute the slope mean and variance from that two-dimensional system.
+    prior = Fraction(noise)
+    intercept_precision = 2 + prior / 3
+    cross = 2 * count + 1
+    slope_precision = count**2 + (count + 1) ** 2 + prior
+    determinant = intercept_precision * slope_precision - cross**2
+    slope = (intercept_precision * count - cross) / determinant
+    variance = prior * intercept_precision / determinant
+    size = len(_featurize(smaller))
+
+    class MeanDraw:
+        def standard_normal(self, size):
+            return np.zeros(size)
+
+    with np.errstate(all="raise"):
+        assert searcher.propose([smaller, larger], rng=MeanDraw()) is larger
+    mean = searcher._draw_weights(np.zeros(size))
+    assert mean[6] == pytest.approx(float(slope), rel=1e-7)
+
+    centered = BanditSearcher(sigma2=noise)
+    centered.observe(smaller, 0.0)
+    centered.observe(larger, 0.0)
+    perturbations = np.array(
+        [centered._draw_weights(vector)[6] for vector in np.eye(size)]
+    )
+    assert perturbations @ perturbations == pytest.approx(
+        float(variance), rel=1e-7, abs=0
+    )
+
+
 @pytest.mark.parametrize(
     ("observed", "worse", "better", "seed"),
     [

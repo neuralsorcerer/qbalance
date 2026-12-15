@@ -28,10 +28,14 @@ class _CalibrationSimulator:
     that falls outside the target basis is translated on its physical wires.
     """
 
-    def __init__(self, backend: Any, seed: Optional[int], *, target: Any):
+    def __init__(
+        self, backend: Any, seed: Optional[int], *, target: Any, x_replacement: Any
+    ):
         self._backend = backend
         self._seed = None if seed is None else int(seed)
         self._target = target
+        self._x_replacement = x_replacement
+        self._jobs = 0
 
     def __getattr__(self, name: str) -> Any:
         # Read the wrapped backend from __dict__: before __init__ has set it
@@ -45,19 +49,32 @@ class _CalibrationSimulator:
 
     def run(self, run_input: Any, **options: Any) -> Any:
         """Run the calibration on its original physical qubits."""
-        if self._target is not None:
+        if self._target is not None or self._x_replacement is not None:
             from qbalance.execution.runner import _prepare_aer_pulse_aliases
-            from qbalance.transpile.suppression import translate_twirled_instances
 
             batch = isinstance(run_input, list)
             circuits = list(run_input) if batch else [run_input]
-            translated = translate_twirled_instances(
-                circuits, self._target, transform="M3 calibration"
-            )
-            translated = _prepare_aer_pulse_aliases(self._backend, translated)
-            run_input = translated if batch else translated[0]
+            if self._target is not None:
+                from qbalance.transpile.suppression import translate_twirled_instances
+
+                circuits = translate_twirled_instances(
+                    circuits, self._target, transform="M3 calibration"
+                )
+            if self._x_replacement is not None:
+                circuits = [
+                    _replace_calibration_x(circuit, self._x_replacement)
+                    for circuit in circuits
+                ]
+            circuits = _prepare_aer_pulse_aliases(self._backend, circuits)
+            run_input = circuits if batch else circuits[0]
         if self._seed is not None:
-            options.setdefault("seed_simulator", self._seed)
+            from qbalance.execution.runner import _offset_simulator_seed
+
+            # Ensembles reserve negative stream indices for calibration.
+            options.setdefault(
+                "seed_simulator", _offset_simulator_seed(self._seed, -self._jobs)
+            )
+            self._jobs += 1
         return self._backend.run(run_input, **options)
 
 
@@ -84,6 +101,51 @@ def _accepts_seed(backend: Any) -> bool:
     return callable(run) and bool(_prepare_run_kwargs(run, {"seed_simulator": 0}))
 
 
+def _aer_calibration_x_replacement(backend: Any) -> Any | None:
+    """Represent a calibration X when Aer filters it out of the runtime basis."""
+    from qbalance.execution.runner import _is_stock_aer_simulator
+
+    if (
+        not _is_stock_aer_simulator(backend)
+        or "x" in backend.configuration().basis_gates
+    ):
+        return None
+
+    from qiskit.circuit.library import PauliGate, UnitaryGate, XGate
+    from qiskit_aer.backends.backend_utils import BASIS_GATES
+    from qiskit_aer.noise import NoiseModel
+
+    noise = getattr(backend.options, "noise_model", None)
+    if noise is not None and (
+        type(noise) is not NoiseModel or noise._custom_noise_passes
+    ):
+        return None
+
+    supported = BASIS_GATES[backend.options.method]
+    if "x" in getattr(noise, "noise_instructions", ()):
+        # A labelled unitary keeps X's attached noise. Aer dispatches the
+        # Pauli opcode without gate noise, even when it has an explicit label.
+        if "unitary" in supported:
+            return UnitaryGate(XGate().to_matrix(), label="x")
+    elif "pauli" in supported:
+        return PauliGate("X")
+    return None
+
+
+def _replace_calibration_x(circuit: Any, replacement: Any) -> Any:
+    """Replace intrinsic X preparation on the same physical wires."""
+    from qiskit.circuit.library import XGate
+
+    if "x" not in circuit.count_ops():
+        return circuit
+    prepared = circuit.copy_empty_like()
+    for entry in circuit.data:
+        if entry.operation.base_class is XGate:
+            entry = entry.replace(operation=replacement)
+        prepared.append(entry)
+    return prepared
+
+
 def _local_calibration_system(backend: Any, seed: Optional[int]) -> Any:
     """Seed locally and check calibration prep on the simulator's physical wires."""
     from qiskit.circuit.library import XGate
@@ -103,9 +165,12 @@ def _local_calibration_system(backend: Any, seed: Optional[int]) -> Any:
     ):
         target = None
     seed = seed if seed is not None and _accepts_seed(backend) else None
-    if seed is None and target is None:
+    x_replacement = _aer_calibration_x_replacement(backend)
+    if seed is None and target is None and x_replacement is None:
         return backend
-    return _CalibrationSimulator(backend, seed, target=target)
+    return _CalibrationSimulator(
+        backend, seed, target=target, x_replacement=x_replacement
+    )
 
 
 def _calibration_system(backend: Any, seed: Optional[int] = None) -> Any:
@@ -151,7 +216,7 @@ def _calibration_system(backend: Any, seed: Optional[int] = None) -> Any:
         )
     if seed is not None:
         simulator.set_options(seed_simulator=int(seed))
-    return _local_calibration_system(simulator, None)
+    return _local_calibration_system(simulator, seed)
 
 
 def _register_separators(counts: Mapping[str, Any]) -> Optional[str]:
@@ -165,6 +230,26 @@ def _register_separators(counts: Mapping[str, Any]) -> Optional[str]:
     for key in counts:
         return key if " " in key else None
     return None
+
+
+def _complete_readout_counts(counts: Mapping[str, int]) -> Mapping[str, int]:
+    """Recover raw memory slots omitted by Qiskit's register formatting."""
+    from qiskit.result import Counts
+
+    if (
+        isinstance(counts, Counts)
+        and counts.memory_slots is not None
+        and counts.creg_sizes
+        and sum(size for _, size in counts.creg_sizes) != counts.memory_slots
+    ):
+        from qbalance.execution.runner import _count_outcomes
+
+        width = counts.memory_slots
+        return {
+            f"{outcome:0{width}b}": frequency
+            for outcome, frequency in _count_outcomes(counts, width).items()
+        }
+    return counts
 
 
 def _without_separators(counts: Mapping[str, Any]) -> Dict[str, Any]:
@@ -281,7 +366,9 @@ def apply_mthree_mitigation(
 
     Returns:
         Mitigated probabilities keyed like ``raw_counts``. Register separators
-        and the fixed values of bits outside the measurement map are preserved.
+        and the fixed values of bits outside the measurement map are preserved
+        when the key format represents every memory slot. Qiskit ``Counts``
+        with incomplete register coverage use full-width flat bitstrings.
 
     Raises:
         OptionalDependencyError: If mthree is not installed.
@@ -297,12 +384,17 @@ def apply_mthree_mitigation(
             "mthree is required (install qbalance[mitigation])"
         ) from e
 
-    layout = _KeyLayout(raw_counts, clbits)
-    projected = layout.project(raw_counts)
+    complete_counts = _complete_readout_counts(raw_counts)
+    layout = _KeyLayout(complete_counts, clbits)
+    projected = layout.project(complete_counts)
     mit = mthree.M3Mitigation(_calibration_system(backend))
     # Calibration prepares each physical wire once. Correction still needs
     # a calibration matrix for every position in the measured bitstring.
-    mit.cals_from_system(list(dict.fromkeys(measured_qubits)), calibration_shots)
+    # Correction immediately needs the calibration. With asynchronous M3,
+    # failures during result processing can escape only as thread exceptions.
+    mit.cals_from_system(
+        list(dict.fromkeys(measured_qubits)), calibration_shots, async_cal=False
+    )
     quasi = mit.apply_correction(projected, measured_qubits)
     probs = quasi.nearest_probability_distribution()  # best-effort true probs
     # Convert to python dict, keyed like the counts that came in.
@@ -345,7 +437,8 @@ def mitigate_twirled_counts(
             writes.  ``None`` means every bit of the keys is measured, in order.
 
     Returns:
-        Mitigated, untwirled probabilities keyed by bitstring.
+        Mitigated, untwirled probabilities in the first sampled instance's
+        bitstring format.
 
     Raises:
         OptionalDependencyError: If mthree is not installed.
@@ -363,21 +456,30 @@ def mitigate_twirled_counts(
 
     if len(raw_counts) != len(flip_maps):
         raise ValueError("raw_counts and flip_maps must have the same length")
-    total = sum(sum(counts.values()) for counts in raw_counts)
+    readouts = [_complete_readout_counts(counts) for counts in raw_counts]
+    observed = [sum(counts.values()) for counts in readouts]
+    total = sum(observed)
     if total <= 0:
         raise ValueError("raw_counts must contain at least one shot")
+    template = _register_separators(
+        next(counts for counts, shots in zip(readouts, observed) if shots > 0)
+    )
 
     mit = mthree.M3Mitigation(_calibration_system(backend, seed))
-    mit.cals_from_system(list(dict.fromkeys(measured_qubits)), calibration_shots)
+    mit.cals_from_system(
+        list(dict.fromkeys(measured_qubits)), calibration_shots, async_cal=False
+    )
     contributions: Dict[str, list[float]] = {}
-    for counts, flip_map in zip(raw_counts, flip_maps):
-        instance_shots = sum(counts.values())
+    for counts, flip_map, instance_shots in zip(readouts, flip_maps, observed):
         if instance_shots <= 0:
             continue
         layout = _KeyLayout(counts, clbits)
         quasi = mit.apply_correction(layout.project(counts), measured_qubits)
         untwirled = apply_measurement_untwirl_counts(
-            {layout.expand(key): float(value) for key, value in quasi.items()},
+            {
+                layout.expand(key).replace(" ", ""): float(value)
+                for key, value in quasi.items()
+            },
             flip_map,
         )
         weight = instance_shots / total
@@ -387,4 +489,6 @@ def mitigate_twirled_counts(
     # accurately before projecting so smaller terms survive that cancellation.
     combined = {key: math.fsum(terms) for key, terms in contributions.items()}
     probs = QuasiDistribution(combined, shots=total).nearest_probability_distribution()
-    return _normalize_probabilities({key: float(value) for key, value in probs.items()})
+    return _normalize_probabilities(
+        {_with_separators(key, template): float(value) for key, value in probs.items()}
+    )

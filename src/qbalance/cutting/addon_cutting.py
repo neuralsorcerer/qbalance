@@ -9,8 +9,10 @@ from __future__ import annotations
 from collections import Counter, deque
 from copy import copy
 from dataclasses import dataclass, field
-from itertools import groupby, repeat
+from fractions import Fraction
+from itertools import count, groupby, product, repeat
 from math import prod
+from numbers import Integral
 from types import SimpleNamespace
 from typing import (
     Any,
@@ -21,6 +23,7 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Self,
     Sequence,
     Tuple,
 )
@@ -88,7 +91,8 @@ def find_cuts_best_effort(
 
     This runs ``qiskit_addon_cutting.find_cuts`` with the given optimization
     parameters and subcircuit width. Defined, bound two-qubit gates can
-    supply a matrix through their Qiskit definitions.
+    supply a matrix through their Qiskit definitions. Existing cut markers
+    stay in place and contribute to the reported overhead.
 
     Args:
         circuit: Circuit to cut; it must carry no classical bits.
@@ -153,14 +157,20 @@ def find_cuts_best_effort(
     from qiskit import QuantumCircuit
     from qiskit.transpiler import PassManager
 
+    def search(working: Any) -> tuple[Any, dict[str, Any]]:
+        cut_circuit, meta = find_cuts(
+            _with_cuttable_gate_matrices(working),
+            optimization=optimization,
+            constraints=constraints,
+        )
+        return cut_circuit, dict(meta)
+
     if isinstance(circuit, QuantumCircuit):
         circuit = PassManager(_cutting_name_pass()).run(circuit)
-    cut_circuit, meta = find_cuts(
-        _with_cuttable_gate_matrices(circuit),
-        optimization=optimization,
-        constraints=constraints,
-    )
-    return cut_circuit, dict(meta)
+        markers = _cut_marker_types(circuit)
+        if markers:
+            return _complete_existing_cuts(circuit, markers, subcircuit_qubits, search)
+    return search(circuit)
 
 
 # Exact quasi-probability expansion enumerates every term of every cut; past
@@ -168,6 +178,32 @@ def find_cuts_best_effort(
 # sampling overhead is prohibitive anyway (4 CNOT cuts already cost 9**4).
 MAX_SUBEXPERIMENTS = 1024
 _BYTE_PARITY = np.array([byte.bit_count() & 1 for byte in range(256)], dtype=np.uint8)
+
+
+class _ExactCutWeight(float):
+    """Keep a rounded public coefficient and its exact value for reconstruction."""
+
+    exact: Fraction
+
+    def __new__(cls, rounded: float, exact: Fraction | None = None) -> Self:
+        coefficient = super().__new__(cls, rounded)
+        coefficient.exact = Fraction(rounded) if exact is None else exact
+        return coefficient
+
+
+def _coefficient_fraction(coefficient: float) -> Fraction:
+    if isinstance(coefficient, _ExactCutWeight):
+        return coefficient.exact
+    if isinstance(coefficient, Integral):
+        return Fraction(int(coefficient))
+    if isinstance(coefficient, np.floating):
+        return Fraction(*coefficient.as_integer_ratio())
+    return Fraction(coefficient)
+
+
+def _public_cut_weight(value: Fraction) -> float:
+    rounded = float(value)
+    return rounded if value == rounded else _ExactCutWeight(rounded, value)
 
 
 @dataclass
@@ -312,14 +348,15 @@ def _cut_operations(
 ) -> Iterable[tuple[Any, list[int]]]:
     """Expose quantum operations from instructions too wide to keep intact."""
     from qiskit.circuit import Gate
+    from qiskit_addon_cutting.qpd import TwoQubitQPDGate
 
     for inst, qargs, _ in map(instruction_parts, circuit.data):
         if not qargs or inst.name in SCHEDULING_DIRECTIVES:
             continue
         indices = [wires[bit_index(circuit, qubit)] for qubit in qargs]
-        # The finder can cut a Gate directly. Non-gate instructions such as
-        # Initialize can expose resets and gates through their definitions.
-        if len(indices) > width_limit and not isinstance(inst, Gate):
+        # Keep gates cuttable and preserve existing markers until the add-on
+        # can assign matching IDs to their partitioned halves.
+        if len(indices) > width_limit and not isinstance(inst, (Gate, TwoQubitQPDGate)):
             definition = inst.definition
             if definition is not None:
                 if definition.num_clbits or definition.num_vars:
@@ -393,25 +430,32 @@ def _canonical_subexperiment(subexperiment: Any, name: str) -> Any:
     return canonical
 
 
-def _drop_zero_weight_cut_terms(circuit: Any) -> None:
-    """Remove empty QPD terms before the add-on forms their Cartesian product."""
+def _prepare_cut_markers(circuit: Any) -> Any:
+    """Refresh cut definitions and remove empty terms before partitioning."""
     from qiskit_addon_cutting.qpd import QPDBasis, TwoQubitQPDGate
 
-    for index, entry in enumerate(circuit.data):
+    if not circuit.get_instructions("qpd_2q"):
+        return circuit
+    prepared = circuit.copy_empty_like()
+    for entry in circuit.data:
         gate = entry.operation
-        if not isinstance(gate, TwoQubitQPDGate) or gate.basis_id is not None:
+        if not isinstance(gate, TwoQubitQPDGate):
+            prepared.append(entry, copy=False)
             continue
         basis = gate.basis
-        active = [
-            (operations, coeff)
-            for operations, coeff in zip(basis.maps, basis.coeffs)
-            if coeff != 0.0
-        ]
-        if len(active) == len(basis.maps):
-            continue
-        maps, coeffs = zip(*active)
-        compact = TwoQubitQPDGate(QPDBasis(maps, coeffs), label=gate.label)
-        circuit.data[index] = entry.replace(operation=compact)
+        if gate.basis_id is None and any(coeff == 0.0 for coeff in basis.coeffs):
+            active = [
+                (operations, coeff)
+                for operations, coeff in zip(basis.maps, basis.coeffs)
+                if coeff != 0.0
+            ]
+            maps, coeffs = zip(*active)
+            basis = QPDBasis(maps, coeffs)
+        # partition_problem assigns the cut ID to both halves through the
+        # definition. Rebuild it so no already-expanded label survives.
+        compact = TwoQubitQPDGate(basis, basis_id=gate.basis_id, label=gate.label)
+        prepared.append(compact, entry.qubits)
+    return prepared
 
 
 def _expand_cut_wires(circuit: Any) -> Any:
@@ -419,6 +463,8 @@ def _expand_cut_wires(circuit: Any) -> Any:
     from qiskit_addon_cutting import cut_wires
 
     cut_bits = [entry.qubits[0] for entry in circuit.get_instructions("cut_wire")]
+    if not cut_bits:
+        return circuit
     counts = Counter(cut_bits)
     if sum(1 for _ in groupby(cut_bits)) == len(counts):
         return cut_wires(circuit)
@@ -450,6 +496,231 @@ def _expand_cut_wires(circuit: Any) -> Any:
     return wired
 
 
+def _cut_marker_types(circuit: Any) -> dict[int, str]:
+    """Find the cut markers in program order and identify their type."""
+    from qiskit_addon_cutting.instructions import CutWire
+    from qiskit_addon_cutting.qpd import TwoQubitQPDGate
+
+    types = {}
+    for index, entry in enumerate(circuit.data):
+        if isinstance(entry.operation, CutWire):
+            types[index] = "Wire Cut"
+        elif isinstance(entry.operation, TwoQubitQPDGate):
+            types[index] = "Gate Cut"
+    return types
+
+
+def _has_explicit_cuts(circuit: Any) -> bool:
+    """Recognize marked cuts without loading the add-on for ordinary circuits."""
+    get_instructions = getattr(circuit, "get_instructions", None)
+    if not callable(get_instructions) or not (
+        get_instructions("cut_wire") or get_instructions("qpd_2q")
+    ):
+        return False
+    try:
+        return bool(_cut_marker_types(circuit))
+    except ImportError:
+        # A custom gate can share one of the reserved names without the add-on.
+        return False
+
+
+def _has_oversized_component(topology: Any, width_limit: int) -> bool:
+    """Check connectivity without counting expanded wire or gate cut edges."""
+    from qiskit.converters import circuit_to_dag
+    from qiskit_addon_cutting.qpd import TwoQubitQPDGate
+
+    graph = circuit_to_dag(topology)
+    for marker in graph.op_nodes(TwoQubitQPDGate):
+        graph.remove_op_node(marker)
+    return any(
+        component.num_qubits() > width_limit
+        for component in graph.separable_circuits(remove_idle_qubits=True)
+    )
+
+
+def _search_around_markers(
+    topology: Any,
+    markers: Mapping[int, str],
+    search: Callable[[Any], tuple[Any, dict[str, Any]]],
+) -> tuple[Any, dict[int, str], dict[str, Any]]:
+    """Search for additional cuts in a topology with existing wire cuts expanded."""
+    from qiskit.circuit import Barrier
+
+    saved_markers = {}
+    working = topology
+    if markers:
+        working = topology.copy()
+        labels = {
+            entry.operation.label
+            for entry in topology.data
+            if isinstance(entry.operation, Barrier)
+        }
+        for index, kind in zip(
+            _cut_marker_types(topology), markers.values(), strict=True
+        ):
+            entry = topology.data[index]
+            # The add-on ignores barriers in its connectivity search and
+            # preserves them in the output. Keep both operand segments and
+            # the marker's position relative to neighboring gates.
+            label = f"qbalance-cut-{index}"
+            while label in labels:
+                label += "_"
+            saved_markers[label] = (entry.operation, kind)
+            working.data[index] = entry.replace(operation=Barrier(2, label=label))
+
+    cut_circuit, metadata = search(working)
+    kinds = _cut_marker_types(cut_circuit)
+    if saved_markers:
+        for index, entry in enumerate(cut_circuit.data):
+            operation = entry.operation
+            if isinstance(operation, Barrier) and operation.label in saved_markers:
+                original, kind = saved_markers.pop(operation.label)
+                kinds[index] = kind
+                cut_circuit.data[index] = entry.replace(operation=original)
+        if saved_markers:
+            raise QBalanceError("The cut finder omitted an existing cut boundary.")
+    return cut_circuit, kinds, metadata
+
+
+def _restore_original_wires(
+    circuit: Any, topology: Any, planned: Any, markers: Mapping[int, str]
+) -> Any:
+    """Return a plan on the original wires, including original wire markers."""
+    wire_cuts = {
+        topology.data[expanded].qubits: circuit.data[original]
+        for (original, kind), expanded in zip(
+            markers.items(), _cut_marker_types(topology), strict=True
+        )
+        if kind == "Wire Cut"
+    }
+    if not wire_cuts:
+        return planned
+
+    original_bits = {
+        segment: entry.qubits[0]
+        for segments, entry in wire_cuts.items()
+        for segment in segments
+    }
+    restored = circuit.copy_empty_like()
+    for entry in planned.data:
+        existing = wire_cuts.get(entry.qubits)
+        if existing is not None:
+            restored.append(existing, copy=False)
+        else:
+            wires = tuple(original_bits.get(bit, bit) for bit in entry.qubits)
+            restored.append(entry.replace(qubits=wires), copy=False)
+    return restored
+
+
+def _sampling_overhead(bases: Iterable[Any]) -> float:
+    gamma = prod((float(basis.kappa) for basis in bases), start=1.0)
+    return gamma * gamma
+
+
+def _complete_existing_cuts(
+    circuit: Any,
+    markers: dict[int, str],
+    width_limit: int,
+    search: Callable[[Any], tuple[Any, dict[str, Any]]],
+) -> tuple[Any, dict[str, Any]]:
+    """Plan on wire segments and report the cost of all marked cuts."""
+    from qiskit_addon_cutting.qpd import TwoQubitQPDGate
+
+    topology = _expand_cut_wires(circuit)
+    if _has_oversized_component(topology, width_limit):
+        planned, kinds, metadata = _search_around_markers(topology, markers, search)
+        result = _restore_original_wires(circuit, topology, planned, markers)
+        topology = _expand_cut_wires(planned)
+    else:
+        result, kinds, metadata = circuit, markers, {"minimum_reached": True}
+    metadata["cuts"] = [(kinds[index], index) for index in sorted(kinds)]
+    metadata["sampling_overhead"] = _sampling_overhead(
+        entry.operation.basis
+        for entry in topology.data
+        if isinstance(entry.operation, TwoQubitQPDGate)
+    )
+    return result, metadata
+
+
+def _generate_exact_subexperiments(problem: Any, terms: int) -> tuple[Any, Any]:
+    """Enumerate nonzero terms and recover their signed basis coefficients."""
+    from qiskit_addon_cutting import generate_cutting_experiments
+    from qiskit_addon_cutting.qpd import (
+        QPDBasis,
+        SingleQubitQPDGate,
+        WeightType,
+        generate_qpd_weights,
+    )
+
+    weights = [
+        [_coefficient_fraction(coeff) for coeff in basis.coeffs]
+        for basis in problem.bases
+    ]
+    samples = generate_qpd_weights(problem.bases, num_samples=np.inf)
+    if len(samples) == terms:
+        subexperiments, _ = generate_cutting_experiments(
+            circuits=problem.subcircuits,
+            observables=problem.subobservables,
+            num_samples=np.inf,
+        )
+        # Match the add-on's ordering, using the original signed weights
+        # instead of rounding them through normalized probabilities.
+        ordered_maps = sorted(samples, key=lambda ids: samples[ids][0], reverse=True)
+        coefficients = [
+            (
+                _public_cut_weight(
+                    prod(
+                        (basis[idx] for basis, idx in zip(weights, ids, strict=True)),
+                        start=Fraction(1),
+                    )
+                ),
+                WeightType.EXACT,
+            )
+            for ids in ordered_maps
+        ]
+        return subexperiments, coefficients
+
+    # The add-on enumerates equally weighted maps in Cartesian product order.
+    # Give all nonzero maps equal carrier probabilities, then restore their
+    # signed coefficients in that same order.
+    uniform_circuits = {}
+    for label, circuit in problem.subcircuits.items():
+        uniform = circuit.copy_empty_like()
+        for entry in circuit.data:
+            gate = entry.operation
+            if not isinstance(gate, SingleQubitQPDGate):
+                uniform.append(entry, copy=False)
+                continue
+            maps = [
+                operations
+                for operations, coeff in zip(gate.basis.maps, gate.basis.coeffs)
+                if coeff != 0.0
+            ]
+            uniform.append(
+                SingleQubitQPDGate(
+                    QPDBasis(maps, [1.0] * len(maps)),
+                    qubit_id=gate.qubit_id,
+                    label=gate.label,
+                ),
+                entry.qubits,
+            )
+        uniform_circuits[label] = uniform
+
+    subexperiments, carrier_coefficients = generate_cutting_experiments(
+        circuits=uniform_circuits,
+        observables=problem.subobservables,
+        num_samples=np.inf,
+    )
+    if len(carrier_coefficients) != terms:
+        raise QBalanceError("The cutting add-on did not enumerate all nonzero terms.")
+    nonzero_weights = [[coeff for coeff in basis if coeff] for basis in weights]
+    coefficients = [
+        (_public_cut_weight(prod(row, start=Fraction(1))), WeightType.EXACT)
+        for row in product(*nonzero_weights)
+    ]
+    return subexperiments, coefficients
+
+
 def prepare_cutting_experiment(
     circuit: Any,
     max_subcircuit_qubits: int,
@@ -464,8 +735,8 @@ def prepare_cutting_experiment(
     (``num_samples=inf``), which keeps the experiment deterministic.
 
     Args:
-        circuit: Circuit to cut. If it exceeds the width limit, every
-            measurement must be terminal.
+        circuit: Circuit to cut. If it exceeds the width limit or contains
+            explicit cut markers, every measurement must be terminal.
         max_subcircuit_qubits: Width limit for each subcircuit.
         max_backjumps (default: 10000): Cut-finder search budget.
         max_gamma (default: 1e6): Cut-finder cutoff in gamma, the square root
@@ -474,9 +745,11 @@ def prepare_cutting_experiment(
             limit on the number of subexperiments.
 
     Returns:
-        The cutting experiment, or ``None`` when the circuit fits the width
-        limit or has neither quantum operations nor measurements. A wider
-        circuit whose connected parts each fit splits without cuts.
+        The cutting experiment, or ``None`` when an unmarked circuit fits the
+        width limit or has neither quantum operations nor measurements. A wider
+        circuit whose connected parts each fit splits without additional cuts.
+        If a connected part is too wide, the finder searches for additional
+        cuts with the existing boundaries in place.
         Measurements of an otherwise idle circuit are grouped into
         subcircuits that fit the width limit.
 
@@ -490,7 +763,7 @@ def prepare_cutting_experiment(
     width_limit = validate_integral(
         "max_subcircuit_qubits", max_subcircuit_qubits, positive=True
     )
-    if circuit.num_qubits <= width_limit:
+    if circuit.num_qubits <= width_limit and not _has_explicit_cuts(circuit):
         return None
     max_subexperiments = validate_integral(
         "max_subexperiments", max_subexperiments, positive=True
@@ -499,10 +772,7 @@ def prepare_cutting_experiment(
     try:
         import qiskit_addon_cutting as addon
         from qiskit import QuantumCircuit
-        from qiskit.converters import circuit_to_dag
         from qiskit.quantum_info import PauliList
-        from qiskit_addon_cutting.instructions import CutWire
-        from qiskit_addon_cutting.qpd import TwoQubitQPDGate
     except Exception as e:
         raise OptionalDependencyError(
             "qiskit-addon-cutting is required (install qbalance[cutting])"
@@ -520,20 +790,17 @@ def prepare_cutting_experiment(
         # Automatic labeling drops idle wires. Keep the measured ones so
         # even a readout-only circuit can run on a narrower device.
         partitions = [index // width_limit for index in range(len(active))]
-    cut_circuit = compact
-    if partitions is None:
-        components = circuit_to_dag(compact).separable_circuits(remove_idle_qubits=True)
-        if any(component.num_qubits() > width_limit for component in components):
-            cut_circuit, _ = find_cuts_best_effort(
-                compact, width_limit, max_backjumps=max_backjumps, max_gamma=max_gamma
+    cut_markers = _cut_marker_types(compact)
+    wired = _expand_cut_wires(compact)
+    if partitions is None and _has_oversized_component(wired, width_limit):
+
+        def search(working: Any) -> tuple[Any, dict[str, Any]]:
+            return find_cuts_best_effort(
+                working, width_limit, max_backjumps=max_backjumps, max_gamma=max_gamma
             )
-    # Count both existing and automatically inserted cut markers.
-    cut_types = []
-    for entry in cut_circuit.data:
-        if isinstance(entry.operation, CutWire):
-            cut_types.append("Wire Cut")
-        elif isinstance(entry.operation, TwoQubitQPDGate):
-            cut_types.append("Gate Cut")
+
+        planned, cut_markers, _ = _search_around_markers(wired, cut_markers, search)
+        wired = _expand_cut_wires(planned)
 
     width = compact.num_qubits
     # Pauli labels are little-endian: the rightmost character is qubit 0.
@@ -541,8 +808,7 @@ def prepare_cutting_experiment(
     label = "".join(
         "Z" if width - 1 - position in observed else "I" for position in range(width)
     )
-    wired = _expand_cut_wires(cut_circuit)
-    _drop_zero_weight_cut_terms(wired)
+    wired = _prepare_cut_markers(wired)
     observables = addon.expand_observables(PauliList([label]), compact, wired)
     problem = addon.partition_problem(
         circuit=wired, partition_labels=partitions, observables=observables
@@ -554,26 +820,25 @@ def prepare_cutting_experiment(
             f"Cut partition width {max(widths)} exceeds the limit of {width_limit} qubits."
         )
 
-    terms = 1
-    for basis in problem.bases:
-        terms *= len(basis.maps)
-    expected = terms * len(problem.subcircuits)
+    expected = prod(len(basis.maps) for basis in problem.bases) * len(
+        problem.subcircuits
+    )
     if expected > max_subexperiments:
         raise ValueError(
             f"Cutting into {max_subcircuit_qubits}-qubit subcircuits needs "
             f"{expected} subexperiments, more than the limit of {max_subexperiments}."
         )
 
-    subexperiments, coefficients = addon.generate_cutting_experiments(
-        circuits=problem.subcircuits,
-        observables=problem.subobservables,
-        num_samples=np.inf,
+    nonzero_terms = prod(
+        sum(1 for coeff in basis.coeffs if coeff != 0.0) for basis in problem.bases
     )
-    gamma = prod((float(basis.kappa) for basis in problem.bases), start=1.0)
+    subexperiments, coefficients = _generate_exact_subexperiments(
+        problem, nonzero_terms
+    )
     metadata: Dict[str, Any] = {
-        "cut_count": len(cut_types),
-        "cut_types": cut_types,
-        "sampling_overhead": gamma * gamma,
+        "cut_count": len(cut_markers),
+        "cut_types": [cut_markers[index] for index in sorted(cut_markers)],
+        "sampling_overhead": _sampling_overhead(problem.bases),
         "num_subcircuits": len(labels),
         "subcircuit_widths": widths,
         "num_subexperiments": int(sum(len(v) for v in subexperiments.values())),
@@ -789,8 +1054,8 @@ def _sampler_readout(result: Any, circuits: Sequence[Any], shots: int) -> Any:
         # The reconstruction averages joint outcomes within each partition, so
         # expanding counts preserves the estimate without knowing shot order.
         memory = []
-        for outcome, count in counts.items():
-            memory.extend(repeat(hex(outcome), count))
+        for outcome, frequency in counts.items():
+            memory.extend(repeat(hex(outcome), frequency))
         replacement = copy(entry)
         replacement.data = ExperimentResultData.from_dict(
             {**entry.data.to_dict(), "memory": memory}
@@ -814,7 +1079,8 @@ def _reconstruct_z_parity(
         return None
 
     coefficients = experiment.coefficients
-    term_expectations = np.ones(len(coefficients), dtype=float)
+    numerators = [1] * len(coefficients)
+    denominators = [1] * len(coefficients)
     for label, observables in experiment.subobservables.items():
         if not isinstance(observables, PauliList) or len(observables) != 1:
             return None
@@ -841,10 +1107,21 @@ def _reconstruct_z_parity(
             if num_measured:
                 parity ^= np.bitwise_xor.reduce(obs.array, axis=-1)
             odd_shots = int(np.count_nonzero(_BYTE_PARITY[parity]))
-            term_expectations[index] *= (qpd.num_shots - 2 * odd_shots) / qpd.num_shots
+            numerators[index] *= qpd.num_shots - 2 * odd_shots
+            denominators[index] *= qpd.num_shots
 
-    terms = zip(coefficients, term_expectations, strict=True)
-    return float(sum(coefficient * term for (coefficient, _), term in terms))
+    # A cut can amplify rounding in the product of partition means by a
+    # large coefficient. Keep the shot ratios exact until the final sum.
+    terms = zip(coefficients, numerators, denominators, strict=True)
+    return float(
+        sum(
+            (
+                _coefficient_fraction(coefficient) * Fraction(numerator, denominator)
+                for (coefficient, _), numerator, denominator in terms
+            ),
+            Fraction(),
+        )
+    )
 
 
 def run_cutting_experiment(
@@ -862,9 +1139,8 @@ def run_cutting_experiment(
             ``experiment.subexperiments``, with disjoint classical registers.
         backend: Backend to run on.
         shots: Shots per subexperiment.
-        seed (default: None): Non-negative base simulator seed. Each partition
-            runs on a separate random stream, with seeds wrapping modulo
-            ``2**63``, when the backend supports seeding.
+        seed (default: None): Non-negative base simulator seed. Each backend job
+            uses a separate deterministic seed when the backend supports seeding.
 
     Returns:
         The reconstructed ``<Z x ... x Z>`` over the measured qubits.
@@ -911,6 +1187,7 @@ def run_cutting_experiment(
     optional_kwargs = {"seed_simulator": base_seed, "memory": True}
     supported_kwargs = _prepare_run_kwargs(original_run, optional_kwargs)
     unsupported_kwargs = optional_kwargs.keys() - supported_kwargs.keys()
+    backend_jobs = count()
 
     class SamplerBackend(BackendV2):
         """Adapt the sampler's run options and readout around the live backend."""
@@ -931,6 +1208,12 @@ def run_cutting_experiment(
             # BackendSamplerV2 always requests memory and a simulator seed.
             for key in unsupported_kwargs:
                 kwargs.pop(key, None)
+            if base_seed is not None and "seed_simulator" in supported_kwargs:
+                # Assign a new seed to each actual submission, including batches
+                # split by the sampler to honor the backend's circuit limit.
+                kwargs["seed_simulator"] = _offset_simulator_seed(
+                    base_seed, next(backend_jobs)
+                )
             job = _submit_backend_job(original_run, circuits, kwargs)
             return SimpleNamespace(
                 result=lambda: _sampler_readout(
@@ -942,11 +1225,7 @@ def run_cutting_experiment(
 
     sampler_backend = SamplerBackend()
     results = {}
-    for index, (lab, circuits) in enumerate(prepared.items()):
-        if base_seed is not None and "seed_simulator" in supported_kwargs:
-            # Reconstruction multiplies partition estimates. Restarting the
-            # same random stream for identical circuits biases that product.
-            options["seed_simulator"] = _offset_simulator_seed(base_seed, index)
+    for lab, circuits in prepared.items():
         sampler = BackendSamplerV2(backend=sampler_backend, options=options)
         results[lab] = sampler.run(circuits).result()
     parity = _reconstruct_z_parity(experiment, results)

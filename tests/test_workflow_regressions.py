@@ -10,8 +10,10 @@ import os
 import stat
 import subprocess
 import sys
+from copy import copy
+from dataclasses import replace
 from importlib.metadata import entry_points
-from math import pi
+from math import nextafter, pi
 from operator import add, sub
 from textwrap import dedent
 from types import ModuleType, SimpleNamespace
@@ -19,19 +21,22 @@ from zipfile import ZipFile
 
 import numpy as np
 import pytest
-from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister, transpile
-from qiskit.circuit import Parameter
+from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister, qpy, transpile
+from qiskit.circuit import Measure, Parameter
 from qiskit.circuit.library import RXGate, RZGate, SXGate, UnitaryGate, XGate
 from qiskit.providers.fake_provider import GenericBackendV2
 from qiskit.transpiler import CouplingMap, InstructionDurations, Target
+from qiskit.transpiler.preset_passmanagers import builtin_plugins
 from qiskit.transpiler.preset_passmanagers.builtin_plugins import (
+    AlapSchedulingPassManager,
     BasisTranslatorPassManager,
     UnitarySynthesisPassManager,
 )
 from stevedore import ExtensionManager
 
 from qbalance.benchmarking import matrix
-from qbalance.dataset import DATASET_INDEX, CircuitDataset, save_dataset
+from qbalance.cache import CacheEntry, load_compiled_ensemble, save_compiled
+from qbalance.dataset import DATASET_INDEX, CircuitDataset, CircuitRecord, save_dataset
 from qbalance.errors import QBalanceError
 from qbalance.execution.ensemble import EnsembleRun
 from qbalance.objectives import Objective
@@ -75,6 +80,77 @@ def test_adjust_reports_an_invalid_unhashable_search_mode(tmp_path):
     work = workload.Workload.from_dataset(dataset).set_target("fake:generic:2")
     with pytest.raises(ValueError, match="search must be"):
         work.adjust(search=["grid"])
+
+
+@pytest.mark.parametrize("num_twirls", [1, 2])
+def test_workload_does_not_score_when_cached_twirls_are_incomplete(
+    tmp_path, num_twirls
+):
+    pytest.importorskip("qiskit_aer")
+    circuit = QuantumCircuit(1, 1, name="measured")
+    circuit.x(0)
+    circuit.measure(0, 0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    work = workload.Workload.from_dataset(dataset).set_target("aer:simulator")
+    candidate = StrategySpec(measurement_twirling=True, num_twirls=num_twirls)
+    cache_root = tmp_path / "cache"
+
+    def run():
+        return (
+            work.adjust(
+                strategies=[candidate],
+                objective={"raw_parity_expval": 1},
+                execute=True,
+                shots=16,
+                cache_root=cache_root,
+            )
+            .selections["measured"]
+            .metrics
+        )
+
+    cold = run()
+    assert cold["raw_parity_expval"] == -1.0
+    (metadata,) = [
+        path
+        for path in cache_root.rglob("meta.json")
+        if json.loads(path.read_bytes())[1]["measurement_flip_map"]
+    ]
+    if num_twirls == 1:
+        stored = json.loads(metadata.read_bytes())
+        stored[1].pop("measurement_flip_maps")
+        stored[1].pop("measurement_flip_map")
+        metadata.write_text(json.dumps(stored), encoding="utf-8")
+    else:
+        # A valid single-instance cache artifact can still be incomplete for
+        # a strategy that requested two.
+        entry = CacheEntry(metadata.parent.name, metadata.parent)
+        hit = load_compiled_ensemble(entry)
+        assert hit is not None
+        instances, metrics = hit
+        metrics["twirl_instances"] = 1
+        metrics["measurement_flip_maps"] = metrics["measurement_flip_maps"][:1]
+        save_compiled(entry, instances[:1], metrics)
+
+    warm = run()
+    assert warm["raw_parity_expval"] == cold["raw_parity_expval"]
+    assert warm["twirl_instances"] == num_twirls
+    assert warm["measurement_flip_maps"] == cold["measurement_flip_maps"]
+
+
+def test_workload_export_rejects_colliding_json_flip_map_keys(tmp_path):
+    circuit = QuantumCircuit(1, 1, name="q")
+    circuit.measure(0, 0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    selected = Strategy(StrategySpec(), {"measurement_flip_map": {0: 1}})
+    balanced = workload.BalancedWorkload(dataset, "fake:generic:2", {"q": selected})
+    output = tmp_path / "balanced"
+    balanced.save(output)
+
+    selected.metrics["measurement_flip_map"]["0"] = 0
+    with pytest.raises(ValueError, match="Duplicate key '0'"):
+        balanced.save(output, overwrite=True)
+    restored = workload.load_balanced_workload(output)
+    assert restored.selections["q"].metrics["measurement_flip_map"] == {0: 1}
 
 
 @pytest.mark.parametrize("which_file", ["index", "circuit"])
@@ -129,6 +205,164 @@ def test_loading_a_balanced_workload_detects_replacement_between_reads(
     result = workload.load_balanced_workload(output)
     assert result.selections["same"].spec.optimization_level == 2
     assert result.dataset.load_circuits()[0] == newer
+
+
+@pytest.mark.parametrize("artifact_format", ["qpy", "qasm"])
+def test_adjusted_workload_rejects_changed_legacy_artifact(tmp_path, artifact_format):
+    source = tmp_path / "source"
+    source.mkdir()
+    artifact = source / f"circuit.{artifact_format}"
+
+    def write_artifact(circuit):
+        if artifact_format == "qpy":
+            with artifact.open("wb") as handle:
+                qpy.dump(circuit, handle)
+        else:
+            from qiskit import qasm2
+
+            artifact.write_text(qasm2.dumps(circuit), encoding="ascii")
+
+    original = QuantumCircuit(1, name="circuit")
+    original.x(0)
+    changed = QuantumCircuit(1, name="circuit")
+    changed.id(0)
+    write_artifact(original)
+    dataset = CircuitDataset(
+        source, [CircuitRecord("circuit", artifact.name, artifact_format)]
+    )
+    balanced = (
+        workload.Workload.from_dataset(dataset)
+        .set_target("fake:generic:2")
+        .adjust(
+            strategies=[StrategySpec(optimization_level=0)],
+            objective={"depth": 1},
+            cache_root=tmp_path / "cache",
+        )
+    )
+    output = tmp_path / "balanced"
+    balanced.save(output)
+
+    write_artifact(changed)
+    with pytest.raises(ValueError, match="file changed after evaluation"):
+        balanced.save(output, overwrite=True)
+
+    restored = workload.load_balanced_workload(output)
+    assert restored.dataset.load_circuits()[0].data[0].operation.name == "x"
+
+
+def test_adjusted_workload_exports_the_evaluated_qasm_include(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    artifact = source / "circuit.qasm"
+    artifact.write_text(
+        'OPENQASM 2.0; include "qelib1.inc"; include "local.inc";'
+        "qreg q[1]; custom q[0];",
+        encoding="ascii",
+    )
+    include = source / "local.inc"
+    include.write_text("gate custom q { x q; }", encoding="ascii")
+    dataset = CircuitDataset(source, [CircuitRecord("circuit", artifact.name, "qasm")])
+    balanced = (
+        workload.Workload.from_dataset(dataset)
+        .set_target("fake:generic:2")
+        .adjust(
+            strategies=[StrategySpec(optimization_level=0)],
+            objective={"depth": 1},
+            cache_root=tmp_path / "cache",
+        )
+    )
+
+    include.write_text("gate custom q { id q; }", encoding="ascii")
+    output = tmp_path / "balanced"
+    balanced.save(output)
+    restored = workload.load_balanced_workload(output)
+    assert restored.dataset.records[0].format == "qpy"
+    assert (
+        restored.dataset.load_circuits()[0]
+        .data[0]
+        .operation.definition.data[0]
+        .operation.name
+        == "x"
+    )
+
+
+def test_workload_keeps_the_original_records_when_source_view_is_edited(tmp_path):
+    original = QuantumCircuit(1, name="same")
+    original.x(0)
+    updated = QuantumCircuit(1, name="same")
+    updated.h(0)
+    source = save_dataset(tmp_path / "source", [original])
+    alternate = save_dataset(tmp_path / "alternate", [updated])
+    source.records[0].metadata["details"] = {"label": "evaluated"}
+    balanced = (
+        workload.Workload.from_dataset(source)
+        .set_target("fake:generic:2")
+        .adjust(
+            strategies=[StrategySpec(optimization_level=0)],
+            objective={"depth": 1},
+            cache_root=tmp_path / "cache",
+        )
+    )
+
+    replacement = source.root / "different.qpy"
+    replacement.write_bytes(
+        (alternate.root / alternate.records[0].artifact).read_bytes()
+    )
+    source.records[0].metadata["details"]["label"] = "edited"
+    source.records[0] = replace(alternate.records[0], artifact=replacement.name)
+
+    output = tmp_path / "balanced"
+    balanced.save(output)
+    restored = workload.load_balanced_workload(output)
+    assert restored.dataset.load_circuits() == [original]
+    assert restored.dataset.records[0].metadata["details"] == {"label": "evaluated"}
+
+
+@pytest.mark.parametrize("archive", [False, True], ids=["directory", "archive"])
+def test_workload_publication_protects_a_late_dataset_file(
+    tmp_path, monkeypatch, archive
+):
+    circuit = QuantumCircuit(1, name="q")
+    circuit.x(0)
+    dataset = save_dataset(tmp_path / "source", [circuit])
+    balanced = workload.BalancedWorkload(
+        dataset, "fake:generic:2", {"q": Strategy(StrategySpec(), {})}
+    )
+    artifact = dataset.root / dataset.records[0].artifact
+    output = tmp_path / ("balanced.zip" if archive else "balanced")
+    if not archive:
+        output.mkdir()
+    moved = output if archive else output / artifact.name
+
+    def move_artifact():
+        artifact.rename(moved)
+        try:
+            artifact.symlink_to(moved)
+        except OSError:
+            pytest.skip("file symlinks are not available")
+
+    if archive:
+        original_write = workload._write_archive_member
+
+        def write_then_move(bundle, path, root):
+            original_write(bundle, path, root)
+            if path.name == "results.json":
+                move_artifact()
+
+        monkeypatch.setattr(workload, "_write_archive_member", write_then_move)
+    else:
+        original_write_to = balanced._write_to
+
+        def write_to_then_move(path):
+            original_write_to(path)
+            move_artifact()
+
+        monkeypatch.setattr(balanced, "_write_to", write_to_then_move)
+
+    publish = balanced.to_download if archive else balanced.save
+    with pytest.raises(ValueError, match="source dataset"):
+        publish(output, overwrite=True)
+    assert dataset.load_circuits()[0] == circuit
 
 
 def test_workload_export_preserves_previous_output_during_dataset_replacement(
@@ -674,9 +908,11 @@ def test_matrix_preserves_counts_and_attributes_invalid_parity(
 def test_matrix_reports_missing_counts_from_one_twirled_instance(tmp_path, monkeypatch):
     from qiskit.providers.basic_provider import BasicSimulator
 
+    from qbalance.execution.runner import _offset_simulator_seed
+
     class MissingReadoutBackend(BasicSimulator):
         def run(self, run_input, **options):
-            if options.get("seed_simulator") == 1:
+            if options.get("seed_simulator") == _offset_simulator_seed(0, 1):
                 result = SimpleNamespace(get_counts=lambda experiment: {})
                 return SimpleNamespace(result=lambda: result)
             return super().run(run_input, **options)
@@ -1502,6 +1738,178 @@ def test_backend_stage_plugin_changes_invalidate_workload_cache(
         p["name"] for p in fresh["passes"]
     ]
     assert adjust("shared") == updated
+
+
+def test_target_measurement_groups_invalidate_cached_schedules(tmp_path, monkeypatch):
+    circuit = QuantumCircuit(2, 2, name="measured")
+    circuit.x(0)
+    circuit.x(0)
+    circuit.x(1)
+    circuit.measure([0, 1], [0, 1])
+    source = save_dataset(tmp_path / "dataset", [circuit])
+    backend = GenericBackendV2(2, seed=0)
+    backend.target.concurrent_measurements = [[0, 1]]
+    monkeypatch.setattr(backend, "get_scheduling_stage_plugin", lambda: "alap", False)
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    builtin_schedule = AlapSchedulingPassManager.pass_manager
+
+    def schedule_measurement_groups(plugin, config, optimization_level=None):
+        # A backend scheduler can consult the target's measurement groups.
+        config = copy(config)
+        groups = config.target.concurrent_measurements
+        config.scheduling_method = (
+            "alap" if any(len(group) > 1 for group in groups) else "asap"
+        )
+        return builtin_schedule(plugin, config, optimization_level)
+
+    monkeypatch.setattr(
+        AlapSchedulingPassManager, "pass_manager", schedule_measurement_groups
+    )
+    schedules = []
+
+    def record_run(backend, instances, metrics, *, shots, **options):
+        schedules.append(instances[0].op_start_times)
+        return EnsembleRun(counts={"00": shots})
+
+    monkeypatch.setattr(workload, "run_ensemble", record_run)
+    work = workload.Workload.from_dataset(source).set_target("backend")
+    candidate = StrategySpec(optimization_level=0)
+
+    def adjust(cache):
+        work.adjust(
+            strategies=[candidate],
+            objective={"depth": 1},
+            execute=True,
+            cache_root=tmp_path / cache,
+        )
+        return schedules[-1]
+
+    before = adjust("shared")
+    assert adjust("shared") == before
+    backend.target.concurrent_measurements = [[0], [1]]
+    after = adjust("fresh")
+    assert after != before
+    assert adjust("shared") == after
+
+
+def test_workload_caches_exact_target_parameter_expressions(tmp_path, monkeypatch):
+    circuit = QuantumCircuit(1, 1, name="measured")
+    circuit.rx(0.3, 0)
+    circuit.measure(0, 0)
+    source = save_dataset(tmp_path / "dataset", [circuit])
+    coefficient = 2.0
+
+    def resolve(_spec):
+        target = Target(num_qubits=1)
+        target.add_instruction(RXGate(coefficient * Parameter("theta")), {(0,): None})
+        target.add_instruction(Measure(), {(0,): None})
+        return SimpleNamespace(name="backend", target=target)
+
+    monkeypatch.setattr(workload, "resolve_backend", resolve)
+    compile_ensemble = workload.compile_ensemble
+    compiled = []
+
+    def record_compile(*args, **kwargs):
+        result = compile_ensemble(*args, **kwargs)
+        compiled.append(result)
+        return result
+
+    monkeypatch.setattr(workload, "compile_ensemble", record_compile)
+    candidate = StrategySpec(optimization_level=1, routing_method="sabre")
+    work = workload.Workload.from_dataset(source).set_target("backend")
+
+    def adjust():
+        return (
+            work.adjust(
+                strategies=[candidate],
+                objective={"depth": 1},
+                cache_root=tmp_path / "cache",
+            )
+            .selections["measured"]
+            .metrics
+        )
+
+    original = adjust()
+    assert adjust() == original
+    assert len(compiled) == 1
+
+    coefficient = nextafter(coefficient, float("inf"))
+    changed = adjust()
+    assert adjust() == changed
+    assert len(compiled) == 2
+
+
+def test_sabre_trial_count_invalidates_workload_cache(tmp_path, monkeypatch):
+    circuit = QuantumCircuit(7, name="routed")
+    interactions = [
+        (0, 2),
+        (4, 6),
+        (0, 4),
+        (3, 4),
+        (3, 6),
+        (3, 4),
+        (1, 2),
+        (1, 3),
+        (3, 4),
+        (5, 6),
+        (2, 5),
+        (2, 3),
+        (1, 4),
+        (1, 4),
+        (3, 4),
+        (1, 5),
+        (2, 3),
+        (2, 5),
+        (2, 5),
+        (0, 1),
+    ]
+    for first, second in interactions:
+        circuit.cx(first, second)
+    source = save_dataset(tmp_path / "dataset", [circuit])
+    backend = GenericBackendV2(7, coupling_map=CouplingMap.from_line(7), seed=0)
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    monkeypatch.delitem(builtin_plugins.CONFIG, "sabre_all_threads", raising=False)
+    monkeypatch.delenv("QISKIT_SABRE_ALL_THREADS", raising=False)
+    monkeypatch.setattr(builtin_plugins, "default_num_processes", lambda: 16)
+    compile_ensemble = workload.compile_ensemble
+    compile_count = 0
+
+    def record_compile(*args, **kwargs):
+        nonlocal compile_count
+        compile_count += 1
+        return compile_ensemble(*args, **kwargs)
+
+    monkeypatch.setattr(workload, "compile_ensemble", record_compile)
+    work = workload.Workload.from_dataset(source).set_target("backend")
+    candidate = StrategySpec(optimization_level=1, routing_method="sabre")
+
+    def adjust(cache):
+        return (
+            work.adjust(
+                strategies=[candidate],
+                objective={"depth": 1},
+                cache_root=tmp_path / cache,
+            )
+            .selections["routed"]
+            .metrics
+        )
+
+    before = adjust("shared")
+    assert adjust("shared") == before
+    assert compile_count == 1
+
+    monkeypatch.setenv("QISKIT_SABRE_ALL_THREADS", "1")
+    fresh = adjust("fresh")
+    changed = adjust("shared")
+    assert (changed["depth"], changed["two_qubit_ops"]) == (
+        fresh["depth"],
+        fresh["two_qubit_ops"],
+    )
+    assert compile_count == 3
+    assert adjust("shared") == changed
+    monkeypatch.delenv("QISKIT_SABRE_ALL_THREADS")
+    assert adjust("shared") == before
+    assert compile_count == 3
 
 
 def test_transpiler_plugin_upgrade_invalidates_workload_cache(tmp_path, monkeypatch):

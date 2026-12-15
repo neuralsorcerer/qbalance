@@ -10,6 +10,7 @@ import time
 from collections.abc import Iterator
 from copy import copy
 from importlib import import_module
+from itertools import chain
 from typing import Any, Dict, List, Literal, Tuple, cast
 
 from qbalance.errors import OptionalDependencyError, QBalanceError
@@ -18,7 +19,7 @@ from qbalance.mitigation.zne import zne_sampling_overhead
 from qbalance.strategies import StrategySpec, _validate_strategy_spec
 from qbalance.transpile.noise_aware_layout import (
     _registered_gate_names,
-    _sparse_ordered_alias_layouts,
+    _sparse_ordered_layouts,
     estimate_circuit_error,
     noise_aware_initial_layout,
     sparse_alias_initial_layout,
@@ -27,6 +28,7 @@ from qbalance.transpile.noise_aware_layout import (
 from qbalance.transpile.profiling import ProfileReport, make_callback
 from qbalance.transpile.suppression import (
     _first_unsupported_gate,
+    _restore_layout,
     _target_alias_passes,
     apply_measurement_twirling,
     apply_pauli_twirling,
@@ -558,6 +560,8 @@ def _run_compilation(
             preset_options["preserve_native_pulses"] = True
 
     def compile_preset(options: dict[str, Any]) -> tuple[Any, Any]:
+        from qiskit.transpiler.exceptions import TranspilerError
+
         pm = _generate_pm(backend, spec, **options)
         try:
             compiled = pm.run(circuit, **run_options)
@@ -574,6 +578,17 @@ def _run_compilation(
                 raise
             profile_report.passes.clear()
             compiled = pm.run(circuit, **run_options)
+        except TranspilerError as exc:
+            if (
+                not spec.optimization_level
+                or options.get("preserve_native_pulses")
+                or not getattr(exc, "_qbalance_rejected_sparse_block", False)
+            ):
+                raise
+            # Optimization on older Qiskit can synthesize a block against its
+            # local wire numbers even after physical basis translation succeeded.
+            profile_report.passes.clear()
+            return compile_preset({**options, "preserve_native_pulses": True})
         return compiled, pm
 
     def run_preset(mode: Literal["early", "late"] | None = None) -> tuple[Any, int]:
@@ -825,7 +840,7 @@ def _compile_with_gate_retries(
             raise exc from None
 
 
-def _retry_ordered_alias_layouts(
+def _retry_ordered_layouts(
     circuit: Any,
     backend: Any,
     spec: StrategySpec,
@@ -848,12 +863,33 @@ def _retry_ordered_alias_layouts(
         )
     ):
         return None
+
+    def native_layouts() -> Iterator[Any]:
+        layout = sparse_alias_initial_layout(
+            backend,
+            circuit,
+            realize_fixed_x=True,
+            allow_canonical_rx=True,
+            include_sparse_native=True,
+        )
+        if layout is not None:
+            yield layout
+        yield from _sparse_ordered_layouts(
+            backend, circuit, allow_canonical_rx=True, include_sparse_native=True
+        )
+
+    attempted = [initial_layout]
+    layouts = chain(
+        _sparse_ordered_layouts(
+            backend, circuit, allow_canonical_rx=True, include_sparse_native=False
+        ),
+        native_layouts(),
+    )
     try:
-        for layout in _sparse_ordered_alias_layouts(
-            backend, circuit, allow_canonical_rx=True
-        ):
-            if layout == initial_layout:
+        for layout in layouts:
+            if layout in attempted:
                 continue
+            attempted.append(layout)
             profile_report.passes.clear()
             try:
                 compiled, latency, _ = _compile_with_gate_retries(
@@ -876,21 +912,6 @@ def _retry_ordered_alias_layouts(
         # A placement hint must not replace the original compiler error.
         return None
     return None
-
-
-def _restore_layout(result: Any, source: Any) -> Any:
-    """Carry ``source``'s TranspileLayout over to ``result`` when it was dropped.
-
-    A separate ``PassManager.run`` (dynamical decoupling, re-translation) starts
-    from an empty property set, so its output carries no TranspileLayout even
-    though it keeps the qubits the compile placed.  Without this every such
-    strategy loses the virtual-to-physical mapping callers need for observables.
-    """
-    if getattr(result, "_layout", None) is None:
-        layout = getattr(source, "_layout", None)
-        if layout is not None:
-            result._layout = layout
-    return result
 
 
 def _translate_measurement_flips(circuit: Any, backend: Any) -> Any:
@@ -940,7 +961,9 @@ def _circuit_metrics(backend: Any, circuit: Any) -> Dict[str, Any]:
         "two_qubit_ops": int(_count_two_qubit_ops(circuit)),
     }
     try:
-        metrics["estimated_error"] = float(estimate_circuit_error(backend, circuit))
+        metrics["estimated_error"] = float(
+            estimate_circuit_error(backend, circuit, use_emitted_names=True)
+        )
     except Exception:
         metrics["estimated_error"] = None
     return metrics
@@ -1020,7 +1043,7 @@ def compile_ensemble(
             circuit, backend, spec, initial_layout, profile_report, run_options
         )
     except Exception as exc:
-        recovered = _retry_ordered_alias_layouts(
+        recovered = _retry_ordered_layouts(
             circuit, backend, spec, initial_layout, profile_report, run_options, exc
         )
         if recovered is None:

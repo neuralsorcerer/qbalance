@@ -48,11 +48,16 @@ _AER_TRUNCATION_ERRORS = (
     "ERROR: Failed to load circuits: invalid unordered_map<K, T> key",
 )
 _COUNT_DIGITS = re.compile(r"[01]+|0[bB][01]+|0[xX][0-9a-fA-F]+")
+# The odd 64-bit golden-ratio increment spaces nearby stream indices far
+# apart while visiting every seed in Aer's signed 64-bit interval.
+_SIMULATOR_SEED_STRIDE = 0x9E3779B97F4A7C15
 
 
 def _offset_simulator_seed(seed: int, offset: int) -> int:
-    """Keep derived simulator seeds in Aer's non-negative signed 64-bit range."""
-    return (seed + offset) % (1 << 63)
+    """Derive a spaced stream seed in Aer's non-negative signed 64-bit range."""
+    # Aer can increment the job seed for every shot, so consecutive job
+    # seeds can make most of their shots reuse the same random inputs.
+    return (seed + offset * _SIMULATOR_SEED_STRIDE) % (1 << 63)
 
 
 def _ensure_backend(backend: Any) -> Any:
@@ -941,8 +946,19 @@ def run_counts(
         if isinstance(result, Result)
         else None
     )
-    experiment = executable if index is None else index
-    counts = _read_experiment_counts(result.get_counts, experiment)
+    counts = None
+    if (
+        type(result) is Result
+        and index is not None
+        and getattr(circuit, "clbits", None) is not None
+    ):
+        # The standard accessor builds a Counts object before returning it.
+        # For example, converting 0b1 and 0b001 to integer keys there can drop
+        # one frequency. Preserve the raw histogram until we can merge aliases.
+        counts = result.data(index).get("counts")
+    if counts is None:
+        experiment = executable if index is None else index
+        counts = _read_experiment_counts(result.get_counts, experiment)
 
     canonical = _canonical_counts(counts, circuit)
     total = sum(canonical.values())

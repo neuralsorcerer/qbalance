@@ -317,8 +317,9 @@ def _replace_graph(
 def encode_ancillas(
     circuit: QuantumCircuit, *, native_registers: bool = False
 ) -> tuple[QuantumCircuit, dict[str, Any] | None]:
-    """Return a compatible QPY carrier and a scoped ancilla graph record."""
-    if not has_ancilla_graph(circuit):
+    """Return a compatible QPY carrier and a scoped wire and layout graph."""
+    has_ancillas = has_ancilla_graph(circuit)
+    if not has_ancillas and circuit.layout is None:
         return circuit, None
     builder = _GraphBuilder()
     wires = [builder.bit_id(bit) for bit in circuit.qubits]
@@ -331,10 +332,10 @@ def encode_ancillas(
         "attached": attached,
         "ancillas": [circuit.find_bit(bit).index for bit in circuit.ancillas],
         "layout": layout,
-        "portable": not native_registers,
+        "portable": has_ancillas and not native_registers,
     }
     graph = _Graph.from_record(record)
-    if native_registers and graph.native_registers_supported():
+    if not graph.portable and graph.native_registers_supported():
         if layout_can_use_qpy_carrier(circuit.layout, circuit.qubits):
             return circuit, record
         carrier = _copy_for_graph(circuit)

@@ -655,7 +655,11 @@ def _directory_replacement_lock(target: Path) -> Iterator[None]:
 
 @contextmanager
 def replacing_directory(
-    target: Path, *, overwrite: bool = True, require_directory: bool = False
+    target: Path,
+    *,
+    overwrite: bool = True,
+    require_directory: bool = False,
+    check_destination: Callable[[Path], None] | None = None,
 ) -> Iterator[Path]:
     """Yield an empty staging directory that replaces ``target`` on success.
 
@@ -673,6 +677,8 @@ def replacing_directory(
         target: Directory to create or replace.
         overwrite: Whether the commit may replace an existing destination.
         require_directory: Whether an existing destination must be a directory.
+        check_destination: Optional validation run under the publication lock
+            before the destination changes.
 
     Yields:
         The staging directory to write the new contents into.
@@ -694,6 +700,8 @@ def replacing_directory(
         staged_entry = staging.lstat()
         retired = None
         with _directory_replacement_lock(target), _atomic_write_lock(target):
+            if check_destination is not None:
+                check_destination(target)
             try:
                 if os.path.lexists(target):
                     if not overwrite:
@@ -807,14 +815,26 @@ def dump_json(path: Path, obj: Dict[str, Any]) -> None:
     atomic_write_bytes(path, payload.encode("utf-8"))
 
 
+def _unique_json_object(
+    pairs: list[tuple[str, Any]], *, description: str = "JSON object"
+) -> dict[str, Any]:
+    """Reject ambiguous objects before decoding collapses their keys."""
+    fields: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"Duplicate key {key!r} in {description}")
+        fields[key] = value
+    return fields
+
+
 def load_json(path: Path) -> Dict[str, Any]:
     """Read and decode a UTF-8, UTF-16, or UTF-32 JSON file at ``path``.
 
     Raises:
         OSError: If the file cannot be read.
-        ValueError: If it cannot be decoded as Unicode JSON.
+        ValueError: If it cannot be decoded as Unicode JSON or repeats an object key.
     """
-    data = json.loads(path.read_bytes())
+    data = json.loads(path.read_bytes(), object_pairs_hook=_unique_json_object)
     return cast(Dict[str, Any], data)
 
 
@@ -1124,9 +1144,25 @@ def shares_bit(bits: Any, other: Any) -> bool:
 SCHEDULING_DIRECTIVES = frozenset({"barrier", "delay"})
 
 
+def _is_scheduling_directive(operation: Any) -> bool:
+    """Identify scheduling instructions even when a custom gate shares a name."""
+    if getattr(operation, "name", "") not in SCHEDULING_DIRECTIVES:
+        return False
+
+    from qiskit.circuit import Barrier, Delay, Operation
+
+    return isinstance(operation, (Barrier, Delay)) or not isinstance(
+        operation, Operation
+    )
+
+
 def _is_zero_trip_loop(operation: Any) -> bool:
     """Whether a static loop has an empty iteration set."""
-    return getattr(operation, "name", "") == "for_loop" and not operation.params[0]
+    return (
+        getattr(operation, "name", "") == "for_loop"
+        and bool(getattr(operation, "blocks", ()))
+        and not operation.params[0]
+    )
 
 
 def _is_inactive_control_flow(operation: Any) -> bool:
@@ -1166,11 +1202,9 @@ def _classical_operands(operation: Any, *, include_write_target: bool) -> Iterat
             if isinstance(condition, tuple)
             else _lower_literal_clbit_indices(condition)
         )
-    elif name == "switch_case":
+    elif name == "switch_case" and getattr(operation, "blocks", ()):
         yield _lower_literal_clbit_indices(operation.target)
-    elif (
-        store := operation if name == "store" else _classical_store_operation(operation)
-    ) is not None:
+    elif (store := _classical_store_operation(operation)) is not None:
         from qiskit.circuit.classical import expr
 
         if include_write_target:
@@ -1222,9 +1256,8 @@ def is_terminal_measurement(
     """
     _, qargs, cargs = data[index]
     for later_inst, later_qargs, later_cargs in data[index + 1 :]:
-        later_name = getattr(later_inst, "name", "")
         if (
-            later_name in SCHEDULING_DIRECTIVES
+            _is_scheduling_directive(later_inst)
             or _is_inactive_control_flow(later_inst)
             or _is_identity_store(later_inst)
         ):
@@ -1241,7 +1274,7 @@ def _is_operation(operation: Any) -> bool:
     """Whether ``operation`` adds to depth and size (it is not a directive)."""
     if getattr(operation, "_directive", False):
         return False
-    return getattr(operation, "name", "") not in SCHEDULING_DIRECTIVES
+    return not _is_scheduling_directive(operation)
 
 
 def _counts_as_operation(instruction: Any) -> bool:
@@ -1253,12 +1286,24 @@ _T = TypeVar("_T")
 _LOOP_JUMPS = frozenset({"break_loop", "continue_loop"})
 
 
+def _is_loop_jump(operation: Any) -> bool:
+    """Recognize an actual exit or continue instruction."""
+    if getattr(operation, "name", "") not in _LOOP_JUMPS:
+        return False
+
+    from qiskit.circuit import BreakLoopOp, ContinueLoopOp, Operation
+
+    return isinstance(operation, (BreakLoopOp, ContinueLoopOp)) or not isinstance(
+        operation, Operation
+    )
+
+
 def _reachable_cost_blocks(operation: Any) -> tuple[tuple[Any, ...], bool]:
     """Return reachable blocks and whether the branch outcome is known."""
     blocks, condition = _readout_blocks(operation, resolve_constants=True)
     if condition is not None:
         return blocks, True
-    if getattr(operation, "name", "") != "switch_case":
+    if not blocks or getattr(operation, "name", "") != "switch_case":
         return blocks, False
 
     from qiskit.circuit.controlflow import CASE_DEFAULT
@@ -1291,7 +1336,7 @@ def executable_instruction_parts(
         parts = instruction_parts(entry)
         operation = parts[0]
         name = getattr(operation, "name", "")
-        if name in _LOOP_JUMPS:
+        if _is_loop_jump(operation):
             if include_loop_jump:
                 yield parts
             break
@@ -1309,7 +1354,7 @@ def executable_instruction_parts(
 def _exits_current_block(operation: Any, *, resolve_literals: bool = False) -> bool:
     """Whether all paths through an instruction jump out of its block."""
     name = getattr(operation, "name", "")
-    if name in _LOOP_JUMPS:
+    if _is_loop_jump(operation):
         return True
     if name not in {"box", "if_else", "switch_case"}:
         # A nested loop consumes its own break and continue instructions.
@@ -1352,8 +1397,8 @@ def _loop_iterations(operation: Any) -> int:
 def _may_continue_loop(operation: Any) -> bool:
     """Whether an instruction may continue the loop that contains it."""
     name = getattr(operation, "name", "")
-    if name == "continue_loop":
-        return True
+    if _is_loop_jump(operation):
+        return name == "continue_loop"
     if name in {"for_loop", "while_loop"}:
         return False
     blocks, _ = _reachable_cost_blocks(operation)
@@ -1414,10 +1459,10 @@ def _largest_count(counts: Iterable[int]) -> int:
 
 def _needs_executed_metrics(circuit: Any, *, track_store_bits: bool = False) -> bool:
     """Whether blocks, jumps, or precise store dependencies need a custom walk."""
-    special_names = _LOOP_JUMPS | {"store"} if track_store_bits else _LOOP_JUMPS
     return any(
         getattr(operation, "blocks", None)
-        or getattr(operation, "name", "") in special_names
+        or _is_loop_jump(operation)
+        or (track_store_bits and _classical_store_operation(operation) is not None)
         for operation, _, _ in map(
             instruction_parts, getattr(circuit, "data", None) or ()
         )
@@ -1463,12 +1508,68 @@ def two_qubit_operation_count(circuit: Any) -> int:
     )
 
 
-_WireDepths = dict[tuple[str, Any], int]
+_DepthWire = tuple[str, Any]
+_WireDepths = dict[_DepthWire, int]
+# Each output wire lists its input dependencies and their additional layers.
+_DepthTransfer = dict[_DepthWire, _WireDepths]
 
 
-def _repeat_depth(levels: _WireDepths, times: int) -> _WireDepths:
-    """Price the layers of a loop body for its reachable iterations."""
-    return {wire: level * times for wire, level in levels.items()} if times else {}
+def _append_depth_transfer(previous: _DepthTransfer, step: _DepthTransfer) -> None:
+    """Append a dependency transfer after the existing layers in place."""
+    updated: _DepthTransfer = {}
+    for wire, dependencies in step.items():
+        paths: _WireDepths = {}
+        for source, offset in dependencies.items():
+            for parent, depth in previous.get(source, {source: 0}).items():
+                paths[parent] = max(paths.get(parent, 0), depth + offset)
+        updated[wire] = paths
+    previous.update(updated)
+
+
+def _block_depth_transfer(
+    block: Any, circuit: Any, qargs: tuple[Any, ...], cargs: tuple[Any, ...]
+) -> _DepthTransfer:
+    """Map a block's depth dependencies onto its caller's wires."""
+    ports = {("q", i): ("q", bit_index(circuit, bit)) for i, bit in enumerate(qargs)}
+    ports.update(
+        {("c", i): ("c", bit_index(circuit, bit)) for i, bit in enumerate(cargs)}
+    )
+    body: _DepthTransfer = {}
+    for step in _depth_steps(block):
+        _append_depth_transfer(body, step)
+    return {
+        ports.get(wire, wire): {
+            ports.get(source, source): depth for source, depth in paths.items()
+        }
+        for wire, paths in body.items()
+    }
+
+
+def _loop_depth_transfer(
+    operation: Any, circuit: Any, qargs: tuple[Any, ...], cargs: tuple[Any, ...]
+) -> _DepthTransfer:
+    """Repeat the loop's depth dependencies by squaring the body transfer."""
+    body = operation.blocks[0]
+    power = _block_depth_transfer(body, circuit, qargs, cargs)
+    captured = {var.var for var in getattr(body, "iter_captured_vars", lambda: ())()}
+    entry: _DepthWire = ("entry", None)
+    for paths in power.values():
+        for source in tuple(paths):
+            if source[0] == "var" and source[1] not in captured:
+                # Each iteration allocates fresh local variables. Their input
+                # layers start at zero while captured variables carry depth.
+                paths[entry] = max(paths.get(entry, 0), paths.pop(source))
+    repeated: _DepthTransfer = {}
+    times = _loop_iterations(operation)
+    while times:
+        if times & 1:
+            _append_depth_transfer(repeated, power)
+        times >>= 1
+        if times:
+            doubled = power.copy()
+            _append_depth_transfer(doubled, power)
+            power = doubled
+    return repeated
 
 
 def _merge_branch_depths(branches: Iterable[_WireDepths]) -> _WireDepths:
@@ -1480,22 +1581,28 @@ def _merge_branch_depths(branches: Iterable[_WireDepths]) -> _WireDepths:
     return levels
 
 
-def _executed_depth(circuit: Any) -> _WireDepths:
-    """Track layers and reachable wires of a circuit and its control-flow blocks."""
-    levels: _WireDepths = {}
+def _depth_steps(circuit: Any) -> Iterator[_DepthTransfer]:
+    """Yield each instruction's layer dependencies in circuit order."""
     for operation, qargs, cargs in executable_instruction_parts(
         getattr(circuit, "data", None) or (), resolve_literals=True
     ):
-        block_levels = control_flow_cost(
-            operation,
-            _executed_depth,
-            repeat=_repeat_depth,
-            worst=_merge_branch_depths,
-        )
+        blocks = getattr(operation, "blocks", ())
+        name = getattr(operation, "name", "")
+        if blocks and name == "for_loop":
+            yield _loop_depth_transfer(operation, circuit, qargs, cargs)
+            continue
         implicit_clbits, variables = _classical_resources(operation)
-        if block_levels is None:
+        if not blocks:
             weight = 1 if _is_operation(operation) else 0
         else:
+            reachable, known = _reachable_cost_blocks(operation)
+            if known and name in {"if_else", "switch_case"}:
+                if reachable:
+                    yield _block_depth_transfer(reachable[0], circuit, qargs, cargs)
+                continue
+            block_levels = _merge_branch_depths(
+                _executed_depth(block) for block in reachable
+            )
             weight = max(block_levels.values(), default=0)
             # Block signatures can include wires that only occur after a jump.
             qargs = tuple(
@@ -1514,9 +1621,22 @@ def _executed_depth(circuit: Any) -> _WireDepths:
             ("c", bit_index(circuit, bit)) for bit in (*cargs, *implicit_clbits)
         )
         wires.extend(("var", variable) for variable in variables)
-        level = max((levels.get(wire, 0) for wire in wires), default=0) + weight
-        for wire in wires:
-            levels[wire] = level
+        paths = dict.fromkeys(wires, weight)
+        yield dict.fromkeys(wires, paths)
+
+
+def _executed_depth(circuit: Any) -> _WireDepths:
+    """Track layers and reachable wires of a circuit and its control-flow blocks."""
+    levels: _WireDepths = {}
+    for step in _depth_steps(circuit):
+        levels.update(
+            {
+                wire: max(
+                    levels.get(source, 0) + depth for source, depth in paths.items()
+                )
+                for wire, paths in step.items()
+            }
+        )
     return levels
 
 
@@ -1529,10 +1649,10 @@ def operation_depth(circuit: Any) -> int:
     unscheduled, although it runs for exactly as long.  Directives still
     synchronize the wires they touch, as Qiskit's own barrier handling does.
 
-    Qiskit also counts a control-flow instruction as one layer, whatever its
-    blocks run; here it takes the layers its blocks run instead (see
-    :func:`control_flow_cost`), so a loop of ten gates is no shallower than
-    the ten gates.
+    Qiskit also counts a control-flow instruction as one layer. Here its
+    depth depends on the layers its blocks run (see :func:`control_flow_cost`).
+    Static loops and statically selected branches preserve the dependencies
+    between layers across block boundaries.
     """
     # Qiskit's depth also treats a store with a literal register index as
     # using the whole register. Track the addressed bit instead.

@@ -14,7 +14,7 @@ from typing import List, Tuple
 
 import numpy as np
 
-from qbalance.utils import finite_float_or_none
+from qbalance.utils import _has_numpy_mask, finite_float_or_none
 
 _MetricValue = int | float | Fraction | Decimal
 
@@ -27,19 +27,27 @@ def _metric_value(metrics: Mapping[str, object] | None, key: str) -> _MetricValu
     """
     if not isinstance(metrics, Mapping):
         return float("inf")
-    raw = metrics.get(key)
-    value = finite_float_or_none(raw)
-    if value is None:
-        return float("inf")
-    if isinstance(raw, np.ndarray) and raw.ndim == 0 and raw.dtype.kind in "fiuO":
-        raw = raw.item()
-    if isinstance(raw, Integral):
+    supplied = metrics.get(key)
+    raw = supplied
+    if isinstance(raw, np.ndarray):
+        if raw.ndim != 0 or raw.dtype.kind in "Mm" or _has_numpy_mask(raw):
+            return float("inf")
+        raw = raw[()]
+    # These real scalars can be finite outside the range of a float. Compare
+    # them directly so large or nearby values still define strict dominance.
+    if isinstance(raw, Integral) and not isinstance(raw, np.timedelta64):
         return int(raw)
-    if isinstance(raw, (Fraction, Decimal)):
+    if isinstance(raw, Fraction):
         return raw
-    if isinstance(raw, np.floating) and raw != value:
-        return Fraction(*raw.as_integer_ratio())
-    return value
+    if isinstance(raw, Decimal):
+        return raw if raw.is_finite() else float("inf")
+    if isinstance(raw, np.floating):
+        if not np.isfinite(raw):
+            return float("inf")
+        value = float(raw)
+        return Fraction(*raw.as_integer_ratio()) if raw != value else value
+    converted = finite_float_or_none(supplied)
+    return float("inf") if converted is None else converted
 
 
 def _metric_column(

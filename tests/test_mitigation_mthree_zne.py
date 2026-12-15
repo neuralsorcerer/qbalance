@@ -27,9 +27,10 @@ def test_mthree_and_zne(monkeypatch):
 
             _ = backend
 
-        def cals_from_system(self, measured_qubits, calibration_shots):
+        def cals_from_system(self, measured_qubits, calibration_shots, *, async_cal):
 
             _ = (measured_qubits, calibration_shots)
+            assert async_cal is False
 
         def apply_correction(self, raw_counts, measured_qubits):
 
@@ -112,6 +113,78 @@ def test_fold_global_preserves_terminal_measurements():
     assert folded.num_clbits == 1
 
 
+@pytest.mark.parametrize("name", ["measure", "reset", "store"])
+def test_zne_folds_custom_gates_named_like_nonunitary_instructions(name):
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Gate
+    from qiskit.quantum_info import Operator
+
+    definition = QuantumCircuit(1)
+    definition.h(0)
+    custom = Gate("custom_h", 1, [])
+    custom.definition = definition
+    circuit = QuantumCircuit(1)
+    circuit.append(custom, [0])
+    # Rename an already packed gate so Qiskit retains its actual type even
+    # on versions that interpret the reserved name at append time.
+    custom.name = name
+    circuit.x(0)
+    circuit.h(0)
+
+    folded = zne.fold_global(circuit, 3)
+
+    names = [entry.operation.name for entry in folded.data]
+    assert len(names) == 9
+    assert names.count(name) == 2
+    assert names.count(f"{name}_dg") == 1
+    assert Operator(folded).equiv(Operator(circuit))
+
+
+def test_zne_does_not_treat_a_custom_store_gate_as_a_classical_dependency():
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Gate, Measure
+
+    definition = QuantumCircuit(1)
+    definition.x(0)
+    custom = Gate("custom_x", 1, [])
+    custom.definition = definition
+    circuit = QuantumCircuit(2, 2)
+    circuit.measure(1, 1)
+    circuit.append(custom, [0])
+    custom.name = "store"
+    circuit.measure(0, 0)
+
+    folded = zne.fold_global(circuit, 3)
+
+    assert len(folded.data) == 5
+    assert [entry.operation.name for entry in folded.data].count("store") == 2
+    assert [
+        folded.find_bit(entry.clbits[0]).index
+        for entry in folded.data
+        if isinstance(entry.operation, Measure)
+    ] == [1, 0]
+
+
+@pytest.mark.parametrize("name", ["barrier", "delay"])
+def test_zne_does_not_move_a_reset_past_a_custom_gate_named_like_a_directive(name):
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Gate
+    from qiskit.circuit.exceptions import CircuitError
+
+    definition = QuantumCircuit(1)
+    definition.h(0)
+    custom = Gate("custom_h", 1, [])
+    custom.definition = definition
+    circuit = QuantumCircuit(1)
+    circuit.append(custom, [0])
+    custom.name = name
+    circuit.reset(0)
+    circuit.x(0)
+
+    with pytest.raises(CircuitError, match="inverse"):
+        zne.fold_global(circuit, 3)
+
+
 def test_fold_global_rejects_invalid_scale_and_nonterminal_measurement():
     from qiskit import QuantumCircuit
 
@@ -156,6 +229,23 @@ def test_fold_global_can_scale_idle_duration():
 
     folded = zne.fold_global(circuit, 3.0)
     assert folded.count_ops() == {"delay": 3, "measure": 1}
+
+
+@pytest.mark.parametrize("length", [0, 8])
+def test_zne_distinguishes_zero_from_positive_duration_literals(length):
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr
+
+    circuit = QuantumCircuit(1, 1)
+    circuit.delay(expr.lift(Duration.dt(length)), 0)
+    circuit.measure(0, 0)
+
+    if length == 0:
+        with pytest.raises(ValueError, match="no foldable quantum operations"):
+            zne.fold_global(circuit, 3)
+    else:
+        assert zne.fold_global(circuit, 3).count_ops() == {"delay": 3, "measure": 1}
 
 
 def test_preparation_only_ensemble_preserves_raw_counts_without_zne():
@@ -911,9 +1001,10 @@ def _install_fake_mthree(monkeypatch, calls):
 
             calls.append(("init", system))
 
-        def cals_from_system(self, qubits, shots):
+        def cals_from_system(self, qubits, shots, *, async_cal):
 
             calls.append(("cals", list(qubits), shots))
+            assert async_cal is False
 
         def apply_correction(self, counts, qubits):
 
@@ -1310,6 +1401,8 @@ def test_mthree_seeds_the_calibration_of_every_local_simulator():
     on themselves with every job seeded; the backend object itself is never
     modified, and hardware is passed through untouched.
     """
+    from qbalance.execution.runner import _offset_simulator_seed
+
     simulator = _RecordingSimulator()
     system = mthree_mod._calibration_system(simulator, seed=11)
     assert system is not simulator
@@ -1318,7 +1411,11 @@ def test_mthree_seeds_the_calibration_of_every_local_simulator():
     assert system.version == 2
     assert system.configuration().simulator is True
     system.run(["circuit"], shots=10)
-    assert simulator.options_seen == [{"shots": 10, "seed_simulator": 11}]
+    system.run(["other circuit"], shots=10)
+    assert simulator.options_seen == [
+        {"shots": 10, "seed_simulator": 11},
+        {"shots": 10, "seed_simulator": _offset_simulator_seed(11, -1)},
+    ]
 
     # Device snapshots report the device's configuration but run on Aer.
     snapshot = _RecordingSimulator(simulator=False, name="fake_manila")
@@ -1334,6 +1431,28 @@ def test_mthree_seeds_the_calibration_of_every_local_simulator():
         run=lambda run_input, shots=None: run_input,
     )
     assert mthree_mod._calibration_system(no_seed, seed=3) is no_seed
+
+
+@pytest.mark.parametrize("ensemble", [False, True])
+def test_mthree_calibration_get_counts_failure_reaches_the_caller(ensemble):
+    pytest.importorskip("mthree")
+    aer = pytest.importorskip("qiskit_aer")
+
+    def counts():
+        raise ValueError("invalid calibration counts")
+
+    class FailsCalibration(aer.AerSimulator):
+        def run(self, run_input, **options):
+            return types.SimpleNamespace(
+                result=lambda: types.SimpleNamespace(get_counts=counts)
+            )
+
+    backend = FailsCalibration()
+    with pytest.raises(ValueError, match="invalid calibration counts"):
+        if ensemble:
+            mthree_mod.mitigate_twirled_counts(backend, [{"0": 8}], [{}], [0])
+        else:
+            mthree_mod.apply_mthree_mitigation(backend, {"0": 8}, [0])
 
 
 @pytest.mark.parametrize("spec", ["aer:from_backend:fake:generic:3", "fake:ibm:manila"])

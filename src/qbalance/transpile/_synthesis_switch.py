@@ -128,8 +128,11 @@ def _basis_with_switch_labels(
 
 
 def preserve_synthesis_switch_labels(preset: Any) -> None:
-    """Preserve switch labels and repair remaining nested SWAPs in stock translation."""
-    from qbalance.transpile._basis_translation import _basis_with_nested_swap_repair
+    """Preserve switch labels and physical operands in stock translation."""
+    from qbalance.transpile._basis_translation import (
+        _basis_with_nested_swap_repair,
+        _basis_with_sparse_block_recovery,
+    )
 
     tasks = [
         stage.to_flow_controller()
@@ -151,7 +154,10 @@ def preserve_synthesis_switch_labels(preset: Any) -> None:
             run = task.run
             if getattr(run, "__func__", None) is BasisTranslator.run:
                 wrapped = _basis_with_nested_swap_repair(
-                    task, _basis_with_switch_labels(run)
+                    task,
+                    _basis_with_sparse_block_recovery(
+                        task, _basis_with_switch_labels(run)
+                    ),
                 )
                 if wrapped is not run:
                     task.run = wrapped

@@ -4,6 +4,7 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
+import json
 import math
 from decimal import Decimal
 from fractions import Fraction
@@ -390,6 +391,35 @@ def test_historical_score_ties_keep_their_recorded_order():
     assert chosen == first
 
 
+def test_stored_failure_flag_cannot_hide_an_execution_error(
+    measured_workload, tmp_path
+):
+    objective = Objective({"depth": 1})
+    failed = Strategy(
+        StrategySpec(optimization_level=0),
+        {"depth": 1, "exec_error": "job failed", "strategy_failed": False},
+    )
+    valid = Strategy(StrategySpec(optimization_level=3), {"depth": 2})
+    chosen, _ = workload._choose(
+        [(failed.spec, failed.metrics), (valid.spec, valid.metrics)], False, objective
+    )
+    assert chosen == valid.spec
+
+    # The same stage error stays visible when reading a historical results file.
+    result = workload.BalancedWorkload(
+        measured_workload.dataset,
+        "fake:generic:2",
+        {"trial": valid},
+        objective=objective,
+        evaluation_history={"trial": [failed, valid]},
+    )
+    output = tmp_path / "results"
+    result.save(output)
+    rows = workload.load_balanced_workload(output).candidate_rankings()["trial"]
+    assert rows[0]["selected"] is True
+    assert rows[1]["selection_score"] is None
+
+
 def test_candidate_rankings_match_selection_order_for_rounded_ties(
     measured_workload, tmp_path
 ):
@@ -439,6 +469,45 @@ def test_workload_reports_keep_distinct_large_integer_metrics(measured_workload)
         "delta": -1.0,
         "relative_delta": -1 / (base + 1),
     }
+
+
+def test_workload_reports_counts_beyond_binary64_without_rescoring(tmp_path):
+    dataset = save_dataset(
+        tmp_path / "dataset",
+        [QuantumCircuit(1, name=name) for name in ("large", "small")],
+    )
+    count = 10**324
+    spec = StrategySpec()
+    result = workload.BalancedWorkload(
+        dataset,
+        "fake:generic:2",
+        {
+            "large": Strategy(spec, {"depth": count + 1, "estimated_error": 0.25}),
+            "small": Strategy(spec, {"depth": 4}),
+        },
+        baseline_metrics={
+            "large": {"depth": count, "estimated_error": 0.5},
+            "small": {"depth": 2},
+        },
+        objective=Objective({"depth": 1, "estimated_error": 1}),
+    )
+
+    large = result.selection_diagnostics()["large"]
+    assert large["metric_deltas"]["depth"] == {
+        "baseline": count,
+        "selected": count + 1,
+        "delta": 1.0,
+        "relative_delta": None,
+    }
+    assert large["comparable_objective_terms"] == ["estimated_error"]
+    assert large["objective_delta"] == -0.25
+    assert "    depth: 5e+323 -> 5e+323" in result.summary()
+
+    output = tmp_path / "balanced"
+    result.save(output)
+    restored = workload.load_balanced_workload(output)
+    assert restored.selection_diagnostics() == result.selection_diagnostics()
+    assert restored.summary() == result.summary()
 
 
 @pytest.mark.parametrize("scalar_type", [Decimal, Fraction, np.longdouble])
@@ -497,24 +566,35 @@ def test_distribution_reports_skip_unsupported_samples_without_losing_the_rest(
     assert "dist[depth]: EMD=1  CVM=1  KS=1" in result.summary()
 
 
-def test_saved_summary_matches_the_persisted_metric_precision(
+def test_saved_reports_match_the_persisted_metric_precision(
     measured_workload, tmp_path
 ):
     if np.finfo(np.longdouble).nmant == np.finfo(float).nmant:
         pytest.skip("longdouble has the same precision as float")
     lower = np.longdouble("0.5")
     upper = np.nextafter(lower, np.longdouble("1.0"))
+    selected = Strategy(StrategySpec(), {"depth": upper})
+    alternative = Strategy(StrategySpec(optimization_level=0), {"depth": lower})
     result = workload.BalancedWorkload(
         measured_workload.dataset,
         "fake:generic:2",
-        {"trial": Strategy(StrategySpec(), {"depth": upper})},
+        {"trial": selected},
         baseline_metrics={"trial": {"depth": lower}},
+        evaluation_history={"trial": [selected, alternative]},
     )
 
     assert result.covars()["depth"]["ks"] == 1.0
+    assert result.selection_diagnostics()["trial"]["objective_delta"] > 0
+    assert not result.candidate_rankings()["trial"][0]["selected"]
     export = tmp_path / "exact-workload"
     result.save(export)
     restored = workload.load_balanced_workload(export)
+    payload = json.loads((export / "results.json").read_bytes())
+    assert payload["selection_diagnostics"] == restored.selection_diagnostics()
+    assert payload["candidate_rankings"] == json.loads(
+        json.dumps(restored.candidate_rankings())
+    )
+    assert payload["candidate_rankings"]["trial"][0]["selected"]
     assert (export / "summary.txt").read_text(
         encoding="utf-8"
     ) == restored.summary() + "\n"

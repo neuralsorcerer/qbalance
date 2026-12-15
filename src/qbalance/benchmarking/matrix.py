@@ -80,8 +80,7 @@ def run_matrix(
         execute (default: False): Whether to run compiled circuits and collect counts.
         shots (default: 1024): Shots per execution, split across an ensemble's
             instances.
-        seed (default: 0): Simulator seed; instance ``i`` of an ensemble runs
-            with ``seed + i``.
+        seed (default: 0): Base seed for reproducible simulator streams.
         profile (default: False): Whether pass-level transpiler profiling is enabled.
 
     Returns:
@@ -97,7 +96,6 @@ def run_matrix(
         QBalanceError: If a backend spec cannot be resolved.
     """
     shots = validate_integral("shots", shots, positive=True)
-    # Per-instance simulator seeds are seed + index, which must stay valid.
     seed = validate_integral("seed", seed, non_negative=True)
     execute = validate_flag("execute", execute)
     profile = validate_flag("profile", profile)

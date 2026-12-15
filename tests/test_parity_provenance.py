@@ -138,6 +138,82 @@ def test_ensemble_recovers_parity_under_register_conditions(
 
 
 @pytest.mark.parametrize(
+    ("control", "nonzero"),
+    [("if", False), ("if", True), ("switch", False), ("while", True)],
+)
+def test_uint_truthiness_refines_measurement_provenance_on_aer(control, nonzero):
+    aer = pytest.importorskip("qiskit_aer")
+    from qbalance.execution.ensemble import run_ensemble
+    from qbalance.mitigation.zne import parity_expectation_value
+
+    output = ClassicalRegister(1, "output")
+    selector = ClassicalRegister(2, "selector")
+    circuit = QuantumCircuit(QuantumRegister(2), output, selector)
+    circuit.h(0)
+    circuit.measure(0, selector[0])
+    circuit.x(1)
+    if nonzero:
+        circuit.store(selector[1], True)
+    condition = expr.cast(selector, types.Bool())
+    if control == "while":
+        circuit.store(output[0], True)
+        with circuit.while_loop(condition):
+            circuit.measure(1, output[0])
+            circuit.break_loop()
+    elif control == "switch":
+        with circuit.switch(condition) as case:
+            with case(0):
+                circuit.store(output[0], selector[0])
+            with case(case.DEFAULT):
+                circuit.measure(1, output[0])
+    else:
+        with circuit.if_test(condition) as otherwise:
+            circuit.measure(1, output[0])
+        with otherwise:
+            circuit.store(output[0], True if nonzero else selector[0])
+    circuit.store(selector, 0)
+
+    shots = 64
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1), [circuit], {}, shots=shots, seed=19
+    )
+
+    assert set(result.counts) == ({"00 1"} if nonzero else {"00 0", "00 1"})
+    assert result.parity_error is None
+    assert result.parity_clbits == (0,)
+    expected = (result.counts.get("00 0", 0) - result.counts["00 1"]) / shots
+    assert (
+        parity_expectation_value(result.counts, clbits=result.parity_clbits) == expected
+    )
+
+
+@pytest.mark.parametrize(("value", "select"), [(2, False), (3, True), (-1, True)])
+def test_legacy_clbit_condition_keeps_aers_masked_measurement_path(value, select):
+    aer = pytest.importorskip("qiskit_aer")
+    from qbalance.execution.ensemble import run_ensemble
+    from qbalance.mitigation.zne import parity_expectation_value
+
+    circuit = QuantumCircuit(2, 2)
+    selector, output = circuit.clbits
+    if select:
+        circuit.x(0)
+    circuit.measure(0, selector)
+    circuit.x(1)
+    with circuit.if_test((selector, value)):
+        circuit.measure(1, output)
+    circuit.store(selector, False)
+
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1), [circuit], {}, shots=8, seed=0
+    )
+
+    assert result.counts == {"10": 8}
+    assert result.parity_error is None
+    assert result.parity_clbits == (1,)
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == -1.0
+
+
+@pytest.mark.parametrize(
     ("predicate", "conflicts"),
     [("widened", ()), ("narrowed", (0,)), ("oversized", (0,))],
 )
