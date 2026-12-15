@@ -602,7 +602,7 @@ def test_compile_overwrite_preserves_source_artifact_linked_during_compilation(
     )
 
     assert response.exit_code == 2, response.exception
-    assert "source dataset" in response.output
+    assert "source dataset" in _plain(response.output), response.output
     assert source.is_symlink() and source.samefile(linked)
     assert dataset.load_circuits() == [circuit]
     assert list(out.iterdir()) == [linked]
