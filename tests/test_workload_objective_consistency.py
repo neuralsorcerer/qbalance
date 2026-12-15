@@ -391,6 +391,41 @@ def test_historical_score_ties_keep_their_recorded_order():
     assert chosen == first
 
 
+def test_selection_and_reports_agree_with_the_rounded_exact_objective(
+    measured_workload, monkeypatch
+):
+    from fractions import Fraction
+
+    objective = Objective({"first": 0.3, "second": -0.13, "third": 0.3})
+    worse = StrategySpec(optimization_level=0)
+    better = StrategySpec(optimization_level=3)
+    first_metrics = {"first": 0.3, "second": 13.456, "third": 7.123}
+    second_metrics = {
+        key: math.nextafter(value, 0.0) for key, value in first_metrics.items()
+    }
+
+    def evaluate(circuit, backend, spec, *, objective, execute, **options):
+        metrics = second_metrics if spec == better else first_metrics
+        return workload._score_candidate(
+            dict(metrics), spec, objective=objective, execute=execute
+        )
+
+    monkeypatch.setattr(workload, "_evaluate_candidate", evaluate)
+    result = measured_workload.adjust(objective=objective, strategies=[worse, better])
+    exact = float(
+        sum(
+            Fraction(weight) * Fraction(second_metrics[key])
+            for key, weight in objective.weights.items()
+        )
+    )
+
+    assert result.selections["trial"].spec == better
+    selected = result.candidate_rankings()["trial"][0]
+    assert selected["selected"] is True
+    assert selected["objective_score"] == selected["selection_score"] == exact
+    assert result.selection_diagnostics()["trial"]["selected_objective_score"] == exact
+
+
 def test_stored_failure_flag_cannot_hide_an_execution_error(
     measured_workload, tmp_path
 ):

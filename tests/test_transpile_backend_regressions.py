@@ -5592,6 +5592,77 @@ def test_automatic_layout_places_sparse_native_gates(gate_name, layout_method):
     )
 
 
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("has_u", [False, True])
+def test_compiler_places_x_with_a_calibrated_sx_alias(scheduled, has_u):
+    target = Target(num_qubits=2, dt=1e-9, pulse_alignment=8, acquire_alignment=16)
+    short = InstructionProperties(duration=16e-9)
+    target.add_instruction(
+        SXGate(), {(1,): InstructionProperties(duration=24e-9)}, name="native_sx"
+    )
+    if has_u:
+        target.add_instruction(
+            UGate(*map(Parameter, ("theta", "phi", "lam"))), {(0,): short}
+        )
+    target.add_instruction(CXGate(), {(0, 1): short, (1, 0): short})
+    target.add_instruction(Measure(), {(0,): short, (1,): short})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None, (1,): None})
+    circuit = QuantumCircuit(1, 1, global_phase=0.37)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    backend = (
+        _AlapScheduledBackend(target) if scheduled else SimpleNamespace(target=target)
+    )
+
+    compiled, _ = pipeline.compile_one(
+        circuit, backend, StrategySpec(optimization_level=0)
+    )
+
+    physical = 0 if has_u else 1
+    assert compiled.layout.final_index_layout() == [physical]
+    events = [
+        (index, entry)
+        for index, entry in enumerate(compiled.data)
+        if entry.operation.name != "delay"
+    ]
+    pulses = ["u"] if has_u else ["native_sx"] * 2
+    assert [entry.operation.name for _, entry in events] == [*pulses, "measure"]
+    assert all(entry.qubits == (compiled.qubits[physical],) for _, entry in events)
+    if scheduled:
+        starts = [compiled.op_start_times[index] for index, _ in events]
+        assert starts[-1] >= (16 if has_u else 48)
+        assert starts[-1] % 16 == 0
+    ideal = QuantumCircuit(2, global_phase=circuit.global_phase)
+    ideal.x(physical)
+    assert Operator(without_final_measurements(compiled)).data == pytest.approx(
+        Operator(ideal).data, abs=1e-14
+    )
+
+
+@pytest.mark.parametrize("level", [0, 3])
+def test_compiler_keeps_two_sx_aliases_on_the_physical_loop_wire(level):
+    from qiskit.circuit import ForLoopOp
+
+    target = Target(num_qubits=2)
+    target.add_instruction(SXGate(), {(1,): None}, name="native_sx")
+    target.add_instruction(ForLoopOp, name="for_loop")
+    circuit = QuantumCircuit(2)
+    with circuit.for_loop(range(3)):
+        circuit.x(1)
+
+    compiled, _ = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(optimization_level=level, layout_method="trivial"),
+    )
+
+    (loop,) = compiled.data
+    assert loop.qubits == (compiled.qubits[1],)
+    (body,) = loop.operation.blocks
+    assert [entry.operation.name for entry in body.data] == ["native_sx"] * 2
+    assert Operator(body).data == pytest.approx(Operator(XGate()).data, abs=1e-14)
+
+
 @pytest.mark.parametrize("level", [0, 3])
 @pytest.mark.parametrize("mixed_basis", [False, True])
 def test_sparse_control_flow_translates_on_physical_operands(level, mixed_basis):

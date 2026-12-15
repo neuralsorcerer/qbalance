@@ -25,10 +25,14 @@ def _sum_finite_terms(terms: Collection[float]) -> float:
         return math.fsum(terms)
     except OverflowError:
         total = sum((Fraction(term) for term in terms), Fraction())
-        try:
-            return float(total)
-        except OverflowError:
-            return math.inf if total > 0 else -math.inf
+        return _rounded_score(total)
+
+
+def _rounded_score(total: Fraction) -> float:
+    try:
+        return float(total)
+    except OverflowError:
+        return math.inf if total > 0 else -math.inf
 
 
 @dataclass(frozen=True)
@@ -83,7 +87,8 @@ class Objective:
 
         The score is ``sum(weight * metrics[key])`` over the finite weights.
         A metric that is missing, non-numeric or non-finite contributes
-        nothing, as does a term that overflows.
+        nothing, as does a term that overflows. The sum uses the exact
+        products of the finite float inputs and rounds the total once.
 
         Args:
             metrics: Metric values keyed by name.
@@ -91,17 +96,39 @@ class Objective:
         Returns:
             The score; 0 when no term applies.
         """
-        return _sum_finite_terms([term for _, term in self._terms(metrics)])
+        return self._score_and_terms(metrics)[0]
+
+    def _score_and_terms(
+        self, metrics: Mapping[str, Any]
+    ) -> tuple[float, dict[str, float]]:
+        """Return the aggregate score and float terms for reporting."""
+        if type(self)._terms is not Objective._terms:
+            measured = list(self._terms(metrics))
+            return _sum_finite_terms([term for _, term in measured]), dict(measured)
+
+        total = Fraction()
+        terms: dict[str, float] = {}
+        for key, weight, value, term in self._term_products(metrics):
+            total += Fraction(weight) * Fraction(value)
+            terms[key] = term
+        return _rounded_score(total), terms
 
     def _terms(self, metrics: Mapping[str, Any]) -> Iterator[tuple[str, float]]:
         """Yield the finite weighted terms contributed by these metrics."""
+        for key, _, _, term in self._term_products(metrics):
+            yield key, term
+
+    def _term_products(
+        self, metrics: Mapping[str, Any]
+    ) -> Iterator[tuple[str, float, float, float]]:
+        """Yield each usable product with its original float operands."""
         for key, weight in self._valid_weights:
             value_f = finite_float_or_none(metrics.get(key))
             if value_f is None:
                 continue
             term = weight * value_f
             if math.isfinite(term):
-                yield key, term
+                yield key, weight, value_f, term
 
 
 def load_objective(path: Path | str) -> Objective:

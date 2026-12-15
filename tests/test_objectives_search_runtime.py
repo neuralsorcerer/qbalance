@@ -557,6 +557,31 @@ def test_objective_skips_non_finite_product_terms():
     assert score == 6.0
 
 
+def test_objective_rounds_only_the_sum_of_products():
+    from fractions import Fraction
+    from math import nextafter
+
+    weights = {"first": 0.3, "second": -0.13, "third": 0.3}
+    candidate = {"first": 0.3, "second": 13.456, "third": 7.123}
+    improved = {key: nextafter(value, 0.0) for key, value in candidate.items()}
+    objective = Objective(weights)
+
+    scores = [
+        float(sum(Fraction(weights[key]) * Fraction(metric[key]) for key in weights))
+        for metric in (candidate, improved)
+    ]
+    assert scores[0] > scores[1]
+    assert [objective.score(candidate), objective.score(improved)] == scores
+
+
+def test_objective_adds_subnormal_products_before_rounding():
+    tiny = float(np.finfo(float).smallest_subnormal)
+    weights = dict.fromkeys(("first", "second", "third"), 0.25)
+    objective = Objective(weights)
+
+    assert objective.score(dict.fromkeys(weights, tiny)) == tiny
+
+
 def test_featurize_encodes_each_layout_method_in_its_own_slot():
     """Layout choices must land in distinct, exact feature slots.
 

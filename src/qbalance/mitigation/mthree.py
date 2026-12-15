@@ -10,6 +10,11 @@ import math
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from qbalance.errors import OptionalDependencyError
+from qbalance.execution.runner import (
+    _complete_readout_counts,
+    _register_separators,
+    _with_separators,
+)
 from qbalance.logging import get_logger
 from qbalance.utils import backend_display_name, validate_integral
 
@@ -219,39 +224,6 @@ def _calibration_system(backend: Any, seed: Optional[int] = None) -> Any:
     return _local_calibration_system(simulator, seed)
 
 
-def _register_separators(counts: Mapping[str, Any]) -> Optional[str]:
-    """Return a count key to copy register separators from, if keys have any.
-
-    Qiskit separates classical registers with spaces in count keys ("10 1"),
-    but mthree requires one character per measured qubit.  Every key of one
-    circuit's counts shares the same register layout, so any key serves as
-    the template.
-    """
-    for key in counts:
-        return key if " " in key else None
-    return None
-
-
-def _complete_readout_counts(counts: Mapping[str, int]) -> Mapping[str, int]:
-    """Recover raw memory slots omitted by Qiskit's register formatting."""
-    from qiskit.result import Counts
-
-    if (
-        isinstance(counts, Counts)
-        and counts.memory_slots is not None
-        and counts.creg_sizes
-        and sum(size for _, size in counts.creg_sizes) != counts.memory_slots
-    ):
-        from qbalance.execution.runner import _count_outcomes
-
-        width = counts.memory_slots
-        return {
-            f"{outcome:0{width}b}": frequency
-            for outcome, frequency in _count_outcomes(counts, width).items()
-        }
-    return counts
-
-
 def _without_separators(counts: Mapping[str, Any]) -> Dict[str, Any]:
     """Return ``counts`` keyed by bitstrings with register separators removed."""
     merged: Dict[str, Any] = {}
@@ -259,14 +231,6 @@ def _without_separators(counts: Mapping[str, Any]) -> Dict[str, Any]:
         bits = key.replace(" ", "")
         merged[bits] = merged.get(bits, 0) + value
     return merged
-
-
-def _with_separators(bits: str, template: Optional[str]) -> str:
-    """Re-insert ``template``'s register separators into a bare bitstring."""
-    if template is None or len(bits) != len(template.replace(" ", "")):
-        return bits
-    digits = iter(bits)
-    return "".join(char if char == " " else next(digits) for char in template)
 
 
 class _KeyLayout:

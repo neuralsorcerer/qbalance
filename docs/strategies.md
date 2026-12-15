@@ -104,3 +104,5 @@ balanced = (
 ### Saved qbalance outputs
 
 The loader can also extract strategies from saved balanced workload result files containing `selections` and from matrix JSON files containing `results` with `strategy` entries. This makes it possible to reuse selected or benchmarked strategies in later runs.
+
+In an explicit strategy file, decimal numbers are checked before conversion to their stored types. Integer options retain their exact value within the supported range, and a ZNE factor that would change its realized fold during conversion is rejected. Strategy results preserve the binary64 ZNE factors recorded by the earlier run.

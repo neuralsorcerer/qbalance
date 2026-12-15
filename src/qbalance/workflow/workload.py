@@ -87,7 +87,7 @@ from qbalance.errors import QBalanceError, error_message
 from qbalance.execution.ensemble import run_ensemble
 from qbalance.logging import get_logger
 from qbalance.mitigation.zne import parity_expectation_value
-from qbalance.objectives import Objective, _sum_finite_terms, default_objective
+from qbalance.objectives import Objective, default_objective
 from qbalance.search import BanditSearcher, default_candidate_strategies, pareto_front
 from qbalance.strategies import Strategy, StrategySpec, coerce_strategy_specs
 from qbalance.transpile.pipeline import (
@@ -1765,8 +1765,12 @@ def _diagnostic_objective_score(
     diagnostics: missing or malformed metrics should be reported as
     incomparable rather than as an accidental score of zero.
     """
-    terms = _objective_metric_terms(objective, metrics)
-    total = _sum_finite_terms(terms.values())
+    measured = {
+        key: value
+        for key, value in metrics.items()
+        if key not in _OBJECTIVE_METADATA_KEYS
+    }
+    total, terms = objective._score_and_terms(measured)
     if not terms or not math.isfinite(total):
         return None, terms
     return total, terms
@@ -1832,7 +1836,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 
 # Bump when compilation output, cache keys, or artifact transport changes.
-_COMPILE_CACHE_VERSION = 74
+_COMPILE_CACHE_VERSION = 75
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:
@@ -1911,15 +1915,17 @@ def _calibration_fingerprint(backend: Any) -> str:
     every calibration while the backend's name and spec stay the same.  Keying
     the compile cache on this digest stops yesterday's layouts and error
     estimates from being served as today's. Include backend-selected transpiler
-    stages, routing overrides, and legacy calibration data used independently
-    of the transpiler target.
+    stages, routing and duration overrides, and legacy calibration data used
+    independently of the transpiler target.
     Returns ``"none"`` when the backend exposes no relevant data and
     ``"unknown"`` when the constraints cannot be fingerprinted reliably.
     """
     items: List[Any] = []
     try:
         from qiskit.providers import BackendV2
+        from qiskit.transpiler import InstructionDurations
 
+        durations = None
         if isinstance(backend, BackendV2):
             for stage in ("translation", "scheduling"):
                 get_plugin = getattr(backend, f"get_{stage}_stage_plugin", None)
@@ -1928,6 +1934,16 @@ def _calibration_fingerprint(backend: Any) -> str:
                     if plugin_name is not None and not isinstance(plugin_name, str):
                         return "unknown"
                     items.append((f"{stage}_plugin", plugin_name))
+            # The base property reads target.durations(), which the target
+            # calibration already represents. Preset plugins also receive a
+            # backend override independently through PassManagerConfig.
+            if (
+                type(backend).instruction_durations
+                is not BackendV2.instruction_durations
+            ):
+                durations = backend.instruction_durations
+                if durations is None:
+                    return "unknown"
         coupling_map = getattr(backend, "coupling_map", None)
         if coupling_map is not None:
             get_edges = getattr(coupling_map, "get_edges", None)
@@ -1977,20 +1993,18 @@ def _calibration_fingerprint(backend: Any) -> str:
             if basis_gates is not None:
                 items.append(("basis_gates", basis_gates))
             durations = _backend_instruction_durations(backend)
-            if durations is not None:
-                from qiskit.transpiler import InstructionDurations
-
-                if not isinstance(durations, InstructionDurations):
-                    return "unknown"
-                items.append(
-                    (
-                        "legacy_durations",
-                        durations.dt,
-                        durations.duration_by_name,
-                        durations.duration_by_name_qubits,
-                        durations.duration_by_name_qubits_params,
-                    )
+        if durations is not None:
+            if not isinstance(durations, InstructionDurations):
+                return "unknown"
+            items.append(
+                (
+                    "instruction_durations",
+                    durations.dt,
+                    durations.duration_by_name,
+                    durations.duration_by_name_qubits,
+                    durations.duration_by_name_qubits_params,
                 )
+            )
         properties = getattr(backend, "properties", None)
         if callable(properties):
             calibration = properties()
@@ -2292,10 +2306,11 @@ def _order_by_objective(
     for score, group in groupby(sorted(entries, key=score_key), key=score_key):
         tied = list(group)
         if math.isfinite(score) and len(tied) > 1 and type(objective) is Objective:
-            terms = [
-                _objective_metric_terms(objective, metrics) for _, metrics, _ in tied
+            diagnostics = [
+                _diagnostic_objective_score(objective, metrics)
+                for _, metrics, _ in tied
             ]
-            if all(_sum_finite_terms(measured.values()) == score for measured in terms):
+            if all(measured_score == score for measured_score, _ in diagnostics):
                 # A float score can hide a real weighted difference. Only
                 # refine ties supported by the recorded measurements, so
                 # explicit saved scores keep their established order.
@@ -2303,7 +2318,7 @@ def _order_by_objective(
                     _shared_term_delta(
                         objective, dict.fromkeys(measured, 0.0), metrics, measured
                     )
-                    for (_, metrics, _), measured in zip(tied, terms)
+                    for (_, metrics, _), (_, measured) in zip(tied, diagnostics)
                 ]
                 tied = [
                     candidate

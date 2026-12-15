@@ -17,6 +17,11 @@ from typing import Any, Dict, Mapping, Sequence
 import numpy as np
 
 from qbalance.errors import QBalanceError
+from qbalance.execution.runner import (
+    _complete_readout_counts,
+    _register_separators,
+    _with_separators,
+)
 from qbalance.utils import (
     _classical_store_operation,
     _is_inactive_control_flow,
@@ -889,6 +894,7 @@ def parity_expectation_value(
             the keys.
     """
     clbits = _validated_clbits(clbits)
+    distribution = _complete_readout_counts(distribution)
     weights = []
     signed_weights = []
     nonzero_parities = set()
@@ -932,20 +938,19 @@ def parity_expectation_value(
     return float(signed / total)
 
 
-def _pooled_scale_counts(samples: Sequence[Dict[str, int]]) -> Mapping[str, int]:
-    """Combine the shots measured at one realized scale."""
-    if len(samples) == 1:
-        return samples[0]
+def _pooled_scale_counts(samples: Sequence[Mapping[str, int]]) -> Mapping[str, int]:
+    """Combine the shots at one scale by their classical memory bits."""
     pooled: dict[str, int] = {}
     for counts in samples:
         for outcome, count in counts.items():
-            pooled[outcome] = pooled.get(outcome, 0) + int(count)
+            bits = outcome.replace(" ", "")
+            pooled[bits] = pooled.get(bits, 0) + int(count)
     return pooled
 
 
 def _extrapolated_parity_masses(
     factors: Sequence[_FitScale],
-    counts_per_factor: Sequence[Dict[str, int]],
+    counts_per_factor: Sequence[Mapping[str, int]],
     degree: int,
     clbits: Sequence[int] | None,
 ) -> tuple[Fraction, Fraction]:
@@ -995,7 +1000,8 @@ def zne_extrapolate_counts(
             bit 0 on the right. The default includes every bit in the keys.
 
     Returns:
-        Probabilities summing to 1, keyed by bitstring.
+        Probabilities summing to 1, using the first count format at the
+        factor closest to 1.
 
     Raises:
         ValueError: If ``degree`` is not a non-negative integer, the lengths
@@ -1024,17 +1030,18 @@ def zne_extrapolate_counts(
     if degree > 0 and len(set(scales)) < degree + 1:
         raise ValueError("factors must contain at least degree + 1 distinct values")
 
-    parity_masses = _extrapolated_parity_masses(
-        scales, counts_per_factor, degree, clbits
-    )
+    readouts = [_complete_readout_counts(counts) for counts in counts_per_factor]
+    parity_masses = _extrapolated_parity_masses(scales, readouts, degree, clbits)
 
     # Build a pseudo distribution from the least-noisy (factor closest to 1) counts,
     # then adjust its parity masses to their fitted values.
-    samples_by_scale: dict[_FitScale, list[Dict[str, int]]] = {}
-    for factor, counts in zip(scales, counts_per_factor):
+    samples_by_scale: dict[_FitScale, list[Mapping[str, int]]] = {}
+    for factor, counts in zip(scales, readouts):
         samples_by_scale.setdefault(factor, []).append(counts)
     ordered_scales = sorted(samples_by_scale)
-    base = _pooled_scale_counts(samples_by_scale[ordered_scales[0]])
+    base_samples = samples_by_scale[ordered_scales[0]]
+    template = _register_separators(base_samples[0])
+    base = _pooled_scale_counts(base_samples)
     probs = dict.fromkeys(base, 0.0)
     for parity, target in enumerate(parity_masses):
         if target == 0:
@@ -1059,6 +1066,4 @@ def zne_extrapolate_counts(
 
     # renormalize against roundoff and degenerate polynomial outputs.
     s = fsum(probs.values()) or 1.0
-    probs = {k: float(v / s) for k, v in probs.items()}
-
-    return probs
+    return {_with_separators(key, template): value / s for key, value in probs.items()}

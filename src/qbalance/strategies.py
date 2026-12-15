@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from math import isfinite
 from pathlib import Path
 from typing import Annotated, Any, Dict, Iterable, Mapping, Optional, cast
@@ -260,16 +261,20 @@ def load_strategy_specs(path: Path | str) -> list[StrategySpec]:
     return _load_strategy_specs(path, keep_explicit_repeats=False)
 
 
+def _read_strategy_number(token: str) -> Decimal | float:
+    """Keep decimal numbers exact within the supported floating-point range."""
+    narrowed = float(token)
+    return Decimal(token) if isfinite(narrowed) else narrowed
+
+
 def _load_strategy_specs(
     path: Path | str, *, keep_explicit_repeats: bool
 ) -> list[StrategySpec]:
     """Allow a benchmark list to request the same strategy more than once."""
-    import json
-
     source = Path(path)
     try:
-        payload = load_json(source)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        payload = load_json(source, parse_float=_read_strategy_number)
+    except (ValueError, InvalidOperation) as exc:
         raise ValueError(f"Invalid strategy JSON in {source}: {exc}") from exc
     except OSError as exc:
         raise ValueError(f"Could not read strategy JSON from {source}: {exc}") from exc
@@ -281,6 +286,27 @@ def _load_strategy_specs(
         _strategy_items_from_payload(payload),
         deduplicate=not (keep_explicit_repeats and explicit_list),
     )
+
+
+def _saved_strategy_entry(entry: Any, field: str) -> Any:
+    """Recover validated binary64 factors written by a matrix or workload."""
+    if not isinstance(entry, Mapping):
+        return entry
+    spec = entry.get(field)
+    if not isinstance(spec, Mapping):
+        return spec
+    factors = spec.get("zne_factors")
+    if not isinstance(factors, list):
+        return spec
+
+    restored = []
+    for factor in factors:
+        if isinstance(factor, Decimal):
+            binary64 = float(factor)
+            if Decimal(str(binary64)) == factor:
+                factor = binary64
+        restored.append(factor)
+    return {**spec, "zne_factors": restored}
 
 
 def _strategy_items_from_payload(payload: Any) -> Iterable[Any]:
@@ -302,19 +328,13 @@ def _strategy_items_from_payload(payload: Any) -> Iterable[Any]:
         selections = payload["selections"]
         if not isinstance(selections, Mapping):
             raise ValueError("Strategy JSON field 'selections' must be an object")
-        return [
-            entry.get("spec") if isinstance(entry, Mapping) else entry
-            for entry in selections.values()
-        ]
+        return [_saved_strategy_entry(entry, "spec") for entry in selections.values()]
 
     if "results" in payload:
         results = payload["results"]
         if not isinstance(results, list):
             raise ValueError("Strategy JSON field 'results' must be a list")
-        return [
-            entry.get("strategy") if isinstance(entry, Mapping) else entry
-            for entry in results
-        ]
+        return [_saved_strategy_entry(entry, "strategy") for entry in results]
 
     if "spec" in payload and isinstance(payload["spec"], Mapping):
         return [payload["spec"]]

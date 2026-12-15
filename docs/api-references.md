@@ -329,7 +329,7 @@ $$
 S(m) = \sum_{k} w_k \, m_k ,
 $$
 
-summing only the terms whose weight and metric value both convert to finite floats (anything `float()` accepts); other terms are skipped, and a metric set with no usable term scores `0.0`. Lower is better, so a metric to maximize (such as `mitigated_top_prob`) takes a negative weight. `weights` is a read-only copy of the supplied mapping, including entries that scoring skips.
+summing the terms whose weight, metric value, and individual product fit the finite float range. It adds the exact products of the converted weights and values before rounding the score to a float. A metric set with no usable term scores `0.0`. Lower is better, so a metric to maximize (such as `mitigated_top_prob`) takes a negative weight. `weights` is a read-only copy of the supplied mapping, including entries that scoring skips.
 
 ```pycon
 >>> from qbalance import Objective
@@ -1156,7 +1156,7 @@ $$
 \langle Z^{\otimes m} \rangle = \frac{\sum_b (-1)^{|b|}\, p_b}{\sum_b p_b},
 $$
 
-Here $|b|$ counts ones in outcome $b$ at the indices in `clbits`. Index 0 is the rightmost bit. Register-separating spaces are ignored. The default uses every bit in the keys. The workflow selects measurement output slots when it computes parity. Malformed bitstrings, non-finite weights, or a nonpositive total weight raise `ValueError`.
+Here $|b|$ counts ones in outcome $b$ at the indices in `clbits`. Index 0 is the rightmost bit. Register-separating spaces are ignored. Qiskit `Counts` with incomplete register coverage are read from their full-width raw outcomes. The default uses every bit in the keys. The workflow selects measurement output slots when it computes parity. Malformed bitstrings, non-finite weights, or a nonpositive total weight raise `ValueError`.
 
 ```pycon
 >>> from qbalance.mitigation.zne import parity_expectation_value
@@ -1174,7 +1174,7 @@ $$
 P_{\mathrm{even}} = \min\!\left(1, \max\!\left(0, \frac{1 + \hat y_0}{2}\right)\right), \qquad P_{\mathrm{odd}} = 1 - P_{\mathrm{even}},
 $$
 
-keeping the shape within each class so the result's parity is $\hat y_0$ clipped to $[-1, 1]$. When a class has zero shots in the reference, it uses the pooled relative counts at the lowest factor that observed that class. Repeated runs at one factor contribute separate observations to the parity fit and are pooled by shot count when forming the distributions. Pass the realized factors. `factors` must be finite and at least 1, match the number of count mappings, and contain at least $d + 1$ distinct values. Counts must be non-negative integers over binary keys.
+keeping the shape within each class so the result's parity is $\hat y_0$ clipped to $[-1, 1]$. When a class has zero shots in the reference, it uses the pooled relative counts at the lowest factor that observed that class. Repeated runs at one factor contribute separate observations to the parity fit and are pooled by shot count when forming the distributions. Equivalent outcomes from different register formats share one probability bin, displayed in the first reference sample's format. Pass the realized factors. `factors` must be finite and at least 1, match the number of count mappings, and contain at least $d + 1$ distinct values. Counts must be non-negative integers over binary keys.
 
 The implementation uses exact rational arithmetic to fit parity-class frequencies and clip the fitted masses before converting them to floats. This preserves small probabilities even when large contributions cancel. When there are exactly $d + 1$ distinct factors, the fit interpolates the mean of the observations at each factor.
 
@@ -1211,6 +1211,8 @@ Requires the `cutting` extra (`qiskit-addon-cutting`).
 `qbalance.cutting.prepare_cutting_experiment(circuit, max_subcircuit_qubits, max_backjumps=10000, max_gamma=1e6, max_subexperiments=1024) -> CuttingExperiment | None`
 
 The width limit must be a positive integer. When a circuit without explicit cut markers fits the limit, the helper returns `None`. For wider or explicitly marked circuits, terminal measurements define the observable ($Z$ on each measured qubit). The helper unrolls instructions on three or more qubits and excludes `barrier`, `delay`, independent classical stores, provably inactive control flow, and zero-qubit operations such as global phases from the cut problem. Oversized composite instructions such as two-qubit initialization are expanded through their definitions when the cut finder needs smaller operations. The cut problem also excludes barriers and delays exposed by decomposition. A defined operation that shares a reserved name is expanded before the cut finder sees it, so a name such as `delay` cannot hide a quantum gate. For circuits with active qubits, removed idle qubits contribute $+1$ analytically. If the circuit only measures idle qubits, it groups the measured wires into subcircuits of bounded width. A circuit with neither active qubits nor measurements returns `None`. When the connected parts fit after applying any explicit cut markers, those parts are used as the partitions. Otherwise, `find_cuts` searches for additional cuts with the existing boundaries in place. QBalance uses `num_samples=inf` and retains every nonzero quasi-probability term, including weights below the add-on’s probability cutoff. Each subexperiment uses a deterministic name `<circuit>_cut_<label>` and quantum register `q` so runs can reuse its compilation. For circuits requiring cutting, non-terminal measurements, reachable classically controlled operations, or more than `max_subexperiments` subexperiments raise `ValueError`.
+
+An explicit two-qubit QPD marker with a `basis_id` runs just that map with coefficient 1 and adds no sampling overhead.
 
 ### `CuttingExperiment`
 
@@ -1284,7 +1286,7 @@ How `Workload.adjust` and `run_matrix` evaluate a cut candidate. `compile_subexp
 
 `qbalance.cutting.find_cuts_best_effort(circuit, max_subcircuit_qubits, max_backjumps=10000, max_gamma=1e6) -> (cut_circuit, metadata)`
 
-Calls `qiskit_addon_cutting.find_cuts` with the requested optimization parameters and subcircuit width. The circuit must carry no classical bits. Existing gate and wire cuts define the boundaries for any additional cuts. The returned circuit uses the original wires and the metadata counts all cuts and their combined sampling overhead. `max_gamma` limits the optimizer search for additional cuts. Its greedy fallback can exceed that cutoff.
+Calls `qiskit_addon_cutting.find_cuts` with the requested optimization parameters and subcircuit width. The circuit must carry no classical bits. Existing gate and wire cuts define the boundaries for any additional cuts. Barriers that cross these boundaries are split into per-partition barriers. The returned circuit uses the original wires and the metadata counts all cuts and their combined sampling overhead. `max_gamma` limits the optimizer search for additional cuts. Its greedy fallback can exceed that cutoff.
 
 ```pycon
 >>> from qbalance.cutting import find_cuts_best_effort
@@ -1446,7 +1448,7 @@ Matrix: `tiny_matrix.json`
 
 ## Compile cache (`qbalance.cache`)
 
-`Workload.adjust` caches compiled ensembles on disk. The cache key includes the cache format and Qiskit versions, installed transpiler and synthesis plugin registrations and versions, effective SABRE trial counts, backend spec and name, routing and calibration data, target instruction signatures and definitions, timing constraints, backend-selected translation and scheduling plugins, legacy basis gates and instruction durations, the circuit's QPY fingerprint, the strategy JSON, and the profile flag. The workflow compiles directly for angle-bounded targets, customized Qiskit session equivalence rules, unset seeds for compilation or enabled twirling, and failures to identify the inputs or locate the cache. It also bypasses caching for circuit details that QPY cannot represent faithfully, including custom Python gate types, affected legacy parameter expressions, and Rust QPY loop indices backed by a parameter-vector element. Before storing a compiled ensemble, the workflow checks that QPY and QBalance can restore its circuit details. It recompiles unreadable entries and logs a failed cache write while keeping the compiled result.
+`Workload.adjust` caches compiled ensembles on disk. The cache key includes the cache format and Qiskit versions, installed transpiler and synthesis plugin registrations and versions, effective SABRE trial counts, backend spec and name, routing and calibration data, target instruction signatures and definitions, timing constraints and backend instruction duration overrides, backend-selected translation and scheduling plugins, legacy basis gates, the circuit's QPY fingerprint, the strategy JSON, and the profile flag. The workflow compiles directly for angle-bounded targets, customized Qiskit session equivalence rules, unset seeds for compilation or enabled twirling, and failures to identify the inputs or locate the cache. It also bypasses caching for circuit details that QPY cannot represent faithfully, including custom Python gate types, affected legacy parameter expressions, and Rust QPY loop indices backed by a parameter-vector element. Before storing a compiled ensemble, the workflow checks that QPY and QBalance can restore its circuit details. It recompiles unreadable entries and logs a failed cache write while keeping the compiled result.
 
 - `CacheEntry(key, dir)`: where one entry lives.
 - `cache_dir(root=None) -> Path`: `<root>/cache`, with `root` defaulting to the platform cache directory (`qbalance.utils.default_cache_dir()`).

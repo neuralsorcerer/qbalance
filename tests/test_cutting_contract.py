@@ -826,6 +826,37 @@ def test_find_cuts_accounts_for_preexisting_markers(kind, extra, overhead):
     assert all(circuit.num_qubits <= 2 for circuit in problem.subcircuits.values())
 
 
+@pytest.mark.parametrize("wire_cut", [False, True])
+def test_find_cuts_splits_only_barriers_crossing_a_partition(wire_cut):
+    addon = pytest.importorskip("qiskit_addon_cutting")
+    from qiskit_addon_cutting.instructions import CutWire
+
+    circuit = QuantumCircuit(3)
+    circuit.h(0)
+    circuit.cx(0, 1)
+    circuit.barrier(0, 1, label="local")
+    circuit.barrier(label="global")
+    if wire_cut:
+        circuit.append(CutWire(), [1])
+    circuit.cx(1, 2)
+
+    planned, metadata = find_cuts_best_effort(circuit, 2)
+
+    barrier_wires = [
+        (entry.operation.label, [planned.find_bit(q).index for q in entry.qubits])
+        for entry in planned.get_instructions("barrier")
+    ]
+    assert barrier_wires == [("local", [0, 1]), ("global", [0, 1]), ("global", [2])]
+    [(kind, index)] = metadata["cuts"]
+    assert kind == ("Wire Cut" if wire_cut else "Gate Cut")
+    assert planned.data[index].operation.name == ("cut_wire" if wire_cut else "qpd_2q")
+    problem = addon.partition_problem(addon.cut_wires(planned))
+    assert sorted(c.num_qubits for c in problem.subcircuits.values()) == (
+        [2, 2] if wire_cut else [1, 2]
+    )
+    assert len(circuit.get_instructions("barrier")) == 2
+
+
 @pytest.mark.parametrize("kind", ["Gate Cut", "Wire Cut"])
 def test_cutting_honors_explicit_markers_when_original_width_fits(kind):
     pytest.importorskip("qiskit_addon_cutting")
@@ -848,6 +879,34 @@ def test_cutting_honors_explicit_markers_when_original_width_fits(kind):
     assert run_cutting_experiment(
         experiment, experiment.subexperiments, BasicSimulator(), shots=256, seed=2
     ) == pytest.approx(-1.0, abs=0.2)
+
+
+@pytest.mark.parametrize(("basis_id", "expected"), [(0, 1.0), (1, -1.0)])
+def test_cutting_keeps_the_fixed_map_of_an_explicit_gate_cut(basis_id, expected):
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit.circuit.library import XGate
+    from qiskit_addon_cutting.qpd import QPDBasis, TwoQubitQPDGate, WeightType
+
+    basis = QPDBasis([((), ()), ((XGate(),), ())], [0.0, 2.0])
+    circuit = QuantumCircuit(2)
+    circuit.append(TwoQubitQPDGate(basis, basis_id=basis_id), [0, 1])
+
+    planned, metadata = find_cuts_best_effort(circuit, 1)
+
+    assert planned.data[0].operation.basis_id == basis_id
+    assert metadata["sampling_overhead"] == 1.0
+    circuit.measure_all()
+    experiment = prepare_cutting_experiment(circuit, 1, max_subexperiments=2)
+
+    assert experiment.coefficients == [(1.0, WeightType.EXACT)]
+    assert experiment.metadata["num_subexperiments"] == 2
+    assert experiment.metadata["sampling_overhead"] == 1.0
+    assert (
+        run_cutting_experiment(
+            experiment, experiment.subexperiments, BasicSimulator(), shots=8, seed=0
+        )
+        == expected
+    )
 
 
 def test_automatic_wire_cut_keeps_measurement_on_the_final_explicit_wire_segment():
@@ -1237,7 +1296,17 @@ def test_cut_ignores_store_to_an_unmeasured_bit():
     ) == pytest.approx(-1.0)
 
 
-@pytest.mark.parametrize("branch", ["zero_trip", "false_if", "false_while"])
+@pytest.mark.parametrize(
+    "branch",
+    [
+        "zero_trip",
+        "false_if",
+        "false_while",
+        "constant_if",
+        "constant_while",
+        "constant_switch",
+    ],
+)
 def test_cut_ignores_a_classical_write_in_an_inactive_block(branch):
     pytest.importorskip("qiskit_addon_cutting")
     from qiskit.circuit.classical import expr
@@ -1247,15 +1316,29 @@ def test_cut_ignores_a_classical_write_in_an_inactive_block(branch):
     circuit.h(1)
     circuit.h(1)
     circuit.measure([0, 1], [0, 1])
-    if branch == "zero_trip":
-        inactive = circuit.for_loop(range(0))
-    elif branch == "false_if":
-        inactive = circuit.if_test(expr.lift(False))
-    else:
-        inactive = circuit.while_loop(expr.lift(False))
-    with inactive:
+
+    def write():
         circuit.x(0)
         circuit.store(circuit.clbits[0], False)
+
+    if branch == "constant_switch":
+        with circuit.switch(expr.lift(1)) as case:
+            with case(0):
+                write()
+    else:
+        predicate = (
+            expr.logic_not(expr.lift(True))
+            if branch.startswith("constant")
+            else expr.lift(False)
+        )
+        if branch == "zero_trip":
+            inactive = circuit.for_loop(range(0))
+        elif branch.endswith("_if"):
+            inactive = circuit.if_test(predicate)
+        else:
+            inactive = circuit.while_loop(predicate)
+        with inactive:
+            write()
 
     experiment = prepare_cutting_experiment(circuit, 1)
     assert experiment.measured_qubits == [0, 1]

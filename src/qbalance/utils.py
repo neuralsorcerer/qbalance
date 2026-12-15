@@ -827,14 +827,22 @@ def _unique_json_object(
     return fields
 
 
-def load_json(path: Path) -> Dict[str, Any]:
+def load_json(
+    path: Path, *, parse_float: Callable[[str], Any] | None = None
+) -> Dict[str, Any]:
     """Read and decode a UTF-8, UTF-16, or UTF-32 JSON file at ``path``.
+
+    ``parse_float`` can preserve decimal tokens for exact validation.
 
     Raises:
         OSError: If the file cannot be read.
         ValueError: If it cannot be decoded as Unicode JSON or repeats an object key.
     """
-    data = json.loads(path.read_bytes(), object_pairs_hook=_unique_json_object)
+    data = json.loads(
+        path.read_bytes(),
+        object_pairs_hook=_unique_json_object,
+        parse_float=parse_float,
+    )
     return cast(Dict[str, Any], data)
 
 
@@ -1167,9 +1175,9 @@ def _is_zero_trip_loop(operation: Any) -> bool:
 
 def _is_inactive_control_flow(operation: Any) -> bool:
     """Whether a control-flow instruction provably executes no block."""
-    if getattr(operation, "name", "") in {"if_else", "while_loop"}:
-        blocks, literal_condition = _readout_blocks(operation)
-        return literal_condition is False and not blocks
+    if getattr(operation, "name", "") in {"if_else", "while_loop", "switch_case"}:
+        blocks, known = _statically_reachable_blocks(operation)
+        return known and not blocks
     return _is_zero_trip_loop(operation)
 
 
@@ -1298,7 +1306,7 @@ def _is_loop_jump(operation: Any) -> bool:
     )
 
 
-def _reachable_cost_blocks(operation: Any) -> tuple[tuple[Any, ...], bool]:
+def _statically_reachable_blocks(operation: Any) -> tuple[tuple[Any, ...], bool]:
     """Return reachable blocks and whether the branch outcome is known."""
     blocks, condition = _readout_blocks(operation, resolve_constants=True)
     if condition is not None:
@@ -1308,7 +1316,7 @@ def _reachable_cost_blocks(operation: Any) -> tuple[tuple[Any, ...], bool]:
 
     from qiskit.circuit.controlflow import CASE_DEFAULT
 
-    selector = _constant_classical_value(operation.target)
+    selector = _constant_classical_value(getattr(operation, "target", None))
     if selector is None:
         return blocks, False
     default: tuple[Any, ...] = ()
@@ -1343,7 +1351,7 @@ def executable_instruction_parts(
         if _is_zero_trip_loop(operation):
             continue
         if resolve_literals and name in {"if_else", "while_loop", "switch_case"}:
-            blocks, known = _reachable_cost_blocks(operation)
+            blocks, known = _statically_reachable_blocks(operation)
             if known and not blocks:
                 continue
         yield parts
@@ -1360,7 +1368,7 @@ def _exits_current_block(operation: Any, *, resolve_literals: bool = False) -> b
         # A nested loop consumes its own break and continue instructions.
         return False
     blocks, known = (
-        _reachable_cost_blocks(operation)
+        _statically_reachable_blocks(operation)
         if resolve_literals
         else (_reachable_measurement_blocks(operation), False)
     )
@@ -1401,7 +1409,7 @@ def _may_continue_loop(operation: Any) -> bool:
         return name == "continue_loop"
     if name in {"for_loop", "while_loop"}:
         return False
-    blocks, _ = _reachable_cost_blocks(operation)
+    blocks, _ = _statically_reachable_blocks(operation)
     return any(
         _may_continue_loop(instruction)
         for block in blocks
@@ -1441,7 +1449,7 @@ def control_flow_cost(
         return None
     if getattr(operation, "name", "") == "for_loop":
         return repeat(block_cost(blocks[0]), _loop_iterations(operation))
-    reachable, _ = _reachable_cost_blocks(operation)
+    reachable, _ = _statically_reachable_blocks(operation)
     if not reachable:
         return repeat(block_cost(blocks[0]), 0)
     return worst(block_cost(block) for block in reachable)
@@ -1595,7 +1603,7 @@ def _depth_steps(circuit: Any) -> Iterator[_DepthTransfer]:
         if not blocks:
             weight = 1 if _is_operation(operation) else 0
         else:
-            reachable, known = _reachable_cost_blocks(operation)
+            reachable, known = _statically_reachable_blocks(operation)
             if known and name in {"if_else", "switch_case"}:
                 if reachable:
                     yield _block_depth_transfer(reachable[0], circuit, qargs, cargs)

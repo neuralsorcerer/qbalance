@@ -132,6 +132,7 @@ def preserve_synthesis_switch_labels(preset: Any) -> None:
     from qbalance.transpile._basis_translation import (
         _basis_with_nested_swap_repair,
         _basis_with_sparse_block_recovery,
+        _basis_with_sx_alias_recovery,
     )
 
     tasks = [
@@ -156,7 +157,10 @@ def preserve_synthesis_switch_labels(preset: Any) -> None:
                 wrapped = _basis_with_nested_swap_repair(
                     task,
                     _basis_with_sparse_block_recovery(
-                        task, _basis_with_switch_labels(run)
+                        task,
+                        _basis_with_sx_alias_recovery(
+                            task, _basis_with_switch_labels(run)
+                        ),
                     ),
                 )
                 if wrapped is not run:

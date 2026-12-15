@@ -23,7 +23,11 @@ from qiskit.transpiler.preset_passmanagers import generate_translation_passmanag
 
 from qbalance.transpile._synthesis_switch import _basis_with_switch_labels
 from qbalance.transpile._target_aliases import CheckTargetAliasBasis
-from qbalance.transpile._target_operations import target_alias_name_is_safe
+from qbalance.transpile._target_operations import (
+    add_sx_equivalences,
+    sx_alias_names,
+    target_alias_name_is_safe,
+)
 from qbalance.transpile._target_rx import (
     _bounded_parameters_are_supported,
     _has_bounded_native_u,
@@ -250,6 +254,40 @@ def _preserve_bounded_u_basis(
     return translate
 
 
+def _basis_with_sx_alias_recovery(
+    task: BasisTranslator, run: Callable[[DAGCircuit], DAGCircuit]
+) -> Callable[[DAGCircuit], DAGCircuit]:
+    if task._equiv_lib is not SessionEquivalenceLibrary or task._min_qubits > 1:
+        return run
+
+    library = None
+
+    @wraps(run)
+    def translate(dag: DAGCircuit) -> DAGCircuit:
+        nonlocal library
+        try:
+            return run(dag)
+        except TranspilerError as error:
+            if not _missing_equivalence(error):
+                raise
+            if library is None:
+                aliases = sx_alias_names(task._target)
+                if not aliases:
+                    raise
+                library = EquivalenceLibrary(base=SessionEquivalenceLibrary)
+                add_sx_equivalences(library, aliases)
+            # Only this compiler's translator sees the extra equivalents.
+            task._equiv_lib = library
+            try:
+                return run(dag)
+            except TranspilerError:
+                raise error from None
+            finally:
+                task._equiv_lib = SessionEquivalenceLibrary
+
+    return translate
+
+
 def _basis_with_sparse_block_recovery(
     task: BasisTranslator, run: Callable[[DAGCircuit], DAGCircuit]
 ) -> Callable[[DAGCircuit], DAGCircuit]:
@@ -388,7 +426,10 @@ def preserve_sparse_bounded_u_basis(preset: Any) -> None:
             and _basis_translator_uses_block_local_wires()
         ):
             run = _preserve_bounded_u_basis(
-                _basis_with_switch_labels(task.run), task._target
+                _basis_with_sx_alias_recovery(
+                    task, _basis_with_switch_labels(task.run)
+                ),
+                task._target,
             )
             task.run = _basis_with_nested_swap_repair(
                 task, _basis_with_sparse_block_recovery(task, run)

@@ -813,6 +813,39 @@ def _count_outcomes(counts: Mapping[Any, Any], width: int) -> dict[int, int]:
     return by_outcome
 
 
+def _complete_readout_counts(counts: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Recover raw memory slots omitted by Qiskit's register formatting."""
+    from qiskit.result import Counts
+
+    if (
+        isinstance(counts, Counts)
+        and counts.memory_slots is not None
+        and counts.creg_sizes
+        and sum(size for _, size in counts.creg_sizes) != counts.memory_slots
+    ):
+        width = counts.memory_slots
+        return {
+            f"{outcome:0{width}b}": frequency
+            for outcome, frequency in _count_outcomes(counts, width).items()
+        }
+    return counts
+
+
+def _register_separators(counts: Mapping[str, Any]) -> str | None:
+    """Return a count key to copy register separators from, if keys have any."""
+    for key in counts:
+        return key if " " in key else None
+    return None
+
+
+def _with_separators(bits: str, template: str | None) -> str:
+    """Re-insert ``template``'s register separators into a bare bitstring."""
+    if template is None or len(bits) != len(template.replace(" ", "")):
+        return bits
+    digits = iter(bits)
+    return "".join(char if char == " " else next(digits) for char in template)
+
+
 def _canonical_counts(counts: Any, circuit: Any) -> Dict[str, int]:
     """Return one histogram in the circuit's classical memory-slot order."""
     if isinstance(counts, (list, tuple)) and len(counts) == 1:

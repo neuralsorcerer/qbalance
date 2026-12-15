@@ -276,13 +276,13 @@ def build_twirl_translator(basis: list[str], target: Any = None) -> Any:
     from qiskit import QuantumCircuit
     from qiskit.circuit import EquivalenceLibrary
     from qiskit.circuit.equivalence_library import SessionEquivalenceLibrary
-    from qiskit.circuit.library import IGate, SXGate, XGate, YGate, ZGate
+    from qiskit.circuit.library import IGate, XGate, YGate, ZGate
     from qiskit.transpiler import PassManager
     from qiskit.transpiler.passes import BasisTranslator
 
     from qbalance.transpile._target_operations import (
-        make_target_alias_gate,
-        target_alias_name_is_safe,
+        add_sx_equivalences,
+        sx_alias_names,
     )
 
     # Qiskit's one-qubit synthesizer can leave inserted Paulis untouched
@@ -298,20 +298,7 @@ def build_twirl_translator(basis: list[str], target: Any = None) -> Any:
     x.z(0)
     x.h(0)
     library.add_equivalence(XGate(), x)
-    x_from_sx = QuantumCircuit(1)
-    x_from_sx.sx(0)
-    x_from_sx.sx(0)
-    library.add_equivalence(XGate(), x_from_sx)
-    sx = SXGate()
-    for name in _registered_gate_names(target).get("sx", ()):
-        if (
-            name != sx.name
-            and target_alias_name_is_safe(name, sx)
-            and _gate_registration_supported(target, name, sx, None)
-        ):
-            physical_sx = QuantumCircuit(1)
-            physical_sx.append(make_target_alias_gate(name, sx), [0])
-            library.add_equivalence(sx, physical_sx)
+    add_sx_equivalences(library, sx_alias_names(target))
     z = QuantumCircuit(1)
     z.h(0)
     z.x(0)

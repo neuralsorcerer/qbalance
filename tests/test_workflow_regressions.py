@@ -1792,6 +1792,72 @@ def test_target_measurement_groups_invalidate_cached_schedules(tmp_path, monkeyp
     assert adjust("shared") == after
 
 
+def test_backend_duration_override_invalidates_cached_schedules(tmp_path, monkeypatch):
+    from qiskit.circuit import Delay
+    from qiskit.transpiler import InstructionProperties
+
+    circuit = QuantumCircuit(1, 1, name="measured")
+    circuit.x(0)
+    circuit.measure(0, 0)
+    source = save_dataset(tmp_path / "dataset", [circuit])
+    x_duration = 4
+
+    class TimingBackend(GenericBackendV2):
+        def get_scheduling_stage_plugin(self):
+            return "alap"
+
+        @property
+        def instruction_durations(self):
+            return InstructionDurations(
+                [("x", (0,), x_duration, "dt"), ("measure", (0,), 8, "dt")], dt=1e-9
+            )
+
+    backend = TimingBackend(1, ["x"], seed=0)
+    target = Target(num_qubits=1, dt=1e-9)
+    target.add_instruction(XGate(), {(0,): InstructionProperties(duration=4e-9)})
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8e-9)})
+    target.add_instruction(Delay(Parameter("t")), {(0,): None})
+    backend._target = target
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    builtin_schedule = AlapSchedulingPassManager.pass_manager
+
+    def schedule_from_backend(plugin, config, optimization_level=None):
+        # This scheduling plugin uses the backend timing table in its config.
+        config = copy(config)
+        config.target = None
+        return builtin_schedule(plugin, config, optimization_level)
+
+    monkeypatch.setattr(
+        AlapSchedulingPassManager, "pass_manager", schedule_from_backend
+    )
+    schedules = []
+
+    def record_run(backend, instances, metrics, *, shots, **options):
+        schedules.append(instances[0].op_start_times)
+        return EnsembleRun(counts={"1": shots})
+
+    monkeypatch.setattr(workload, "run_ensemble", record_run)
+    candidate = StrategySpec(optimization_level=1, routing_method="sabre")
+    work = workload.Workload.from_dataset(source).set_target("backend")
+
+    def adjust(cache):
+        work.adjust(
+            strategies=[candidate],
+            objective={"depth": 1},
+            execute=True,
+            cache_root=tmp_path / cache,
+        )
+        return schedules[-1]
+
+    assert adjust("shared") == [0, 4]
+    assert adjust("shared") == [0, 4]
+
+    x_duration = 12
+    assert adjust("fresh") == [0, 12]
+    assert adjust("shared") == [0, 12]
+    assert adjust("shared") == [0, 12]
+
+
 def test_workload_caches_exact_target_parameter_expressions(tmp_path, monkeypatch):
     circuit = QuantumCircuit(1, 1, name="measured")
     circuit.rx(0.3, 0)

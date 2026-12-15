@@ -331,6 +331,36 @@ def test_zne_extrapolation_handles_a_missing_parity_class():
     assert even_mass == pytest.approx((1.0 + (1.0 / 3.0)) / 2.0)
 
 
+@pytest.mark.parametrize("grouped_first", [False, True])
+def test_zne_pools_equivalent_outcomes_in_different_register_formats(grouped_first):
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    grouped = QuantumCircuit(
+        QuantumRegister(1), ClassicalRegister(1, "low"), ClassicalRegister(1, "high")
+    )
+    flat = QuantumCircuit(1, 2)
+    circuits = [grouped, flat] if grouped_first else [flat, grouped]
+    for circuit in circuits:
+        circuit.x(0)
+        circuit.measure(0, 0)
+    raw = (
+        BasicSimulator().run(circuits, shots=8, seed_simulator=1).result().get_counts()
+    )
+
+    probs = zne.zne_extrapolate_counts([1, 1], raw, degree=0)
+
+    assert probs == {"0 1" if grouped_first else "01": 1.0}
+
+
+def test_zne_formats_a_missing_parity_class_like_the_reference_scale():
+    probs = zne.zne_extrapolate_counts(
+        [1, 3, 5, 5], [{"0 0": 8}, {"00": 8}, {"01": 8}, {"0 1": 8}], degree=2
+    )
+
+    assert probs == {"0 0": 0.625, "0 1": 0.375}
+
+
 def test_fold_global_accepts_measurement_twirl_frame_changes():
     """Regression: measurement twirling interleaves X gates with the measurements.
 
@@ -1240,6 +1270,23 @@ def test_parity_expectation_value_matches_the_zne_observable():
     )
     with pytest.raises(ValueError, match="positive total weight"):
         zne.parity_expectation_value({})
+
+
+def test_parity_and_zne_recover_memory_slots_omitted_from_qiskit_counts_format():
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Clbit
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    circuit = QuantumCircuit(1, 1)
+    circuit.add_bits([Clbit()])
+    circuit.x(0)
+    circuit.measure(0, 0)
+    raw = BasicSimulator().run(circuit, shots=8, seed_simulator=1).result().get_counts()
+
+    assert raw.int_outcomes() == {1: 8}
+    assert zne.parity_expectation_value(raw) == -1.0
+    assert zne.parity_expectation_value(raw, clbits=[1]) == 1.0
+    assert zne.zne_extrapolate_counts([1], [raw], degree=0) == {"01": 1.0}
 
 
 @pytest.mark.parametrize(

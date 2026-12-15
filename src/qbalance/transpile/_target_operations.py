@@ -15,6 +15,7 @@ from qiskit.circuit import (
     AnnotatedOperation,
     ControlFlowOp,
     ControlledGate,
+    EquivalenceLibrary,
     Gate,
     Instruction,
     Parameter,
@@ -22,7 +23,7 @@ from qiskit.circuit import (
 )
 from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
 from qiskit.circuit.exceptions import CircuitError
-from qiskit.circuit.library import CXGate
+from qiskit.circuit.library import CXGate, SXGate, XGate
 from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
 from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.transpiler import TransformationPass
@@ -153,6 +154,36 @@ def make_target_alias_gate(name: str, operation: Gate) -> Gate:
     definition.append(operation, definition.qubits)
     alias.definition = definition
     return alias
+
+
+def sx_alias_names(target: Any) -> list[str]:
+    """Find registrations that can safely carry an intrinsic SX pulse."""
+    from qbalance.transpile.noise_aware_layout import (
+        _gate_registration_supported,
+        _registered_gate_names,
+    )
+
+    sx = SXGate()
+    return [
+        name
+        for name in _registered_gate_names(target).get("sx", ())
+        if name != sx.name
+        and target_alias_name_is_safe(name, sx)
+        and _gate_registration_supported(target, name, sx, None)
+    ]
+
+
+def add_sx_equivalences(library: EquivalenceLibrary, aliases: Iterable[str]) -> None:
+    """Teach a local library the exact X-from-SX rule and target spellings."""
+    x_from_sx = QuantumCircuit(1)
+    x_from_sx.sx(0)
+    x_from_sx.sx(0)
+    library.add_equivalence(XGate(), x_from_sx)
+    sx = SXGate()
+    for name in aliases:
+        physical_sx = QuantumCircuit(1)
+        physical_sx.append(make_target_alias_gate(name, sx), [0])
+        library.add_equivalence(sx, physical_sx)
 
 
 def _same_parameter(left: Any, right: Any) -> bool:

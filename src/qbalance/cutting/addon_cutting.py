@@ -92,7 +92,8 @@ def find_cuts_best_effort(
     This runs ``qiskit_addon_cutting.find_cuts`` with the given optimization
     parameters and subcircuit width. Defined, bound two-qubit gates can
     supply a matrix through their Qiskit definitions. Existing cut markers
-    stay in place and contribute to the reported overhead.
+    stay in place and contribute to the reported overhead. Barriers that
+    span multiple partitions are split along the cut boundaries.
 
     Args:
         circuit: Circuit to cut; it must carry no classical bits.
@@ -169,7 +170,17 @@ def find_cuts_best_effort(
         circuit = PassManager(_cutting_name_pass()).run(circuit)
         markers = _cut_marker_types(circuit)
         if markers:
-            return _complete_existing_cuts(circuit, markers, subcircuit_qubits, search)
+            planned, metadata = _complete_existing_cuts(
+                circuit, markers, subcircuit_qubits, search
+            )
+        else:
+            planned, metadata = search(circuit)
+        separated = _split_partition_barriers(planned)
+        if separated is not planned:
+            metadata["cuts"] = [
+                (kind, index) for index, kind in _cut_marker_types(separated).items()
+            ]
+        return separated, metadata
     return search(circuit)
 
 
@@ -431,7 +442,7 @@ def _canonical_subexperiment(subexperiment: Any, name: str) -> Any:
 
 
 def _prepare_cut_markers(circuit: Any) -> Any:
-    """Refresh cut definitions and remove empty terms before partitioning."""
+    """Refresh cut definitions and preserve fixed map choices before partitioning."""
     from qiskit_addon_cutting.qpd import QPDBasis, TwoQubitQPDGate
 
     if not circuit.get_instructions("qpd_2q"):
@@ -443,7 +454,11 @@ def _prepare_cut_markers(circuit: Any) -> Any:
             prepared.append(entry, copy=False)
             continue
         basis = gate.basis
-        if gate.basis_id is None and any(coeff == 0.0 for coeff in basis.coeffs):
+        if gate.basis_id is not None:
+            # Generation sets the map ID for every term. Give a fixed
+            # marker one unweighted map so generation cannot change it.
+            basis = QPDBasis([basis.maps[gate.basis_id]], [1.0])
+        elif any(coeff == 0.0 for coeff in basis.coeffs):
             active = [
                 (operations, coeff)
                 for operations, coeff in zip(basis.maps, basis.coeffs)
@@ -453,7 +468,7 @@ def _prepare_cut_markers(circuit: Any) -> Any:
             basis = QPDBasis(maps, coeffs)
         # partition_problem assigns the cut ID to both halves through the
         # definition. Rebuild it so no already-expanded label survives.
-        compact = TwoQubitQPDGate(basis, basis_id=gate.basis_id, label=gate.label)
+        compact = TwoQubitQPDGate(basis, label=gate.label)
         prepared.append(compact, entry.qubits)
     return prepared
 
@@ -524,18 +539,58 @@ def _has_explicit_cuts(circuit: Any) -> bool:
         return False
 
 
-def _has_oversized_component(topology: Any, width_limit: int) -> bool:
-    """Check connectivity without counting expanded wire or gate cut edges."""
+def _cut_components(topology: Any) -> list[Any]:
+    """Find the connected components after excluding cut edges and barriers."""
+    from qiskit.circuit import Barrier
     from qiskit.converters import circuit_to_dag
     from qiskit_addon_cutting.qpd import TwoQubitQPDGate
 
     graph = circuit_to_dag(topology)
-    for marker in graph.op_nodes(TwoQubitQPDGate):
-        graph.remove_op_node(marker)
+    for instruction_type in (TwoQubitQPDGate, Barrier):
+        for node in graph.op_nodes(instruction_type):
+            graph.remove_op_node(node)
+    return list(graph.separable_circuits(remove_idle_qubits=True))
+
+
+def _has_oversized_component(topology: Any, width_limit: int) -> bool:
     return any(
-        component.num_qubits() > width_limit
-        for component in graph.separable_circuits(remove_idle_qubits=True)
+        component.num_qubits() > width_limit for component in _cut_components(topology)
     )
+
+
+def _split_partition_barriers(circuit: Any) -> Any:
+    """Keep each barrier's fences without coupling the resulting partitions."""
+    from qiskit.circuit import Barrier
+
+    if not any(len(entry.qubits) > 1 for entry in circuit.get_instructions("barrier")):
+        return circuit
+
+    # The add-on infers partitions before splitting barriers. Find the
+    # partition of each operand at this instruction's wire segment instead.
+    topology = _expand_cut_wires(circuit)
+    partition_of = {
+        qubit: label
+        for label, component in enumerate(_cut_components(topology))
+        for qubit in component.qubits
+    }
+    planned = circuit.copy_empty_like()
+    changed = False
+    for entry, expanded in zip(circuit.data, topology.data, strict=True):
+        if isinstance(entry.operation, Barrier) and len(entry.qubits) > 1:
+            groups: dict[Any, list[Any]] = {}
+            for original, segment in zip(entry.qubits, expanded.qubits, strict=True):
+                groups.setdefault(partition_of.get(segment, segment), []).append(
+                    original
+                )
+            if len(groups) > 1:
+                changed = True
+                for qubits in groups.values():
+                    planned.append(
+                        Barrier(len(qubits), label=entry.operation.label), qubits
+                    )
+                continue
+        planned.append(entry, copy=False)
+    return planned if changed else circuit
 
 
 def _search_around_markers(
@@ -638,6 +693,7 @@ def _complete_existing_cuts(
         entry.operation.basis
         for entry in topology.data
         if isinstance(entry.operation, TwoQubitQPDGate)
+        and entry.operation.basis_id is None
     )
     return result, metadata
 
@@ -793,13 +849,10 @@ def prepare_cutting_experiment(
     cut_markers = _cut_marker_types(compact)
     wired = _expand_cut_wires(compact)
     if partitions is None and _has_oversized_component(wired, width_limit):
-
-        def search(working: Any) -> tuple[Any, dict[str, Any]]:
-            return find_cuts_best_effort(
-                working, width_limit, max_backjumps=max_backjumps, max_gamma=max_gamma
-            )
-
-        planned, cut_markers, _ = _search_around_markers(wired, cut_markers, search)
+        planned, _ = find_cuts_best_effort(
+            compact, width_limit, max_backjumps=max_backjumps, max_gamma=max_gamma
+        )
+        cut_markers = _cut_marker_types(planned)
         wired = _expand_cut_wires(planned)
 
     width = compact.num_qubits

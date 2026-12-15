@@ -847,9 +847,10 @@ def _fixed_x_eligibility(
     registrations: dict[str, list[str]],
     *,
     canonical_for_x: bool,
+    sx_aliases: list[str],
 ) -> np.ndarray:
     """Find wires where the fixed-pulse retry can realize a standard X."""
-    from qiskit.circuit.library import RXGate
+    from qiskit.circuit.library import RXGate, SXGate
 
     from qbalance.transpile.suppression import _fixed_rx_x_pulses, _native_pulse
 
@@ -859,6 +860,7 @@ def _fixed_x_eligibility(
         rx_names if canonical_for_x else [name for name in rx_names if name != "rx"]
     )
     full = RXGate(pi)
+    sx = SXGate()
     return np.asarray(
         [
             _native_pulse(target, operation, (wire,), x_names) is not None
@@ -867,6 +869,10 @@ def _fixed_x_eligibility(
                 and _gate_registration_supported(target, "rx", full, (wire,))
             )
             or _fixed_rx_x_pulses(target, operation, (wire,), pulse_names) is not None
+            or any(
+                _gate_registration_supported(target, name, sx, (wire,))
+                for name in sx_aliases
+            )
             for wire in range(size)
         ],
         dtype=bool,
@@ -884,6 +890,11 @@ def _local_alias_eligibility(
     include_sparse_native: bool = False,
 ) -> dict[int, np.ndarray]:
     """Find suitable wires for local aliases and verified named pulses."""
+    from qbalance.transpile._target_operations import (
+        sx_alias_names,
+        target_alias_source,
+    )
+
     registrations = _registered_gate_names(target)
     aliases = {
         native: names
@@ -911,15 +922,16 @@ def _local_alias_eligibility(
             intrinsic = {**intrinsic, "rx": registrations["rx"]}
             canonical_for_x = has_canonical_rx_for_x(target)
     candidates = named | intrinsic.keys()
-    fixed_x = realize_fixed_x and ("rx" in aliases or canonical_for_x)
+    sx_aliases = sx_alias_names(target) if include_sparse_native else []
+    fixed_x = realize_fixed_x and (
+        "rx" in aliases or canonical_for_x or bool(sx_aliases)
+    )
     if fixed_x:
         candidates.add("x")
     if not candidates:
         return {}
 
     from qiskit.circuit.library import XGate
-
-    from qbalance.transpile._target_operations import target_alias_source
 
     eligible: dict[int, np.ndarray] = {}
     x_mask = None
@@ -942,6 +954,7 @@ def _local_alias_eligibility(
                     size,
                     registrations,
                     canonical_for_x=canonical_for_x,
+                    sx_aliases=sx_aliases,
                 )
             allowed = x_mask
         elif names:

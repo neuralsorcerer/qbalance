@@ -70,6 +70,41 @@ def test_load_strategy_specs_accepts_saved_results_shapes(tmp_path):
     assert [s.optimization_level for s in load_strategy_specs(matrix)] == [2]
 
 
+@pytest.mark.parametrize("token", ["9007199254740993.0", "9.007199254740993e15"])
+def test_load_strategy_specs_preserves_integer_option_precision(tmp_path, token):
+    path = tmp_path / "strategy.json"
+    path.write_text(f'{{"seed_transpiler": {token}}}', encoding="utf-8")
+
+    (spec,) = load_strategy_specs(path)
+
+    assert spec.seed_transpiler == 9007199254740993
+
+
+def test_load_strategy_specs_rejects_a_decimal_that_changes_the_zne_fold(tmp_path):
+    path = tmp_path / "strategy.json"
+    path.write_text(
+        '{"zne": true, "zne_factors": [1, 1.0000000000000000001, 5]}',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="would change its fold"):
+        load_strategy_specs(path)
+
+
+@pytest.mark.parametrize("kind", ["matrix", "workload"])
+def test_load_strategy_specs_preserves_folds_from_saved_binary64_values(tmp_path, kind):
+    spec = StrategySpec(zne=True, zne_factors=(1.0, 3.0, 3.0000000000000004e20))
+    entry = spec.model_dump()
+    if kind == "matrix":
+        payload = {"results": [{"strategy": entry}]}
+    else:
+        payload = {"selections": {"bell": {"spec": entry}}}
+    path = tmp_path / "saved.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert load_strategy_specs(path) == [spec]
+
+
 def test_load_strategy_specs_rejects_bad_json_shapes(tmp_path):
     not_json = tmp_path / "not_json.json"
     not_json.write_text("{", encoding="utf-8")

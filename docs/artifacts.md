@@ -63,6 +63,8 @@ QBalance stores the register widths of arithmetic adders and multipliers and the
 
 For QPY versions 14 through 16, QBalance stores sparse observable Pauli evolution operators as exact arrays with their synthesis settings. Use the QBalance loader to reconstruct those gates. For QPY v17, QBalance translates the sparse observable lengths recorded by the writer into the format the local Qiskit reader expects.
 
+Bit-flip and phase oracle gates retain their Boolean expression and variable order. QBalance reconstructs the oracle without synthesizing it during export.
+
 Plain Qiskit QPY readers see concrete non-tick delays as native duration expressions. Use the qbalance reader for unbound delays, or bind their parameters before exporting for use with plain Qiskit. Older artifacts whose writer discarded units need to be regenerated from the original circuits to recover those units.
 
 ## Balanced workload output

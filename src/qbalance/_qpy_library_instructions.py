@@ -23,6 +23,7 @@ _CARRIER_NAME = "qbalance_library_instruction"
 _INVALID = "Invalid QBalance QPY library instruction record"
 _ADDERS = ("FullAdderGate", "HalfAdderGate", "ModularAdderGate")
 _FLAG_GATES = ("AndGate", "OrGate")
+_ORACLES = ("BitFlipOracleGate", "PhaseOracleGate")
 _FUNCTION_ARRAYS = ("slope", "offset", "domain", "image", "breakpoints")
 
 
@@ -53,6 +54,7 @@ def library_instruction_types() -> dict[str, type[Any]]:
         for name in (
             *_ADDERS,
             *_FLAG_GATES,
+            *_ORACLES,
             "BitwiseXorGate",
             "InnerProductGate",
             "IntegerComparatorGate",
@@ -135,6 +137,13 @@ def encode_library_instruction(
     elif kind in _FLAG_GATES:
         flags = operation.flags
         record["flags"] = None if flags is None else [_integer(flag) for flag in flags]
+    elif kind in _ORACLES:
+        from qiskit.synthesis.boolean.boolean_expression import BooleanExpression
+
+        expression = operation.boolean_expression
+        if type(expression) is not BooleanExpression:
+            raise ValueError("QPY oracle transport requires a Qiskit BooleanExpression")
+        record.update(expression=expression.expression, variables=list(expression.args))
     elif kind == "BitwiseXorGate":
         record["amount"] = _integer(operation.amount)
     elif kind == "IntegerComparatorGate":
@@ -342,6 +351,19 @@ def decode_library_instruction(carrier: Any, record: Any) -> Any:
         ):
             raise ValueError(_INVALID)
         operation = constructor(carrier.num_qubits - 1, flags)
+    elif kind in _ORACLES:
+        expression, variables = record.get("expression"), record.get("variables")
+        if (
+            carrier.params
+            or not isinstance(expression, str)
+            or not isinstance(variables, list)
+            or not all(isinstance(variable, str) for variable in variables)
+            or len(set(variables)) != len(variables)
+        ):
+            raise ValueError(_INVALID)
+        operation = constructor(expression, var_order=variables)
+        if operation.boolean_expression.args != variables:
+            raise ValueError(_INVALID)
     elif kind == "BitwiseXorGate":
         amount = record.get("amount")
         if carrier.params or type(amount) is not int:

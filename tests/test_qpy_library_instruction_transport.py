@@ -504,3 +504,30 @@ def test_qpy_reads_both_sparse_observable_header_encodings(lengths_in_bytes):
     assert len(encoded) == len(payload)
     (restored,) = load_qpy(qpy, BytesIO(encoded))
     _check_sparse_evolution_circuit(source, restored, vector)
+
+
+@pytest.mark.parametrize(
+    "constructor", [library.BitFlipOracleGate, library.PhaseOracleGate]
+)
+def test_qpy_preserves_oracle_expression_and_variable_order(constructor):
+    expression = "a & ~b"
+    variables = ["b", "a"]
+    source = _circuit(constructor(expression, var_order=variables, label="predicate"))
+    default_order = _circuit(constructor(expression, label="predicate"))
+    alternate = _circuit(constructor("a | ~b", var_order=variables, label="predicate"))
+    restored = _round_trip(source)
+    result = restored.data[0].operation
+
+    assert source.data[0].operation._definition is None
+    assert result._definition is None
+    assert type(result) is constructor
+    assert result.label == "predicate"
+    assert result.boolean_expression.expression == expression
+    assert result.boolean_expression.args == variables
+    assert result.boolean_expression.simulate("01")
+    assert not result.boolean_expression.simulate("10")
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(restored) != fingerprint_circuit(default_order)
+    assert fingerprint_circuit(restored) != fingerprint_circuit(alternate)
+    assert Operator(restored).equiv(Operator(source))
+    assert not Operator(restored).equiv(Operator(default_order))
