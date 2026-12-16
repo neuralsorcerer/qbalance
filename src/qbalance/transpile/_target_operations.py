@@ -23,7 +23,7 @@ from qiskit.circuit import (
 )
 from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
 from qiskit.circuit.exceptions import CircuitError
-from qiskit.circuit.library import CXGate, SXGate, XGate
+from qiskit.circuit.library import CXGate, SXGate, UnitaryGate, XGate
 from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
 from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.transpiler import TransformationPass
@@ -78,6 +78,12 @@ def target_operation_matches(operation: Any, registered: Any) -> bool:
     registered_class = getattr(registered, "base_class", type(registered))
     if getattr(operation, "base_class", type(operation)) is not registered_class:
         return False
+    if registered_class is UnitaryGate:
+        return (
+            operation.num_qubits == registered.num_qubits
+            and len(operation.params) == len(registered.params) == 1
+            and _same_parameter(operation.params[0], registered.params[0])
+        )
     if isinstance(registered, ControlledGate) and (
         not isinstance(operation, ControlledGate)
         or operation.num_qubits != registered.num_qubits

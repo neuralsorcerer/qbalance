@@ -61,7 +61,7 @@ def render_markdown(matrix_json: Path, out_dir: Path) -> Path:
     """
     # Read and validate before touching out_dir, so a bad matrix leaves no
     # empty report directory behind.
-    results = matrix_results(load_matrix(matrix_json))
+    results = matrix_results(load_matrix(matrix_json, preserve_decimal=True))
     content = _render_markdown_content(results, Path(matrix_json).name)
     return write_report(matrix_json, Path(out_dir) / "report.md", content)
 

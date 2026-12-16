@@ -11,7 +11,7 @@ from copy import copy
 from dataclasses import dataclass, field
 from fractions import Fraction
 from itertools import count, groupby, product, repeat
-from math import prod
+from math import isfinite, prod
 from numbers import Integral
 from types import SimpleNamespace
 from typing import (
@@ -108,7 +108,8 @@ def find_cuts_best_effort(
         and the finder's metadata (``cuts``, ``sampling_overhead``, ...).
 
     Raises:
-        ValueError: If the subcircuit width is not a positive integer.
+        ValueError: If the subcircuit width is not a positive integer or the
+            circuit contains classical registers or bits.
         OptionalDependencyError: If qiskit-addon-cutting is not installed.
         QBalanceError: If the installed qiskit-addon-cutting does not
             expose the automated cut finder.
@@ -167,6 +168,11 @@ def find_cuts_best_effort(
         return cut_circuit, dict(meta)
 
     if isinstance(circuit, QuantumCircuit):
+        if circuit.num_clbits or circuit.cregs:
+            raise ValueError(
+                "Cut planning requires a circuit with no classical registers or bits."
+            )
+        circuit, _ = _expose_defined_operations(circuit, _has_explicit_cuts)
         circuit = PassManager(_cutting_name_pass()).run(circuit)
         markers = _cut_marker_types(circuit)
         if markers:
@@ -225,8 +231,9 @@ class CuttingExperiment:
         subexperiments: Subexperiment circuits per partition label.
         coefficients: Quasi-probability coefficients, one per sample.
         subobservables: Observable per partition label.
-        measured_qubits: Qubits the original circuit measured; the parity
-            observable is ``Z`` on each of them. When there are active qubits,
+        measured_qubits: Distinct qubits feeding the final measurement
+            outputs. The parity observable is ``Z`` on each qubit occurring
+            in an odd number of output slots. When there are active qubits,
             idle measured qubits contribute ``+1`` analytically. A
             measurement-only circuit keeps its measured qubits in the
             subexperiments.
@@ -298,7 +305,7 @@ def _cutting_name_pass() -> Any:
 
 
 def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
-    """Return ``circuit`` without its terminal measurements, plus the measured qubits.
+    """Return the circuit without readouts, plus the qubit feeding each final slot.
 
     qiskit-addon-cutting rejects circuits with classical bits and gates on
     more than two qubits, so measurements are split off (they define the
@@ -306,10 +313,17 @@ def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
     independent classical stores are dropped, and wider gates are unrolled.
     """
     from qiskit import QuantumCircuit
-    from qiskit.circuit import ControlFlowOp
+    from qiskit.circuit import ControlFlowOp, Measure
     from qiskit.transpiler import PassManager
     from qiskit.transpiler.passes import Unroll3qOrMore
 
+    def has_measurement(block: Any) -> bool:
+        return any(
+            isinstance(entry.operation, Measure)
+            for entry in block.get_instructions("measure")
+        )
+
+    circuit, _ = _expose_defined_operations(circuit, has_measurement)
     active = [
         entry
         for entry in circuit.data
@@ -332,13 +346,13 @@ def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
         name=getattr(circuit, "name", None),
         global_phase=getattr(circuit, "global_phase", 0.0),
     )
-    measured: List[int] = []
+    readouts: dict[Any, int] = {}
     for index, (inst, qargs, cargs) in enumerate(data):
         name = getattr(inst, "name", "")
-        if name == "measure":
-            if not is_terminal_measurement(data, index):
+        if isinstance(inst, Measure):
+            if not is_terminal_measurement(data, index, within_readout_group=True):
                 raise ValueError("Circuit cutting supports only terminal measurements.")
-            measured.append(bit_index(circuit, qargs[0]))
+            readouts[cargs[0]] = bit_index(circuit, qargs[0])
             continue
         if (
             name in SCHEDULING_DIRECTIVES
@@ -351,7 +365,9 @@ def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
                 f"Circuit cutting does not support {name!r}, which uses classical data."
             )
         unitary.append(inst, [bit_index(circuit, qubit) for qubit in qargs])
-    return PassManager([Unroll3qOrMore(), resolve_names]).run(unitary), measured
+    return PassManager([Unroll3qOrMore(), resolve_names]).run(unitary), list(
+        readouts.values()
+    )
 
 
 def _cut_operations(
@@ -539,6 +555,52 @@ def _has_explicit_cuts(circuit: Any) -> bool:
         return False
 
 
+def _expose_defined_operations(
+    circuit: Any, contains: Callable[[Any], bool]
+) -> tuple[Any, bool]:
+    """Expand stored definitions that contain a matching operation."""
+    from qiskit import QuantumCircuit
+
+    if not isinstance(circuit, QuantumCircuit):
+        return circuit, contains(circuit)
+
+    examined: dict[int, tuple[Any, bool]] = {}
+
+    def expand(block: Any) -> tuple[Any, bool]:
+        previous = examined.get(id(block))
+        if previous is not None:
+            return previous
+        matches = contains(block)
+        examined[id(block)] = (block, matches)
+        replacements = {}
+        for index, entry in enumerate(block.data):
+            # Inspect authored definitions without synthesizing lazy gates.
+            definition = getattr(entry.operation, "_definition", None)
+            if definition is not None:
+                expanded, has_match = expand(definition)
+                if has_match:
+                    replacements[index] = expanded
+
+        if not replacements:
+            return block, matches
+        exposed = block.copy_empty_like()
+        for index, entry in enumerate(block.data):
+            if index in replacements:
+                exposed.compose(
+                    replacements[index],
+                    qubits=entry.qubits,
+                    clbits=entry.clbits,
+                    inplace=True,
+                )
+            else:
+                exposed.append(entry, copy=False)
+        result = (exposed, True)
+        examined[id(block)] = result
+        return result
+
+    return expand(circuit)
+
+
 def _cut_components(topology: Any) -> list[Any]:
     """Find the connected components after excluding cut edges and barriers."""
     from qiskit.circuit import Barrier
@@ -669,7 +731,12 @@ def _restore_original_wires(
 
 def _sampling_overhead(bases: Iterable[Any]) -> float:
     gamma = prod((float(basis.kappa) for basis in bases), start=1.0)
-    return gamma * gamma
+    overhead = gamma * gamma
+    if not isfinite(overhead):
+        raise ValueError(
+            "Cut sampling overhead exceeds the finite floating-point range."
+        )
+    return overhead
 
 
 def _complete_existing_cuts(
@@ -786,8 +853,8 @@ def prepare_cutting_experiment(
 ) -> Optional[CuttingExperiment]:
     """Cut ``circuit`` into subcircuits of at most ``max_subcircuit_qubits`` qubits.
 
-    The observable is the Z-parity of the measured qubits -- the quantity ZNE
-    extrapolates -- and every quasi-probability term is enumerated exactly
+    The observable is the Z-parity of the final measured output slots, and
+    every quasi-probability term is enumerated exactly
     (``num_samples=inf``), which keeps the experiment deterministic.
 
     Args:
@@ -819,7 +886,8 @@ def prepare_cutting_experiment(
     width_limit = validate_integral(
         "max_subcircuit_qubits", max_subcircuit_qubits, positive=True
     )
-    if circuit.num_qubits <= width_limit and not _has_explicit_cuts(circuit):
+    circuit, marked = _expose_defined_operations(circuit, _has_explicit_cuts)
+    if circuit.num_qubits <= width_limit and not marked:
         return None
     max_subexperiments = validate_integral(
         "max_subexperiments", max_subexperiments, positive=True
@@ -857,7 +925,8 @@ def prepare_cutting_experiment(
 
     width = compact.num_qubits
     # Pauli labels are little-endian: the rightmost character is qubit 0.
-    observed = {index for index, qubit in enumerate(active) if qubit in measured_set}
+    multiplicity = Counter(measured)
+    observed = {index for index, qubit in enumerate(active) if multiplicity[qubit] % 2}
     label = "".join(
         "Z" if width - 1 - position in observed else "I" for position in range(width)
     )
@@ -882,6 +951,7 @@ def prepare_cutting_experiment(
             f"{expected} subexperiments, more than the limit of {max_subexperiments}."
         )
 
+    overhead = _sampling_overhead(problem.bases)
     nonzero_terms = prod(
         sum(1 for coeff in basis.coeffs if coeff != 0.0) for basis in problem.bases
     )
@@ -891,7 +961,7 @@ def prepare_cutting_experiment(
     metadata: Dict[str, Any] = {
         "cut_count": len(cut_markers),
         "cut_types": [cut_markers[index] for index in sorted(cut_markers)],
-        "sampling_overhead": _sampling_overhead(problem.bases),
+        "sampling_overhead": overhead,
         "num_subcircuits": len(labels),
         "subcircuit_widths": widths,
         "num_subexperiments": int(sum(len(v) for v in subexperiments.values())),
@@ -1196,7 +1266,7 @@ def run_cutting_experiment(
             uses a separate deterministic seed when the backend supports seeding.
 
     Returns:
-        The reconstructed ``<Z x ... x Z>`` over the measured qubits.
+        The reconstructed Z-parity over the final measured classical slots.
 
     Raises:
         ValueError: If the original circuit measured nothing, compiled

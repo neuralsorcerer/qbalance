@@ -2527,6 +2527,33 @@ def test_zne_preserves_the_noise_label_of_a_fixed_rx_alias_inverse():
     ]
 
 
+@pytest.mark.parametrize("in_loop", [False, True])
+def test_zne_preserves_the_noise_label_of_a_native_x_inverse(in_loop):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit_aer.noise import NoiseModel, pauli_error
+
+    from qbalance.execution.runner import run_counts
+    from qbalance.mitigation import fold_global_for_backend
+
+    noise = NoiseModel(basis_gates=["x"])
+    noise.add_all_qubit_quantum_error(pauli_error([("X", 1.0)]), "drive_x")
+    backend = aer.AerSimulator(noise_model=noise, max_parallel_threads=1)
+    circuit = QuantumCircuit(1, 1)
+    if in_loop:
+        with circuit.for_loop(range(3)):
+            circuit.x(0, label="drive_x")
+    else:
+        circuit.x(0, label="drive_x")
+    circuit.measure(0, 0)
+
+    folded = fold_global_for_backend(circuit, backend, 3)
+
+    # The noise cancels each X, including the inverse copy contributed by ZNE.
+    assert run_counts(backend, circuit, shots=8, seed_simulator=0) == {"0": 8}
+    assert run_counts(backend, folded, shots=8, seed_simulator=0) == {"0": 8}
+
+
 @pytest.mark.parametrize("invalid", [True, 1.5])
 def test_ensemble_rejects_nonintegral_shot_splits(invalid):
     with pytest.raises(ValueError, match="shots must be a positive integer"):

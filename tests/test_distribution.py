@@ -399,6 +399,46 @@ def test_distances_accumulate_small_masses_before_subtracting_cdfs(distance, pow
     )
 
 
+@pytest.mark.parametrize(("distance", "power"), [(ks_1d, 1), (emd_1d, 1), (cvm_1d, 2)])
+def test_weighted_distances_preserve_the_order_of_nearby_cdf_gaps(distance, power):
+    samples = [0, 1, 1]
+    unit = 2.0**-56
+    expected = []
+    measured = []
+    for offset in (40, 95):
+        first = [0.31, 0.69, offset * unit]
+        second = [0.3099999, 0.6900001, (offset + 3) * unit]
+        difference = Fraction(first[0]) / sum(map(Fraction, first)) - Fraction(
+            second[0]
+        ) / sum(map(Fraction, second))
+        expected.append(float(difference**power))
+        with np.errstate(all="raise"):
+            measured.append(distance(samples, samples, first, second))
+
+    assert expected[0] > expected[1]
+    assert measured == expected
+
+
+def test_weighted_distances_align_subnormal_intervals_between_extreme_endpoints():
+    maximum = float(np.finfo(float).max)
+    step = 16 * float(np.finfo(float).smallest_subnormal)
+    first = [-maximum, -step, -0.0, -0.0, maximum]
+    second = [-maximum, 0.0, step, maximum]
+    weights_a = [2, 1, 1, 1, 2]
+    weights_b = [2, 1, 2, 2]
+    # Outside the two subnormal intervals the distributions have equal mass.
+    gaps = (Fraction(1, 7), Fraction(2, 7))
+
+    with np.errstate(all="raise"):
+        assert ks_1d(first, second, weights_a, weights_b) == float(max(gaps))
+        assert emd_1d(first, second, weights_a, weights_b) == float(
+            Fraction(step) * sum(gaps)
+        )
+        assert cvm_1d(first, second, weights_a, weights_b) == float(
+            Fraction(step) * sum(gap**2 for gap in gaps)
+        )
+
+
 def test_weighted_cdf_divides_exact_prefixes_even_when_the_total_exceeds_float_range():
     maximum = np.finfo(float).max
     with np.errstate(all="raise"):

@@ -227,6 +227,15 @@ def test_aggregate_rounds_large_integer_mean_after_averaging():
     assert f"{result:.4g}" == "1.001e+18"
 
 
+def test_aggregate_combines_decimal_text_and_binary_float_values():
+    rows = [
+        {"metrics": {"estimated_error": "0.1"}},
+        {"metrics": {"estimated_error": 0.25}},
+    ]
+
+    assert report_common.aggregate(rows)["estimated_error"] == 0.175
+
+
 def test_aggregate_preserves_large_integer_counts_until_float_conversion():
     rows = [{"metrics": {"depth": 10**324}}, {"metrics": {"depth": 1}}]
 
@@ -244,11 +253,24 @@ def render_report(request):
     ("first", "second"),
     [
         ([(2**53 + 1, 0)], [(2**53, 1)]),
+        ([(str(2**53 + 1), 0)], [(str(2**53), 1)]),
+        ([("9007199254740993.0", 0)], [("9007199254740992.0", 1)]),
+        ([("9.007199254740993e15", 0)], [("9.007199254740992e15", 1)]),
+        ([("1.0000000000000000001", 0)], [("1.0", 1)]),
         ([(8, 2**53 + 1)], [(8, 2**53)]),
         ([(1.0, 0), (math.nextafter(1.0, math.inf), 0)], [(1.0, 1)]),
         ([(2**53 + 1, 11), (2**53 + 5, 11)], [(2**53 + 3, 10)] * 3),
     ],
-    ids=["large-depth", "large-two-qubit-count", "float-mean", "exact-depth-tie"],
+    ids=[
+        "large-depth",
+        "large-depth-text",
+        "decimal-integer-text",
+        "scientific-text",
+        "exact-decimal-text",
+        "large-two-qubit-count",
+        "float-mean",
+        "exact-depth-tie",
+    ],
 )
 def test_reports_order_strategy_rows_by_exact_means(
     tmp_path, render_report, first, second
@@ -268,6 +290,25 @@ def test_reports_order_strategy_rows_by_exact_means(
     report = render_report(matrix, tmp_path / "report").read_text(encoding="utf-8")
 
     assert report.index("opt1") < report.index("opt3")
+
+
+def test_reports_preserve_precision_of_decimal_json_numbers(tmp_path, render_report):
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text(
+        '{"results": ['
+        '{"backend":"sim","strategy":{"optimization_level":3},'
+        '"metrics":{"depth":9007199254740993.0,"two_qubit_ops":0}},'
+        '{"backend":"sim","strategy":{"optimization_level":1},'
+        '"metrics":{"depth":9007199254740992.0,"two_qubit_ops":1}}]}',
+        encoding="utf-8",
+    )
+
+    report = render_report(matrix, tmp_path / "report").read_text(encoding="utf-8")
+
+    assert report.index("opt1") < report.index("opt3")
+    assert isinstance(
+        report_common.load_matrix(matrix)["results"][0]["metrics"]["depth"], float
+    )
 
 
 def test_reports_keep_tie_order_and_sort_missing_means_last(tmp_path, render_report):
@@ -307,7 +348,7 @@ def test_reports_render_finite_counts_outside_float_range(tmp_path, render_repor
         for level, metrics in (
             (3, {"depth": 10**325}),
             (0, {}),
-            (1, {"depth": 2 * 10**324}),
+            (1, {"depth": str(2 * 10**324)}),
         )
     ]
     matrix = tmp_path / "matrix.json"

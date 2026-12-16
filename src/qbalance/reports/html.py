@@ -35,7 +35,7 @@ def render_html(matrix_json: Path, out_dir: Path) -> Path:
         OptionalDependencyError: If jinja2 is not installed.
         ValueError: If the matrix JSON cannot be read or has an unusable shape.
     """
-    results = matrix_results(load_matrix(matrix_json))
+    results = matrix_results(load_matrix(matrix_json, preserve_decimal=True))
     content = _render_html_content(results, Path(matrix_json).name)
     return write_report(matrix_json, Path(out_dir) / "report.html", content)
 

@@ -458,7 +458,7 @@ def report_cmd(
         check_report_output(matrix_json, out / "report.html")
         # Both reports describe the same matrix even if another process
         # replaces it while we render. Prepare both before publishing either.
-        results = matrix_results(load_matrix(matrix_json))
+        results = matrix_results(load_matrix(matrix_json, preserve_decimal=True))
         matrix_name = Path(matrix_json).name
         paths = write_report_pair(
             matrix_json,

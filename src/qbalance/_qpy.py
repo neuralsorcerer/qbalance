@@ -26,7 +26,10 @@ from typing import Any, BinaryIO
 from qbalance._qpy_library_instructions import (
     decode_library_instruction,
     encode_library_instruction,
+    has_literal_library_arguments,
+    library_label_record,
     needs_library_transport,
+    restore_library_label,
 )
 from qbalance._qpy_loop_parameters import (
     encode_loop_parameter,
@@ -324,6 +327,7 @@ def _encode_operations(
     control_labels: dict[str, dict[str, str | int]] = {}
     loops: dict[str, Any] = {}
     library_instructions: dict[str, Any] = {}
+    library_labels: dict[str, dict[str, str | None]] = {}
     circuit_arguments: list[str] = []
     scalar_arguments: dict[str, list[Any]] = {}
     children: dict[str, Any] = {}
@@ -383,12 +387,10 @@ def _encode_operations(
         return carrier
 
     def encode(index: str, operation: Any) -> Any:
-        ms_gate = type(operation).__name__ == "MSGate" and needs_library_transport(
-            operation
-        )
-        if ms_gate:
-            # Convert matrix rows to QPY tuples before recursively visiting
-            # their scalar values and parameter expressions.
+        literal_library_arguments = has_literal_library_arguments(operation)
+        if literal_library_arguments:
+            # Expose the carrier's literal arguments before recursively
+            # visiting their scalar values and parameter expressions.
             operation, library_instructions[index] = encode_library_instruction(
                 operation, fingerprint=fingerprint
             )
@@ -430,7 +432,7 @@ def _encode_operations(
                 return value
 
             operation = remap_operation(operation, encode_argument)
-        if ms_gate:
+        if literal_library_arguments:
             return operation
         if needs_library_transport(operation):
             carrier, record = encode_library_instruction(
@@ -438,6 +440,8 @@ def _encode_operations(
             )
             library_instructions[index] = record
             return carrier
+        if (library_label := library_label_record(operation)) is not None:
+            library_labels[index] = library_label
         wrapped = index.endswith(".base")
         if wrapped and isinstance(operation, ControlFlowOp):
             if native_version is not None:
@@ -535,6 +539,8 @@ def _encode_operations(
         details["loop_parameters"] = loops
     if library_instructions:
         details["library_instructions"] = library_instructions
+    if library_labels:
+        details["library_labels"] = library_labels
     if circuit_arguments:
         details["circuit_arguments"] = circuit_arguments
     if scalar_arguments:
@@ -580,6 +586,7 @@ def _decode_operations(circuit: Any, encoding: Any, restore_loops: bool) -> Any:
     open_cx_labels = encoding.get("open_cx_labels", {})
     control_labels = encoding.get("control_labels", {})
     library_instructions = encoding.get("library_instructions", {})
+    library_labels = encoding.get("library_labels", {})
     circuit_arguments = encoding.get("circuit_arguments", [])
     scalar_arguments = encoding.get("scalar_arguments", {})
     vector_parameters = encoding.get("vector_parameters", {})
@@ -589,6 +596,8 @@ def _decode_operations(circuit: Any, encoding: Any, restore_loops: bool) -> Any:
         raise ValueError("Invalid QBalance QPY loop parameters")
     if not isinstance(library_instructions, dict):
         raise ValueError("Invalid QBalance QPY library instructions")
+    if not isinstance(library_labels, dict):
+        raise ValueError("Invalid QBalance QPY library labels")
     if not isinstance(scalar_arguments, dict):
         raise ValueError("Invalid QBalance QPY instruction scalars")
     if (
@@ -613,6 +622,7 @@ def _decode_operations(circuit: Any, encoding: Any, restore_loops: bool) -> Any:
     unrestored_loops = set(loops)
     unrestored_controls = set(native_labels)
     unrestored_library = set(library_instructions)
+    unrestored_library_labels = set(library_labels)
     unrestored_circuits = set(circuit_arguments)
     unrestored_scalars = set(scalar_arguments)
     remap_parameter, unrestored_parameters = vector_parameter_decoder(
@@ -661,6 +671,9 @@ def _decode_operations(circuit: Any, encoding: Any, restore_loops: bool) -> Any:
         if index in library_instructions:
             unrestored_library.remove(index)
             return decode_library_instruction(operation, library_instructions[index])
+        if index in library_labels:
+            unrestored_library_labels.remove(index)
+            operation = restore_library_label(operation, library_labels[index])
         if index in loops:
             unrestored_loops.remove(index)
             loop = loops[index]
@@ -747,6 +760,8 @@ def _decode_operations(circuit: Any, encoding: Any, restore_loops: bool) -> Any:
         raise ValueError("QBalance QPY loop record refers to a missing instruction")
     if unrestored_library:
         raise ValueError("QBalance QPY library record refers to a missing instruction")
+    if unrestored_library_labels:
+        raise ValueError("QBalance QPY library label refers to a missing instruction")
     if unrestored_circuits:
         raise ValueError(
             "QBalance QPY circuit argument refers to a missing instruction"

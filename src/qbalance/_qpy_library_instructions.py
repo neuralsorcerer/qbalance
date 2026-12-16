@@ -25,6 +25,21 @@ _ADDERS = ("FullAdderGate", "HalfAdderGate", "ModularAdderGate")
 _FLAG_GATES = ("AndGate", "OrGate")
 _ORACLES = ("BitFlipOracleGate", "PhaseOracleGate")
 _FUNCTION_ARRAYS = ("slope", "offset", "domain", "image", "breakpoints")
+_PAULI_ROTATIONS = {
+    "LinearPauliRotationsGate": ("slope", "offset"),
+    "PolynomialPauliRotationsGate": ("coeffs",),
+    "PiecewiseLinearPauliRotationsGate": ("breakpoints", "slopes", "offsets"),
+    "PiecewisePolynomialPauliRotationsGate": ("breakpoints", "coeffs"),
+}
+_NATIVE_LABEL_GATES = (
+    "DiagonalGate",
+    "Initialize",
+    "QFTGate",
+    "StatePreparation",
+    "UCRXGate",
+    "UCRYGate",
+    "UCRZGate",
+)
 
 
 def _integer(value: Any) -> int:
@@ -38,7 +53,7 @@ def _coefficient(value: Any) -> int | float:
         return int(value)
     if isinstance(value, Real) and isfinite(number := float(value)):
         return number
-    raise ValueError("Quadratic form QPY transport requires finite real coefficients")
+    raise ValueError("QPY gate transport requires finite real coefficients")
 
 
 def _valid_coefficient(value: Any) -> bool:
@@ -48,14 +63,17 @@ def _valid_coefficient(value: Any) -> bool:
 @cache
 def library_instruction_types() -> dict[str, type[Any]]:
     from qiskit.circuit import library
+    from qiskit.circuit.library import generalized_gates
 
-    return {
+    classes = {
         name: kind
         for name in (
             *_ADDERS,
             *_FLAG_GATES,
             *_ORACLES,
+            *_PAULI_ROTATIONS,
             "BitwiseXorGate",
+            "ExactReciprocalGate",
             "InnerProductGate",
             "IntegerComparatorGate",
             "Isometry",
@@ -64,6 +82,7 @@ def library_instruction_types() -> dict[str, type[Any]]:
             "MSGate",
             "MultiplierGate",
             "PauliEvolutionGate",
+            "PiecewiseChebyshevGate",
             "QuadraticFormGate",
             "RVGate",
             "StatePreparation",
@@ -74,6 +93,9 @@ def library_instruction_types() -> dict[str, type[Any]]:
         )
         if (kind := getattr(library, name, None)) is not None
     }
+    if (mcg := getattr(generalized_gates, "MCGupDiag", None)) is not None:
+        classes["MCGupDiag"] = mcg
+    return classes
 
 
 def needs_library_transport(operation: Any) -> bool:
@@ -90,6 +112,59 @@ def needs_library_transport(operation: Any) -> bool:
     return kind in classes.values()
 
 
+def has_literal_library_arguments(operation: Any) -> bool:
+    kind = type(operation)
+    name = kind.__name__
+    return (name == "MSGate" or name in _PAULI_ROTATIONS) and (
+        kind is library_instruction_types().get(name)
+    )
+
+
+@cache
+def _native_library_label_types() -> dict[str, type[Any]]:
+    from qiskit.circuit import library
+
+    return {
+        name: kind
+        for name in _NATIVE_LABEL_GATES
+        if (kind := getattr(library, name, None)) is not None
+    }
+
+
+def library_label_record(operation: Any) -> dict[str, str | None] | None:
+    kind = type(operation)
+    if kind is not _native_library_label_types().get(kind.__name__):
+        return None
+    label = operation.label
+    if label is None and kind.__name__ != "StatePreparation":
+        return None
+    return {"class": kind.__name__, "label": label}
+
+
+def restore_library_label(operation: Any, record: Any) -> Any:
+    kind = type(operation)
+    if (
+        not isinstance(record, dict)
+        or record.get("class") != kind.__name__
+        or kind is not _native_library_label_types().get(kind.__name__)
+        or "label" not in record
+        or (record["label"] is not None and not isinstance(record["label"], str))
+    ):
+        raise ValueError("QBalance QPY label does not match its library instruction")
+    if operation.label == record["label"]:
+        return operation
+    restored = operation.to_mutable()
+    restored.label = record["label"]
+    return restored
+
+
+def _rotation_argument(value: Any, *, decode: bool = False) -> Any:
+    if isinstance(value, (list, tuple)):
+        items = (_rotation_argument(item, decode=decode) for item in value)
+        return list(items) if decode else tuple(items)
+    return value
+
+
 def encode_library_instruction(
     operation: Any, *, fingerprint: bool = False
 ) -> tuple[Any, dict[str, Any]]:
@@ -102,12 +177,15 @@ def encode_library_instruction(
         "label": operation.label,
     }
     params = operation.params
-    if kind == "Isometry":
+    if kind in ("Isometry", "MCGupDiag"):
         record.update(
             zero=int(operation.num_ancillas_zero),
             dirty=int(operation.num_ancillas_dirty),
-            epsilon=float(operation._epsilon),
         )
+        if kind == "Isometry":
+            record["epsilon"] = float(operation._epsilon)
+        else:
+            record["controls"] = int(operation.num_controls)
     elif kind == "UCGate":
         simplify, controls = operation.simp_contr
         record.update(
@@ -144,6 +222,48 @@ def encode_library_instruction(
         if type(expression) is not BooleanExpression:
             raise ValueError("QPY oracle transport requires a Qiskit BooleanExpression")
         record.update(expression=expression.expression, variables=list(expression.args))
+    elif kind in _PAULI_ROTATIONS:
+        auxiliary_qubits = 1
+        if kind == "PiecewiseLinearPauliRotationsGate":
+            auxiliary_qubits += len(operation.breakpoints) > 1
+        elif kind == "PiecewisePolynomialPauliRotationsGate":
+            auxiliary_qubits += operation.num_compare
+        record.update(
+            state_qubits=operation.num_qubits - auxiliary_qubits,
+            basis=operation.basis,
+        )
+        # These constructor values do not bind through the enclosing circuit.
+        params = [
+            tuple(
+                _rotation_argument(getattr(operation, field))
+                for field in _PAULI_ROTATIONS[kind]
+            )
+        ]
+    elif kind == "ExactReciprocalGate":
+        record.update(
+            scaling=_coefficient(operation.scaling), signed=bool(operation.neg_vals)
+        )
+    elif kind == "PiecewiseChebyshevGate":
+        function = operation.f_x
+        if callable(function):
+            if not fingerprint:
+                raise ValueError(
+                    "Cannot export a piecewise Chebyshev gate with a Python callable"
+                )
+            # The gate implements its precomputed polynomials. Hash these
+            # without reevaluating the function or serializing its code.
+            function = None
+        else:
+            function = _coefficient(function)
+        record.update(
+            function=function,
+            state_qubits=int(operation.num_state_qubits),
+            degree=int(operation.degree),
+            breakpoints=[_integer(item) for item in operation.breakpoints],
+            polynomials=[
+                [_coefficient(item) for item in row] for row in operation.polynomials
+            ],
+        )
     elif kind == "BitwiseXorGate":
         record["amount"] = _integer(operation.amount)
     elif kind == "IntegerComparatorGate":
@@ -265,22 +385,26 @@ def decode_library_instruction(carrier: Any, record: Any) -> Any:
         operation = constructor(carrier.base_gate, controls, targets, ctrl_state=state)
         if not supplied:
             definition = None
-    elif kind == "Isometry":
-        zero, dirty, epsilon = (
-            record.get("zero"),
-            record.get("dirty"),
-            record.get("epsilon"),
-        )
+    elif kind in ("Isometry", "MCGupDiag"):
+        zero, dirty = record.get("zero"), record.get("dirty")
         if (
             len(carrier.params) != 1
             or type(zero) is not int
             or type(dirty) is not int
             or zero < 0
             or dirty < 0
-            or not isinstance(epsilon, (int, float))
         ):
             raise ValueError(_INVALID)
-        operation = constructor(carrier.params[0], zero, dirty, epsilon)
+        if kind == "Isometry":
+            epsilon = record.get("epsilon")
+            if not isinstance(epsilon, (int, float)):
+                raise ValueError(_INVALID)
+            operation = constructor(carrier.params[0], zero, dirty, epsilon)
+        else:
+            controls = record.get("controls")
+            if type(controls) is not int or controls < 0:
+                raise ValueError(_INVALID)
+            operation = constructor(carrier.params[0], controls, zero, dirty)
     elif kind == "UCGate":
         diagonal, simplify, controls = (
             record.get("diagonal"),
@@ -364,6 +488,59 @@ def decode_library_instruction(carrier: Any, record: Any) -> Any:
         operation = constructor(expression, var_order=variables)
         if operation.boolean_expression.args != variables:
             raise ValueError(_INVALID)
+    elif kind in _PAULI_ROTATIONS:
+        states, basis = record.get("state_qubits"), record.get("basis")
+        fields = _PAULI_ROTATIONS[kind]
+        if (
+            type(states) is not int
+            or states < 0
+            or not isinstance(basis, str)
+            or len(carrier.params) != 1
+            or not isinstance(carrier.params[0], tuple)
+            or len(carrier.params[0]) != len(fields)
+        ):
+            raise ValueError(_INVALID)
+        rotation_options = dict(
+            zip(fields, _rotation_argument(carrier.params[0], decode=True), strict=True)
+        )
+        operation = constructor(states, basis=basis, **rotation_options)
+    elif kind == "ExactReciprocalGate":
+        scaling, signed = record.get("scaling"), record.get("signed")
+        if (
+            carrier.params
+            or not _valid_coefficient(scaling)
+            or type(signed) is not bool
+        ):
+            raise ValueError(_INVALID)
+        operation = constructor(carrier.num_qubits - 1, scaling, signed)
+    elif kind == "PiecewiseChebyshevGate":
+        function, states, degree, breakpoints, polynomials = (
+            record.get("function"),
+            record.get("state_qubits"),
+            record.get("degree"),
+            record.get("breakpoints"),
+            record.get("polynomials"),
+        )
+        if (
+            carrier.params
+            or not _valid_coefficient(function)
+            or type(states) is not int
+            or states < 0
+            or type(degree) is not int
+            or not isinstance(breakpoints, list)
+            or not breakpoints
+            or any(type(item) is not int for item in breakpoints)
+            or not isinstance(polynomials, list)
+            or not all(
+                isinstance(row, list)
+                and row
+                and all(_valid_coefficient(item) for item in row)
+                for row in polynomials
+            )
+        ):
+            raise ValueError(_INVALID)
+        operation = constructor(function, states, degree, breakpoints)
+        operation.polynomials = polynomials
     elif kind == "BitwiseXorGate":
         amount = record.get("amount")
         if carrier.params or type(amount) is not int:

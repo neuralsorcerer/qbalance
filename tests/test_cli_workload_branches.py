@@ -765,9 +765,26 @@ def test_cli_reports_share_one_matrix_snapshot(tmp_path, monkeypatch):
     out = tmp_path / "reports"
 
     def matrix_bytes(backend):
-        return json.dumps(
-            {"results": [{"backend": backend, "strategy": {}, "metrics": {}}]}
-        ).encode("utf-8")
+        return (
+            json.dumps(
+                {
+                    "results": [
+                        {
+                            "backend": backend,
+                            "strategy": {"optimization_level": level},
+                            "metrics": {"depth": depth, "two_qubit_ops": two_qubit_ops},
+                        }
+                        for level, depth, two_qubit_ops in (
+                            (3, "deeper", 0),
+                            (1, "shallower", 1),
+                        )
+                    ]
+                }
+            )
+            .replace('"deeper"', "9007199254740993.0")
+            .replace('"shallower"', "9007199254740992.0")
+            .encode("utf-8")
+        )
 
     matrix.write_bytes(matrix_bytes("first-backend"))
     read_bytes = Path.read_bytes
@@ -792,6 +809,7 @@ def test_cli_reports_share_one_matrix_snapshot(tmp_path, monkeypatch):
         assert "first-backend" in contents
         assert "second-backend" not in contents
         assert matrix.name in contents
+        assert contents.index("opt1") < contents.index("opt3")
     assert reads == [matrix]
 
 

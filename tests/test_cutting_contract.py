@@ -695,6 +695,26 @@ def test_cut_finder_uses_the_actual_gate_under_a_reserved_name(name):
     assert metadata["sampling_overhead"] == pytest.approx(9.0)
 
 
+@pytest.mark.parametrize("kind", ["gate", "wire"])
+def test_cut_finder_rejects_classical_bits_in_already_marked_circuits(kind):
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit.circuit import Clbit
+    from qiskit.circuit.library import CXGate
+    from qiskit_addon_cutting.instructions import CutWire
+    from qiskit_addon_cutting.qpd import TwoQubitQPDGate
+
+    circuit = QuantumCircuit(2)
+    circuit.add_bits([Clbit()])
+    if kind == "gate":
+        circuit.append(TwoQubitQPDGate.from_instruction(CXGate()), [0, 1])
+    else:
+        circuit.append(CutWire(), [0])
+    circuit.measure(0, 0)
+
+    with pytest.raises(ValueError, match="no classical registers or bits"):
+        find_cuts_best_effort(circuit, 1)
+
+
 def test_cut_finder_uses_a_reproducible_search_for_equal_cost_cuts(monkeypatch):
     addon = pytest.importorskip("qiskit_addon_cutting")
     options = addon.OptimizationParameters
@@ -907,6 +927,116 @@ def test_cutting_keeps_the_fixed_map_of_an_explicit_gate_cut(basis_id, expected)
         )
         == expected
     )
+
+
+@pytest.mark.parametrize("width", [1, 3])
+def test_cutting_finds_explicit_markers_in_nested_instructions(width):
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit.circuit.library import XGate
+    from qiskit_addon_cutting.qpd import QPDBasis, TwoQubitQPDGate
+
+    basis = QPDBasis([((), ()), ((XGate(),), ())], [0.25, 0.75])
+    inner = QuantumCircuit(2, name="cut_body", global_phase=0.37)
+    inner.append(TwoQubitQPDGate(basis, basis_id=1), [0, 1])
+    outer = QuantumCircuit(2, name="cut_wrapper")
+    outer.append(inner.to_instruction(), [1, 0])
+    circuit = QuantumCircuit(3)
+    circuit.append(outer.to_instruction(), [0, 2])
+    circuit.x(1)
+
+    planned, metadata = find_cuts_best_effort(circuit, width)
+
+    [(kind, index)] = metadata["cuts"]
+    assert kind == "Gate Cut"
+    cut = planned.data[index]
+    assert tuple(planned.find_bit(q).index for q in cut.qubits) == (2, 0)
+    assert cut.operation.basis_id == 1
+    assert planned.global_phase == pytest.approx(0.37)
+    assert circuit.data[0].operation.name == "cut_wrapper"
+
+    circuit.measure_all()
+    experiment = prepare_cutting_experiment(circuit, width)
+    assert experiment.metadata["cut_types"] == ["Gate Cut"]
+    assert (
+        run_cutting_experiment(
+            experiment, experiment.subexperiments, BasicSimulator(), shots=8, seed=0
+        )
+        == 1.0
+    )  # The fixed map flips qubit 2, and the outer X flips qubit 1.
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_cutting_respects_measurements_in_nested_instruction_definitions(terminal):
+    pytest.importorskip("qiskit_addon_cutting")
+
+    inner = QuantumCircuit(1, 1, name="readout_body")
+    inner.x(0)
+    inner.measure(0, 0)
+    wrapper = QuantumCircuit(2, 2, name="readout_wrapper")
+    wrapper.append(inner.to_instruction(), [1], [0])
+    circuit = QuantumCircuit(3, 2)
+    circuit.append(wrapper.to_instruction(), [1, 2], [1, 0])
+    circuit.x(0 if terminal else 2)
+
+    if not terminal:
+        with pytest.raises(ValueError, match="only terminal measurements"):
+            prepare_cutting_experiment(circuit, 1)
+        return
+
+    experiment = prepare_cutting_experiment(circuit, 1)
+
+    assert experiment.measured_qubits == [2]
+    assert run_cutting_experiment(
+        experiment, experiment.subexperiments, BasicSimulator(), shots=8, seed=0
+    ) == pytest.approx(-1.0)
+
+
+@pytest.mark.parametrize(
+    ("measurements", "readout_qubits"),
+    [
+        ([(0, 0), (0, 1)], [0]),
+        ([(0, 0), (1, 0)], [1]),
+        ([(0, 0), (0, 0)], [0]),
+        ([(0, 0), (0, 1), (2, 2)], [0, 2]),
+    ],
+)
+def test_cutting_matches_final_classical_slots_for_terminal_readout_groups(
+    measurements, readout_qubits
+):
+    pytest.importorskip("qiskit_addon_cutting")
+    from qbalance.mitigation.zne import parity_expectation_value
+
+    circuit = QuantumCircuit(3, 1 + max(clbit for _, clbit in measurements))
+    circuit.x(0)
+    circuit.x(2)
+    for qubit, clbit in measurements:
+        circuit.measure(qubit, clbit)
+    backend = BasicSimulator()
+    counts = backend.run(circuit, shots=8).result().get_counts()
+
+    experiment = prepare_cutting_experiment(circuit, 1)
+
+    assert experiment.measured_qubits == readout_qubits
+    assert run_cutting_experiment(
+        experiment, experiment.subexperiments, backend, shots=8, seed=0
+    ) == parity_expectation_value(counts)
+
+
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("plan", [find_cuts_best_effort, prepare_cutting_experiment])
+def test_cutting_rejects_unrepresentable_sampling_overhead(count, plan):
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit_addon_cutting.qpd import QPDBasis, TwoQubitQPDGate
+
+    # These identity terms cancel to a valid channel, but its sampling cost
+    # cannot be represented in the experiment metadata.
+    basis = QPDBasis([((), ())] * 3, [1e155, -1e155, 1.0])
+    circuit = QuantumCircuit(2)
+    for _ in range(count):
+        circuit.append(TwoQubitQPDGate(basis), [0, 1])
+
+    with pytest.raises(ValueError, match="Cut sampling overhead exceeds"):
+        plan(circuit, 1)
 
 
 def test_automatic_wire_cut_keeps_measurement_on_the_final_explicit_wire_segment():

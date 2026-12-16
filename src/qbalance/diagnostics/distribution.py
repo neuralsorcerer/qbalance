@@ -436,33 +436,79 @@ def _integer_masses(
     x: np.ndarray, w: np.ndarray | None
 ) -> dict[int | float | Fraction, int]:
     """Sum the sample weights at each exact coordinate."""
-    if w is None:
-        x, counts = np.unique(x, return_counts=True)
-        weights = counts.tolist()
-    else:
-        weights = _integer_weights(len(x), w)
+    support, weights = _weighted_support(x, w)
     result: dict[int | float | Fraction, int] = {}
-    for point, weight in zip(x.tolist(), weights):
+    for point, weight in zip(support.tolist(), weights.tolist()):
         if isinstance(point, np.floating):
             point = Fraction(*point.as_integer_ratio())
-        result[point] = result.get(point, 0) + weight
+        result[point] = int(weight)
     return result
 
 
-def _exact_distance(
+def _binary_coordinate_widths(grid: np.ndarray) -> tuple[np.ndarray, int]:
+    """Return exact integer widths and their common denominator."""
+    mantissas, exponents = np.frexp(grid)
+    units = np.ldexp(mantissas, _FLOAT_SIGNIFICAND_BITS).astype(np.int64)
+    floor = int(np.min(exponents, initial=_FLOAT_SIGNIFICAND_BITS))
+    shifts = exponents - floor
+    # Box the significands before shifting so the entire binary64 exponent
+    # range fits, including intervals that are wider than a finite float.
+    coordinates = np.asarray(
+        [unit << shift for unit, shift in zip(units.tolist(), shifts.tolist())],
+        dtype=object,
+    )
+    return np.diff(coordinates), 1 << (_FLOAT_SIGNIFICAND_BITS - floor)
+
+
+def _binary_distance_ratio(
     x1: np.ndarray,
     x2: np.ndarray,
     w1: np.ndarray | None,
     w2: np.ndarray | None,
     metric: str,
-) -> float:
-    """Compute ill-conditioned CDF differences before rounding their probabilities."""
+) -> tuple[int, int]:
+    """Compute the exact distance ratio on binary64 coordinates."""
+    xs1, mass1 = _weighted_support(x1, w1)
+    xs2, mass2 = _weighted_support(x2, w2)
+    # The non-object masses are integer counts or sums within the binary64
+    # significand. Box them before multiplying by the opposite total.
+    a, b = (
+        (
+            mass
+            if mass.dtype.kind == "O"
+            else mass.astype(np.int64, copy=False).astype(object)
+        )
+        for mass in (mass1, mass2)
+    )
+    total_a, total_b = int(np.sum(a)), int(np.sum(b))
+    denominator = total_a * total_b
+    grid = np.union1d(xs1, xs2)
+    delta = np.zeros(grid.size, dtype=object)
+    delta[np.searchsorted(grid, xs1)] = a * total_b
+    delta[np.searchsorted(grid, xs2)] -= b * total_a
+    np.cumsum(delta, out=delta)
+    if metric == "ks":
+        return int(np.max(np.abs(delta))), denominator
 
+    widths, coord_scale = _binary_coordinate_widths(grid)
+    if metric == "cvm":
+        return int(np.dot(widths, delta[:-1] ** 2)), coord_scale * denominator**2
+    return int(np.dot(widths, np.abs(delta[:-1]))), coord_scale * denominator
+
+
+def _rational_distance_ratio(
+    x1: np.ndarray,
+    x2: np.ndarray,
+    w1: np.ndarray | None,
+    w2: np.ndarray | None,
+    metric: str,
+) -> tuple[int, int]:
+    """Compute the exact distance ratio for arbitrary rational coordinates."""
     a, b = _integer_masses(x1, w1), _integer_masses(x2, w2)
     total_a, total_b = sum(a.values()), sum(b.values())
     denominator = total_a * total_b
     grid = sorted(a.keys() | b.keys())
-    coords, coord_scale = _integer_scale(grid)
+    coords, coord_scale = _integer_scale(grid) if metric != "ks" else ([], 1)
     cumulative = 0
     result = 0
     for i, point in enumerate(grid[:-1]):
@@ -475,6 +521,23 @@ def _exact_distance(
 
     if metric != "ks":
         denominator = coord_scale * (denominator**2 if metric == "cvm" else denominator)
+    return result, denominator
+
+
+def _exact_distance(
+    x1: np.ndarray,
+    x2: np.ndarray,
+    w1: np.ndarray | None,
+    w2: np.ndarray | None,
+    metric: str,
+) -> float:
+    """Round once from exact CDF differences and intervals."""
+    distance_ratio = (
+        _binary_distance_ratio
+        if x1.dtype == x2.dtype == _FLOAT_DTYPE
+        else _rational_distance_ratio
+    )
+    result, denominator = distance_ratio(x1, x2, w1, w2, metric)
     try:
         return result / denominator
     except OverflowError as exc:
@@ -504,18 +567,21 @@ def _distance(
         if w2 is None
         else _as_1d_float_array(w2, name="Weights", preserve_precision=True)
     )
-    if any(
-        array is not None and array.dtype != _FLOAT_DTYPE for array in (a, b, wa, wb)
+    # Compare weighted CDFs before rounding either probability. Even exact
+    # cumulative weights can give reversed gaps after separate divisions.
+    if (
+        wa is not None
+        or wb is not None
+        or a.dtype != _FLOAT_DTYPE
+        or b.dtype != _FLOAT_DTYPE
     ):
-        _to_np(a, wa)
-        _to_np(b, wb)
         return _exact_distance(a, b, wa, wb, metric)
 
-    grid, c1, c2 = _aligned_cdfs(a, b, wa, wb, center_upper_tail=True)
+    grid, c1, c2 = _aligned_cdfs(a, b, center_upper_tail=True)
     delta = np.abs(c1 - c2)
     # For unweighted samples with a small common denominator, distinct
     # empirical probabilities give distinct rounded CDF values.
-    if wa is None and wb is None and lcm(a.size, b.size) <= 2**53 and not np.any(delta):
+    if lcm(a.size, b.size) <= 2**53 and not np.any(delta):
         return 0.0
 
     def measure(heights: np.ndarray) -> float:
@@ -524,15 +590,6 @@ def _distance(
         return _integrate_piecewise_constant(heights, grid, squared=metric == "cvm")
 
     float_info = np.finfo(float)
-    # Extremely disparate weights can underflow during normalization before
-    # any subtraction is attempted.
-    if any(
-        float(np.min(w[w > 0])) / float(np.max(w)) < float_info.tiny
-        for w in (wa, wb)
-        if w is not None and np.any(w > 0)
-    ):
-        return _exact_distance(a, b, wa, wb, metric)
-
     try:
         result = measure(delta)
     except ValueError:

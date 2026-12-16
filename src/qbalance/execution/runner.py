@@ -772,7 +772,7 @@ def _measures_nothing(circuit: Any) -> bool:
     return not _contains_measurement(data)
 
 
-def _count_outcomes(counts: Mapping[Any, Any], width: int) -> dict[int, int]:
+def _count_outcomes(counts: Mapping[Any, Any], width: int | None) -> dict[int, int]:
     """Validate and combine counts that represent the same numeric outcome."""
     from qiskit.result import Counts
 
@@ -801,7 +801,9 @@ def _count_outcomes(counts: Mapping[Any, Any], width: int) -> dict[int, int]:
             outcome = int(digits, base)
         else:
             raise ValueError(f"Invalid backend count key {key!r}.")
-        if outcome < 0 or outcome.bit_length() > width:
+        if outcome < 0:
+            raise ValueError(f"Invalid backend count key {key!r}.")
+        if width is not None and outcome.bit_length() > width:
             raise ValueError(f"Backend count key {key!r} does not fit {width} bits.")
         if (
             not isinstance(frequency, Integral)
@@ -814,21 +816,32 @@ def _count_outcomes(counts: Mapping[Any, Any], width: int) -> dict[int, int]:
 
 
 def _complete_readout_counts(counts: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Recover raw memory slots omitted by Qiskit's register formatting."""
+    """Recover memory slots or frequencies lost by Qiskit's key formatting."""
     from qiskit.result import Counts
 
-    if (
-        isinstance(counts, Counts)
-        and counts.memory_slots is not None
-        and counts.creg_sizes
-        and sum(size for _, size in counts.creg_sizes) != counts.memory_slots
-    ):
-        width = counts.memory_slots
-        return {
-            f"{outcome:0{width}b}": frequency
-            for outcome, frequency in _count_outcomes(counts, width).items()
-        }
-    return counts
+    native_counts = counts
+    if not isinstance(native_counts, Counts):
+        return counts
+
+    width = native_counts.memory_slots
+    registers = native_counts.creg_sizes
+    incomplete_layout = (
+        width is not None
+        and bool(registers)
+        and sum(size for _, size in registers) != width
+    )
+    raw = native_counts.hex_raw
+    aliases = raw is not None and len(raw) > len(native_counts)
+    if not incomplete_layout and not aliases:
+        return counts
+
+    return dict(
+        Counts(
+            _count_outcomes(native_counts, width),
+            creg_sizes=None if incomplete_layout else registers,
+            memory_slots=width,
+        )
+    )
 
 
 def _register_separators(counts: Mapping[str, Any]) -> str | None:

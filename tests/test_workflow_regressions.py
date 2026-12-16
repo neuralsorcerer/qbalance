@@ -1355,6 +1355,114 @@ def test_changed_backend_inputs_invalidate_cached_metrics(
     assert estimated_error("shared") == after
 
 
+@pytest.mark.parametrize("width_from_configuration", [False, True])
+def test_backend_available_width_invalidates_cached_layouts(
+    tmp_path, monkeypatch, width_from_configuration
+):
+    circuit = QuantumCircuit(1, 1, name="measured")
+    circuit.x(0)
+    circuit.measure(0, 0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    target = Target(num_qubits=None)
+    target.add_instruction(XGate())
+    target.add_instruction(Measure())
+    available = SimpleNamespace(num_qubits=1)
+    readout_errors = (0.4, 0.01)
+
+    class Calibration:
+        qubits = [
+            [SimpleNamespace(name="readout_error", value=rate)]
+            for rate in readout_errors
+        ]
+
+        def gate_error(self, name, qubits):
+            return 0.0
+
+        def to_dict(self):
+            return {"readout_errors": readout_errors}
+
+    backend = SimpleNamespace(name="backend", target=target, properties=Calibration)
+    if width_from_configuration:
+        backend.configuration = lambda: available
+    else:
+        backend.num_qubits = available.num_qubits
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    work = workload.Workload.from_dataset(dataset).set_target("backend")
+    candidate = StrategySpec(optimization_level=0, layout_method="qbalance_noise_aware")
+
+    def adjust(cache):
+        return (
+            work.adjust(
+                strategies=[candidate],
+                objective={"estimated_error": 1},
+                cache_root=tmp_path / cache,
+            )
+            .selections["measured"]
+            .metrics
+        )
+
+    first = adjust("shared")
+    assert first["estimated_error"] == pytest.approx(0.4)
+    assert adjust("shared") == first
+
+    available.num_qubits = 2
+    if not width_from_configuration:
+        backend.num_qubits = available.num_qubits
+    fresh = adjust("fresh")
+    assert fresh["estimated_error"] == pytest.approx(0.01)
+    updated = adjust("shared")
+    assert updated["estimated_error"] == fresh["estimated_error"]
+    assert adjust("shared") == updated
+
+
+@pytest.mark.parametrize("target_only", [False, True])
+def test_coupling_order_invalidates_cached_routes(tmp_path, monkeypatch, target_only):
+    circuit = QuantumCircuit(4, name="routed")
+    circuit.cx(0, 3)
+    circuit.cx(1, 3)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    work = workload.Workload.from_dataset(dataset).set_target("backend")
+    candidate = StrategySpec(
+        optimization_level=0, layout_method="trivial", routing_method="basic"
+    )
+    diamond = [(0, 1), (1, 3), (0, 2), (2, 3), (1, 0), (3, 1), (2, 0), (3, 2)]
+
+    def resolve(_spec):
+        backend = GenericBackendV2(
+            4, ["x", "cx"], coupling_map=CouplingMap(diamond), seed=0, noise_info=False
+        )
+        if target_only:
+            return SimpleNamespace(name="backend", target=backend.target)
+        return backend
+
+    monkeypatch.setattr(workload, "resolve_backend", resolve)
+
+    def adjust(cache):
+        return (
+            work.adjust(
+                strategies=[candidate],
+                objective={"depth": 1},
+                cache_root=tmp_path / cache,
+            )
+            .selections["routed"]
+            .metrics
+        )
+
+    first = adjust("shared")
+    assert adjust("shared") == first
+
+    diamond.reverse()
+    fresh = adjust("fresh")
+    assert fresh["two_qubit_ops"] != first["two_qubit_ops"]
+    updated = adjust("shared")
+    assert updated["two_qubit_ops"] == fresh["two_qubit_ops"]
+    assert updated["depth"] == fresh["depth"]
+    assert adjust("shared") == updated
+
+    diamond.reverse()
+    assert adjust("shared") == first
+
+
 @pytest.mark.skipif(
     not hasattr(Target, "has_angle_bounds"), reason="Target lacks angle-bound support"
 )
@@ -1856,6 +1964,67 @@ def test_backend_duration_override_invalidates_cached_schedules(tmp_path, monkey
     assert adjust("fresh") == [0, 12]
     assert adjust("shared") == [0, 12]
     assert adjust("shared") == [0, 12]
+
+
+def test_target_duration_override_invalidates_cached_schedules(tmp_path, monkeypatch):
+    from qiskit.circuit import Delay
+    from qiskit.transpiler import InstructionProperties
+
+    circuit = QuantumCircuit(1, 1, name="measured")
+    circuit.x(0)
+    circuit.measure(0, 0)
+    source = save_dataset(tmp_path / "dataset", [circuit])
+    x_duration = 4
+
+    class TimingTarget(Target):
+        def durations(self):
+            return InstructionDurations(
+                [("x", (0,), x_duration, "dt"), ("measure", (0,), 8, "dt")], dt=1e-9
+            )
+
+    backend = GenericBackendV2(1, ["x"], seed=0)
+    target = TimingTarget(num_qubits=1, dt=1e-9)
+    target.add_instruction(XGate(), {(0,): InstructionProperties(duration=4e-9)})
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8e-9)})
+    target.add_instruction(Delay(Parameter("t")), {(0,): None})
+    backend._target = target
+    monkeypatch.setattr(backend, "get_scheduling_stage_plugin", lambda: "alap", False)
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    schedules = []
+
+    def record_run(backend, instances, metrics, *, shots, **options):
+        compiled = instances[0]
+        schedules.append(
+            [
+                (inst.operation.name, start)
+                for inst, start in zip(
+                    compiled.data, compiled.op_start_times, strict=True
+                )
+            ]
+        )
+        return EnsembleRun(counts={"1": shots})
+
+    monkeypatch.setattr(workload, "run_ensemble", record_run)
+    candidate = StrategySpec(optimization_level=1, routing_method="sabre")
+    work = workload.Workload.from_dataset(source).set_target("backend")
+
+    def adjust(cache):
+        work.adjust(
+            strategies=[candidate],
+            objective={"depth": 1},
+            execute=True,
+            cache_root=tmp_path / cache,
+        )
+        return schedules[-1]
+
+    before = adjust("shared")
+    assert adjust("shared") == before
+
+    x_duration = 12
+    after = adjust("fresh")
+    assert after != before
+    assert adjust("shared") == after
+    assert adjust("shared") == after
 
 
 def test_workload_caches_exact_target_parameter_expressions(tmp_path, monkeypatch):

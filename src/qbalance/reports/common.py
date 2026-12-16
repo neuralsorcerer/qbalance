@@ -9,7 +9,9 @@ from __future__ import annotations
 import os
 import shutil
 from contextlib import suppress
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
+from math import isfinite, lcm
 from numbers import Integral
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,11 +28,19 @@ from qbalance.utils import (
 )
 
 
-def load_matrix(path: Path) -> Dict[str, Any]:
+def _read_matrix_decimal(token: str) -> Decimal | float:
+    """Preserve decimal metric tokens within the supported float range."""
+    narrowed = float(token)
+    return Decimal(token) if narrowed != 0.0 and isfinite(narrowed) else narrowed
+
+
+def load_matrix(path: Path, *, preserve_decimal: bool = False) -> Dict[str, Any]:
     """Read a matrix results file.
 
     Args:
         path: JSON file written by ``run_matrix``.
+        preserve_decimal: Keep the precision of decimal tokens within the
+            supported floating-point range.
 
     Returns:
         The decoded top-level object.  Use :func:`matrix_results` to
@@ -42,8 +52,10 @@ def load_matrix(path: Path) -> Dict[str, Any]:
     """
     source = Path(path)
     try:
-        data = load_json(source)
-    except ValueError as exc:
+        data = load_json(
+            source, parse_float=_read_matrix_decimal if preserve_decimal else None
+        )
+    except (ValueError, InvalidOperation) as exc:
         raise ValueError(f"Invalid matrix JSON in {source}: {exc}") from exc
     except OSError as exc:
         raise ValueError(f"Could not read matrix JSON from {source}: {exc}") from exc
@@ -357,6 +369,27 @@ def aggregate(rows: List[Dict[str, Any]]) -> Dict[str, float]:
     return _display_means(_metric_means(rows))
 
 
+def _metric_ratio(raw: Any) -> tuple[int, int] | None:
+    """Keep the precision of supported integer and decimal metrics."""
+    if type(raw) is int:
+        return raw, 1
+    if isinstance(raw, str):
+        with suppress(ValueError):
+            return int(raw), 1
+
+    number = finite_float_or_none(raw)
+    if number is None:
+        return None
+    if isinstance(raw, Integral):
+        return int(raw), 1
+    if isinstance(raw, (str, Decimal)) and number != 0.0:
+        # Checking the magnitude first avoids expanding arbitrary decimal
+        # exponents for text outside the supported floating-point range.
+        with suppress(InvalidOperation):
+            return Decimal(raw).as_integer_ratio()
+    return number.as_integer_ratio()
+
+
 def _metric_means(rows: List[Dict[str, Any]]) -> Dict[str, Fraction | None]:
     """Mean finite metrics exactly before converting them for display."""
     keys = ("depth", "two_qubit_ops", "estimated_error", "compile_time_s")
@@ -368,19 +401,10 @@ def _metric_means(rows: List[Dict[str, Any]]) -> Dict[str, Fraction | None]:
         if not isinstance(metrics, Mapping):
             continue
         for key in keys:
-            raw = metrics.get(key)
-            if type(raw) is int:
-                # Counts from nested static loops can exceed the float range.
-                numerator, denominator = raw, 1
-            else:
-                number = finite_float_or_none(raw)
-                if number is None:
-                    continue
-                numerator, denominator = (
-                    (int(raw), 1)
-                    if isinstance(raw, Integral)
-                    else number.as_integer_ratio()
-                )
+            ratio = _metric_ratio(metrics.get(key))
+            if ratio is None:
+                continue
+            numerator, denominator = ratio
             grouped = terms[key]
             grouped[denominator] = grouped.get(denominator, 0) + numerator
             counts[key] += 1
@@ -388,9 +412,7 @@ def _metric_means(rows: List[Dict[str, Any]]) -> Dict[str, Fraction | None]:
     means: Dict[str, Fraction | None] = dict.fromkeys(keys)
     for key, grouped in terms.items():
         if grouped:
-            # Binary64 denominators are powers of two. Their largest is
-            # a common denominator for the float values and integer counts.
-            scale = max(grouped)
+            scale = lcm(*grouped)
             total = sum(
                 value * (scale // denominator) for denominator, value in grouped.items()
             )

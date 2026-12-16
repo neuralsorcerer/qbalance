@@ -1244,7 +1244,10 @@ def _classical_resources(operation: Any) -> tuple[list[Any], list[Any]]:
 
 
 def is_terminal_measurement(
-    data: list[tuple[Any, tuple[Any, ...], tuple[Any, ...]]], index: int
+    data: list[tuple[Any, tuple[Any, ...], tuple[Any, ...]]],
+    index: int,
+    *,
+    within_readout_group: bool = False,
 ) -> bool:
     """Return True when nothing after ``data[index]`` can observe that measurement.
 
@@ -1255,6 +1258,8 @@ def is_terminal_measurement(
     Args:
         data: Instruction parts ``(operation, qubits, clbits)`` in circuit order.
         index: Position of the measurement in ``data``.
+        within_readout_group: Allow later measurements of the same qubit or
+            into the same bit. The caller must account for those readouts.
 
     Returns:
         True when the measurement is terminal.
@@ -1262,12 +1267,15 @@ def is_terminal_measurement(
     Raises:
         None.
     """
+    from qiskit.circuit import Measure
+
     _, qargs, cargs = data[index]
     for later_inst, later_qargs, later_cargs in data[index + 1 :]:
         if (
             _is_scheduling_directive(later_inst)
             or _is_inactive_control_flow(later_inst)
             or _is_identity_store(later_inst)
+            or (within_readout_group and isinstance(later_inst, Measure))
         ):
             continue
         if shares_bit(qargs, later_qargs) or shares_bit(cargs, later_cargs):

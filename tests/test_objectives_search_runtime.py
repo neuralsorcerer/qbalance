@@ -924,6 +924,36 @@ def test_bandit_proposes_with_tiny_positive_noise_variance(variance):
     assert searcher.propose([low, high], rng=FixedRng(60, -20)) == high
 
 
+@pytest.mark.parametrize("seed", [None, 0, 4])
+def test_bandit_retains_observed_noise_with_subnormal_prior_and_variance(seed):
+    smallest = float(np.finfo(float).smallest_subnormal)
+    low = StrategySpec(optimization_level=0)
+    high = StrategySpec(optimization_level=1)
+    searcher = BanditSearcher(alpha=smallest, sigma2=smallest)
+    searcher.observe(low, 0.0)
+    searcher.observe(high, 0.0)
+    dimension = len(_featurize(low))
+
+    class FixedDraw:
+        def standard_normal(self, size):
+            draw = np.zeros(size)
+            draw[1] = -0.1
+            return draw
+
+    rng = FixedDraw() if seed is None else np.random.default_rng(seed)
+    draw = rng.standard_normal(dimension)
+    sampler = FixedDraw() if seed is None else np.random.default_rng(seed)
+    # On the observed block, the prior term in sigma² * precision rounds to
+    # zero. Divide the sampled components by the positive singular roots to
+    # obtain their relative magnitudes before multiplying by sqrt(sigma²).
+    design = np.array([[1.0, 0.0], [1.0, 1.0]])
+    eigenvalues, basis = np.linalg.eigh(design.T @ design)
+    slope = (basis @ ((basis.T @ draw[:2]) / np.sqrt(eigenvalues)))[1]
+    expected = high if slope < 0.0 else low
+    with np.errstate(all="raise"):
+        assert searcher.propose([low, high], rng=sampler) is expected
+
+
 def test_bandit_proposes_with_subnormal_prior_precision():
     twirl = StrategySpec(optimization_level=2, pauli_twirling=True, num_twirls=100)
     plain = StrategySpec(optimization_level=0)

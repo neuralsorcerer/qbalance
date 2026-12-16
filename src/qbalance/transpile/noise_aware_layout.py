@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import operator
 from collections import Counter
 from functools import lru_cache
 from itertools import combinations, islice
@@ -42,6 +43,29 @@ log = get_logger(__name__)
 def _backend_target(backend: Any) -> Any:
     """Return the BackendV2 transpiler target when one is exposed."""
     return getattr(backend, "target", None)
+
+
+def _physical_qubit_count(backend: Any, target: Any) -> int | None:
+    """Return the number of available physical qubits used for placement."""
+    from qiskit.providers import BackendV2
+
+    # The inherited BackendV2 property reads target.num_qubits. Use the
+    # available Target directly in that case, as some providers rebuild it.
+    if (
+        isinstance(backend, BackendV2)
+        and type(backend).num_qubits is BackendV2.num_qubits
+    ):
+        width = getattr(target, "num_qubits", None)
+    else:
+        width = getattr(backend, "num_qubits", None)
+        if width is None:
+            width = getattr(target, "num_qubits", None)
+    if width is None:
+        try:
+            width = backend.configuration().num_qubits
+        except Exception:
+            return None
+    return operator.index(width) if width is not None else None
 
 
 def _target_instruction_error(
@@ -193,10 +217,16 @@ def _gate_registration_supported(
         if not target_registration_matches(instruction, name, registered):
             return False
         parameters = getattr(registered, "params", None)
-        if isinstance(parameters, (list, tuple)) and len(parameters) != len(
-            instruction.params
-        ):
-            return False
+        if isinstance(parameters, (list, tuple)):
+            if len(parameters) != len(instruction.params):
+                return False
+            if len(parameters) == 1 and isinstance(parameters[0], np.ndarray):
+                from qiskit.circuit.library import UnitaryGate
+
+                # Qiskit's scalar parameter lookup rejects ndarray parameters.
+                # The registration identity check already compared this matrix.
+                if getattr(registered, "base_class", None) is UnitaryGate:
+                    return True
     return bool(
         not instruction.params
         or supports(operation_name=name, qargs=qubits, parameters=instruction.params)
@@ -576,35 +606,47 @@ def _compute_hop_distances(adjacency: Sequence[Iterable[int]]) -> np.ndarray:
     return dist
 
 
-def _edge_errors(
+def _edge_calibrations(
     backend: Any, adjacency: List[Set[int]]
-) -> Dict[Tuple[int, int], float]:
-    """Lowest calibrated two-qubit gate error per coupled pair (either direction)."""
+) -> tuple[dict[tuple[int, int], float], set[tuple[int, int]]]:
+    """Find the best errors and edges with both broken and uncalibrated pulses."""
     target = _backend_target(backend)
-    names: List[str] = []
+    registrations = []
     if target is not None:
         for name in getattr(target, "operation_names", ()):
             try:
                 operation = target.operation_from_name(name)
+                if getattr(operation, "num_qubits", None) == 2:
+                    registrations.append(target[name])
             except Exception:
                 continue
-            if getattr(operation, "num_qubits", None) == 2:
-                names.append(str(name))
-    errors: Dict[Tuple[int, int], float] = {}
+    errors: dict[tuple[int, int], float] = {}
+    mixed_edges: set[tuple[int, int]] = set()
     for a, neighbors in enumerate(adjacency):
         for b in neighbors:
             if b < a:
                 continue
-            found = [
-                error
-                for name in names
-                for pair in ((a, b), (b, a))
-                for error in [_target_instruction_error(target, name, pair)]
-                if error is not None
-            ]
-            if found:
-                errors[(a, b)] = min(found)
-    return errors
+            known = []
+            uncalibrated = False
+            for properties in registrations:
+                for pair in ((a, b), (b, a)):
+                    if pair not in properties and None not in properties:
+                        continue
+                    pulse = properties.get(pair, properties.get(None))
+                    error = _coerce_error_rate(getattr(pulse, "error", None))
+                    if error is None:
+                        uncalibrated = True
+                    else:
+                        known.append(error)
+            if known:
+                best = min(known)
+                if best >= _BROKEN_EDGE_ERROR and uncalibrated:
+                    # Another registered pulse can use the edge even though
+                    # every available error calibration marks a failure.
+                    mixed_edges.add((a, b))
+                else:
+                    errors[(a, b)] = best
+    return errors, mixed_edges
 
 
 def _usable_adjacency(
@@ -626,7 +668,7 @@ def _usable_adjacency(
 
 
 def target_without_broken_couplers(backend: Any) -> Any:
-    """Return a compiler-only Target without broken edges when some remain usable."""
+    """Prune broken couplers and keep uncalibrated pulses available."""
     from qiskit.transpiler import Target
 
     target = _backend_target(backend)
@@ -638,14 +680,14 @@ def target_without_broken_couplers(backend: Any) -> Any:
     adjacency = _coupling_adjacency(backend, target.num_qubits)
     if adjacency is None:
         return None
-    errors = _edge_errors(backend, adjacency)
+    errors, mixed_edges = _edge_calibrations(backend, adjacency)
     usable = _usable_adjacency(adjacency, errors)
     removed = {
         (a, b)
         for a, (original, remaining) in enumerate(zip(adjacency, usable, strict=True))
         for b in original - remaining
     }
-    if not removed:
+    if not removed and not mixed_edges:
         return None
 
     filtered = Target(
@@ -670,6 +712,12 @@ def target_without_broken_couplers(backend: Any) -> Any:
                 qubits: data
                 for qubits, data in properties.items()
                 if qubits not in removed
+                and not (
+                    qubits is not None
+                    and tuple(sorted(qubits)) in mixed_edges
+                    and _coerce_error_rate(getattr(data, "error", None))
+                    == _BROKEN_EDGE_ERROR
+                )
             }
             if not properties:
                 continue
@@ -1015,13 +1063,14 @@ def _sparse_layout(
     degree, interactions = _logical_interactions(circuit, circuit.num_qubits)
     adjacency = _coupling_adjacency(backend, size) if interactions else None
     if adjacency is not None:
+        edge_errors, _ = _edge_calibrations(backend, adjacency)
         placement = _connected_placement(
             circuit.num_qubits,
             degree,
             interactions,
             node_error=np.zeros(size),
             adjacency=adjacency,
-            edge_errors=_edge_errors(backend, adjacency),
+            edge_errors=edge_errors,
             eligible=eligible,
             direction_penalty=lambda placement: 0.0,
         )
@@ -1563,15 +1612,9 @@ def noise_aware_initial_layout(backend: Any, circuit: Any) -> Optional[Any]:
     # logical activity: interaction graph degree (directives are not gates)
     deg, weights = _logical_interactions(circuit, n)
 
-    phys_n = getattr(backend, "num_qubits", None)
-    if phys_n is None:
-        phys_n = getattr(_backend_target(backend), "num_qubits", None)
-    if phys_n is None:
-        try:
-            phys_n = backend.configuration().num_qubits
-        except Exception:
-            return None
-    if phys_n < n:
+    target = _backend_target(backend)
+    phys_n = _physical_qubit_count(backend, target)
+    if phys_n is None or phys_n < n:
         return None
 
     readout = [_safe_get_qubit_readout_error(backend, q) for q in range(phys_n)]
@@ -1589,7 +1632,6 @@ def noise_aware_initial_layout(backend: Any, circuit: Any) -> Optional[Any]:
     # quality higher is better: readout fidelity first, coherence a tie-breaker
     qualities = (1.0 - ro) + _COHERENCE_WEIGHT * (t1 + t2)
 
-    target = _backend_target(backend)
     eligible = _qubit_eligibility(
         target,
         circuit,
@@ -1598,7 +1640,7 @@ def noise_aware_initial_layout(backend: Any, circuit: Any) -> Optional[Any]:
     )
     adjacency = _coupling_adjacency(backend, phys_n) if weights else None
     if adjacency is not None:
-        edge_errors = _edge_errors(backend, adjacency)
+        edge_errors, _ = _edge_calibrations(backend, adjacency)
         usable = _usable_adjacency(adjacency, edge_errors)
         physical_for_logical = _connected_placement(
             n,

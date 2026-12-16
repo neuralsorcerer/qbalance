@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import sys
 import types
+from decimal import Decimal
+from fractions import Fraction
 from math import ulp
 
 import pytest
@@ -1289,6 +1291,40 @@ def test_parity_and_zne_recover_memory_slots_omitted_from_qiskit_counts_format()
     assert zne.zne_extrapolate_counts([1], [raw], degree=0) == {"01": 1.0}
 
 
+@pytest.fixture(params=[False, True], ids=["unformatted", "registers"])
+def aliased_native_counts(request):
+    from qiskit.result import Counts
+
+    histogram = {"0x0": 5, "0x1": 3, "0x01": 2}
+    if request.param:
+        raw = Counts(histogram, creg_sizes=[("a", 1), ("b", 1)], memory_slots=2)
+        return raw, {"0 0": 0.5, "0 1": 0.5}, [0, 1]
+    return Counts(histogram), {"0": 0.5, "1": 0.5}, [0]
+
+
+def test_parity_and_zne_recover_the_frequencies_of_native_aliases(
+    aliased_native_counts,
+):
+    raw, expected, _ = aliased_native_counts
+
+    assert zne.parity_expectation_value(raw) == 0.0
+    assert zne.zne_extrapolate_counts([1], [raw], degree=0) == expected
+
+
+def test_mthree_recovers_the_frequencies_of_native_aliases(aliased_native_counts):
+    aer = pytest.importorskip("qiskit_aer")
+    pytest.importorskip("mthree")
+    raw, expected, qubits = aliased_native_counts
+    simulator = aer.AerSimulator(max_parallel_threads=1)
+
+    assert mthree_mod.apply_mthree_mitigation(
+        simulator, raw, qubits, calibration_shots=16
+    ) == pytest.approx(expected)
+    assert mthree_mod.mitigate_twirled_counts(
+        simulator, [raw], [{}], qubits, calibration_shots=16, seed=11
+    ) == pytest.approx(expected)
+
+
 @pytest.mark.parametrize(
     "weights, expected",
     [({"00": 1e308, "11": 1e308}, 1.0), ({"00": 1e308, "01": 1e308}, 0.0)],
@@ -1309,6 +1345,51 @@ def test_parity_expectation_uses_finite_ratio_when_weight_sum_overflows(
 )
 def test_parity_expectation_preserves_large_integer_weights(weights, expected):
     assert zne.parity_expectation_value(weights) == expected
+
+
+@pytest.mark.parametrize(
+    ("weights", "expected"),
+    [
+        ({"0": Fraction(2**55 + 1, 2**56), "1": Fraction(2**55 - 1, 2**56)}, 2**-55),
+        (
+            {
+                "0": Decimal("0.50000000000000000001"),
+                "1": Decimal("0.49999999999999999999"),
+            },
+            2e-20,
+        ),
+    ],
+)
+def test_parity_preserves_a_difference_in_precise_weights(weights, expected):
+    assert zne.parity_expectation_value(weights) == expected
+
+
+@pytest.mark.parametrize("boxed", [False, True])
+def test_parity_preserves_numpy_longdouble_weights(boxed):
+    import numpy as np
+
+    half = np.longdouble("0.5")
+    upper = np.nextafter(half, np.longdouble("1"))
+    exact = Fraction(*upper.as_integer_ratio())
+    midpoint = Fraction(1, 2)
+    expected = float((exact - midpoint) / (exact + midpoint))
+    weights = (
+        {"0": np.array(upper), "1": np.array(half)}
+        if boxed
+        else {"0": upper, "1": half}
+    )
+
+    assert zne.parity_expectation_value(weights) == expected
+
+
+@pytest.mark.parametrize("large", [1e300, 1e308])
+def test_parity_rejects_an_unrepresentable_normalized_quasiprobability(large):
+    weights = {"00": large, "01": -large, "10": ulp(0.0)}
+
+    with pytest.raises(
+        ValueError, match="parity expectation exceeds floating-point range"
+    ):
+        zne.parity_expectation_value(weights)
 
 
 @pytest.mark.parametrize(("rare", "common", "sign"), [("1", "0", 1), ("0", "1", -1)])

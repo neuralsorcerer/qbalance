@@ -17,6 +17,7 @@ from qiskit.circuit import (
     library,
 )
 from qiskit.circuit.library import Isometry, StatePreparation, UCGate, UCPauliRotGate
+from qiskit.circuit.library.generalized_gates import MCGupDiag
 from qiskit.quantum_info import (
     Operator,
     Pauli,
@@ -28,6 +29,7 @@ from qiskit.synthesis.evolution import SuzukiTrotter
 
 from qbalance import load_qpy_circuits, save_dataset
 from qbalance._qpy import dump_qpy, load_qpy
+from qbalance._qpy_cache_safety import cache_safe_circuit
 from qbalance._qpy_open_controls import native_qpy_readable_payload
 from qbalance.cache import (
     fingerprint_circuit,
@@ -531,3 +533,182 @@ def test_qpy_preserves_oracle_expression_and_variable_order(constructor):
     assert fingerprint_circuit(restored) != fingerprint_circuit(alternate)
     assert Operator(restored).equiv(Operator(source))
     assert not Operator(restored).equiv(Operator(default_order))
+
+
+@pytest.mark.parametrize(
+    ("constructor", "options"),
+    [
+        (library.LinearPauliRotationsGate, {"slope": 0.25, "offset": -0.125}),
+        (library.PolynomialPauliRotationsGate, {"coeffs": [0.25, 0.5, -0.125]}),
+        (
+            library.PiecewiseLinearPauliRotationsGate,
+            {"breakpoints": [0, 1], "slopes": [0.25, 0.75], "offsets": [0.5, 1]},
+        ),
+        (
+            library.PiecewisePolynomialPauliRotationsGate,
+            {"breakpoints": [0, 1], "coeffs": [[0.25, 0.5], [0.5]]},
+        ),
+    ],
+)
+def test_qpy_preserves_function_controlled_pauli_rotations(constructor, options):
+    operation = constructor(2, **options, basis="X", label="rotate")
+    source = _circuit(operation)
+    restored = _round_trip(source)
+    result = restored.data[0].operation
+    alternate = _circuit(constructor(2, **options, basis="Y", label="rotate"))
+
+    assert type(result) is constructor
+    assert result.num_qubits == operation.num_qubits
+    assert result.basis == operation.basis
+    assert result.label == "rotate"
+    for name in options:
+        assert getattr(result, name) == getattr(operation, name)
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(restored) != fingerprint_circuit(alternate)
+    assert Operator(restored).equiv(Operator(source))
+
+
+def test_qpy_preserves_literal_symbolic_pauli_rotation_coefficient():
+    vector = ParameterVector("slope", 4)
+    slope = vector[3]
+    vector.resize(1)
+    source = _circuit(library.LinearPauliRotationsGate(2, slope=slope, offset=0.125))
+    restored = _round_trip(source)
+    recovered = restored.data[0].operation.slope
+
+    assert not source.parameters
+    assert not restored.parameters
+    assert type(recovered) is type(slope)
+    assert recovered == slope
+    assert recovered.vector[0] == vector[0]
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    alternate = _circuit(
+        library.LinearPauliRotationsGate(2, slope=vector[0], offset=0.125)
+    )
+    assert fingerprint_circuit(restored) != fingerprint_circuit(alternate)
+
+
+def test_qpy_preserves_signed_exact_reciprocal():
+    constructor = library.ExactReciprocalGate
+    source = _circuit(constructor(2, 0.125, neg_vals=True, label="reciprocal"))
+    restored = _round_trip(source)
+    result = restored.data[0].operation
+    alternate = _circuit(constructor(2, 0.125, neg_vals=False, label="reciprocal"))
+
+    assert type(result) is constructor
+    assert result.scaling == 0.125
+    assert result.neg_vals is True
+    assert result.label == "reciprocal"
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(restored) != fingerprint_circuit(alternate)
+    assert Operator(restored).equiv(Operator(source))
+    assert not Operator(restored).equiv(Operator(alternate))
+
+
+def test_qpy_preserves_up_to_diagonal_control_and_ancilla_counts():
+    flip = np.array([[0, 1], [1, 0]], dtype=complex)
+    operation = MCGupDiag(flip, 2, 1, 1)
+    operation.label = "controlled"
+    source = _circuit(operation)
+    restored = _round_trip(source)
+    result = restored.data[0].operation
+    alternate = MCGupDiag(flip, 1, 2, 1)
+    alternate.label = operation.label
+
+    assert type(result) is MCGupDiag
+    assert result.label == operation.label
+    assert (
+        result.num_controls,
+        result.num_ancillas_zero,
+        result.num_ancillas_dirty,
+    ) == (2, 1, 1)
+    assert np.array_equal(result.params[0], flip)
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    other = _circuit(alternate)
+    assert fingerprint_circuit(restored) != fingerprint_circuit(other)
+    assert Operator(restored).equiv(Operator(source))
+    assert not Operator(restored).equiv(Operator(other))
+
+
+def test_qpy_preserves_constant_chebyshev_approximation():
+    constructor = library.PiecewiseChebyshevGate
+    source = _circuit(constructor(0.125, 2, 2, [0, 1], label="approximation"))
+    restored = _round_trip(source)
+    result = restored.data[0].operation
+    alternate = _circuit(constructor(0.25, 2, 2, [0, 1], label="approximation"))
+
+    assert type(result) is constructor
+    assert result.f_x == 0.125
+    assert result.degree == 2
+    assert result.breakpoints == [0, 1, 4]
+    assert result.polynomials == source.data[0].operation.polynomials
+    assert result.label == "approximation"
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(restored) != fingerprint_circuit(alternate)
+    assert Operator(restored).equiv(Operator(source))
+    assert not Operator(restored).equiv(Operator(alternate))
+
+
+def test_qpy_fingerprints_callable_chebyshev_without_exporting_function(tmp_path):
+    calls = []
+
+    def function(value):
+        calls.append(value)
+        return 0.125 * value
+
+    constructor = library.PiecewiseChebyshevGate
+    source = _circuit(constructor(function, 2, 2, [0, 1]))
+    alternate = _circuit(constructor(lambda value: 0.25 * value, 2, 2, [0, 1]))
+    assert calls
+    calls.clear()
+
+    assert fingerprint_circuit(source) != fingerprint_circuit(alternate)
+    assert cache_safe_circuit(source)
+    assert not cache_safe_circuit(source, for_storage=True)
+    root = tmp_path / "dataset"
+    with pytest.raises(ValueError, match="Python callable"):
+        save_dataset(root, [source])
+    assert not root.exists()
+    assert not calls
+
+
+@pytest.mark.parametrize("label", [None, "", "authored label"])
+def test_qpy_preserves_labels_on_native_library_gates(label):
+    operations = [
+        library.Initialize("r1"),
+        library.StatePreparation("r1"),
+        library.QFTGate(2),
+        library.DiagonalGate([1, 1j, -1, -1j]),
+        library.UCRXGate([0.125, 0.25]),
+        library.UCRYGate([0.125, 0.25]),
+        library.UCRZGate([0.125, 0.25]),
+    ]
+    body = QuantumCircuit(2, name="native_gates")
+    for operation in operations:
+        operation.label = label
+        body.append(operation, body.qubits)
+    source = _circuit(body.to_instruction())
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    stream.seek(0)
+    (plain,) = qpy.load(stream)
+    stream.seek(0)
+    (restored,) = load_qpy(qpy, stream)
+
+    for circuit in (plain, restored):
+        assert tuple(
+            type(entry.operation) for entry in circuit.data[0].operation.definition.data
+        ) == tuple(map(type, operations))
+    assert [
+        entry.operation.label for entry in restored.data[0].operation.definition.data
+    ] == [label] * len(operations)
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+
+
+def test_qpy_fingerprints_forward_state_preparation_labels():
+    fingerprints = set()
+    for label in (None, "", "first", "second"):
+        operation = library.StatePreparation([0.6, 0.8])
+        operation.label = label
+        fingerprints.add(fingerprint_circuit(_circuit(operation)))
+    assert len(fingerprints) == 4

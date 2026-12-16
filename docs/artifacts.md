@@ -65,6 +65,12 @@ For QPY versions 14 through 16, QBalance stores sparse observable Pauli evolutio
 
 Bit-flip and phase oracle gates retain their Boolean expression and variable order. QBalance reconstructs the oracle without synthesizing it during export.
 
+Linear, polynomial, and piecewise Pauli rotation gates retain their rotation basis, coefficients, and breakpoints. Exact reciprocal gates retain their scaling factor and signed-input setting.
+
+Up-to-diagonal multi-controlled gates retain their matrix and their control and ancilla counts. Piecewise Chebyshev gates with constant inputs retain their approximation coefficients. Gates constructed from Python callables can be fingerprinted from their computed coefficients. QPY export requires a constant input for these gates.
+
+QBalance preserves labels on initialization, forward state preparation, quantum Fourier transform, diagonal, and uniformly controlled Pauli rotation gates. These gates keep their native QPY representation.
+
 Plain Qiskit QPY readers see concrete non-tick delays as native duration expressions. Use the qbalance reader for unbound delays, or bind their parameters before exporting for use with plain Qiskit. Older artifacts whose writer discarded units need to be regenerated from the original circuits to recover those units.
 
 ## Balanced workload output
@@ -240,3 +246,5 @@ python -m qbalance report ./matrix.json --out ./report --html
 ```
 
 The report layer groups matrix rows per backend and per strategy label and shows, for each, the means of depth, two-qubit operation count, estimated error, and compile time over its trials, sorted by mean depth and then mean two-qubit count. Each row also shows `failed trials` (`k/n`): how many of its trials recorded `compile_error`, `cutting_error`, `exec_error`, `mthree_error`, or `zne_error`. A failed execution or mitigation keeps its compile metrics, so this column is what distinguishes it from a successful row.
+
+Reports preserve integer counts exactly before averaging and sorting, including counts written as integer strings in imported matrix JSON. Decimal numbers and strings within the supported floating-point range retain their decimal precision during these calculations.

@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import Counter
 from decimal import Decimal
 from fractions import Fraction
-from math import ceil, fsum, gcd, lcm, pi, prod
+from math import ceil, fsum, gcd, isfinite, lcm, pi, prod
 from numbers import Integral
 from sys import maxsize
 from typing import Any, Dict, Mapping, Sequence
@@ -478,7 +478,9 @@ def _inverse_fold_segment(
             if native is not operation:
                 named_sources[index] = native
     if not named_sources and not any(
-        isinstance(operation, ForLoopOp) for operation, _, _ in data
+        isinstance(operation, ForLoopOp)
+        or (isinstance(operation, Gate) and operation.label is not None)
+        for operation, _, _ in data
     ):
         return circuit.inverse()
 
@@ -515,6 +517,17 @@ def _inverse_fold_segment(
                     inverse_operation.label = label
         else:
             inverse_operation = operation.inverse()
+            if (
+                isinstance(operation, Gate)
+                and operation.label is not None
+                and isinstance(inverse_operation, Gate)
+                and inverse_operation.name == operation.name
+                and inverse_operation.label is None
+            ):
+                # Standard gates can drop the label on inversion. The same
+                # native gate still needs its explicitly labelled noise channel.
+                inverse_operation = inverse_operation.to_mutable()
+                inverse_operation.label = operation.label
         inverse.append(inverse_operation, qubits, clbits)
     return inverse
 
@@ -548,7 +561,8 @@ def fold_global(circuit: Any, scale: float) -> Any:
     Returns:
         ``circuit`` itself when the realized factor is 1, otherwise the folded
         circuit ``U (U^dagger U)^r`` between state preparation and the
-        terminal measurements and classical stores.
+        terminal measurements and classical stores. Inverse gates that keep
+        the original gate name also retain its explicit noise label.
 
     Raises:
         ValueError: If ``scale`` is invalid, a measurement is not terminal,
@@ -870,6 +884,30 @@ def _counts_to_expval_z(
     return (even - odd) / ((even + odd) or 1)
 
 
+def _parity_weight(weight: Any) -> float | Fraction | None:
+    """Read a finite weight without narrowing supported high-precision scalars."""
+    if (
+        isinstance(weight, np.ndarray)
+        and weight.ndim == 0
+        and not np.ma.is_masked(weight)
+    ):
+        scalar = weight[()]
+        if isinstance(scalar, (Decimal, Fraction, np.longdouble)):
+            weight = scalar
+    if isinstance(weight, Integral) and not isinstance(weight, np.timedelta64):
+        return int(weight)
+    if isinstance(weight, Fraction):
+        return weight
+    if isinstance(weight, np.longdouble):
+        return Fraction(*weight.as_integer_ratio()) if np.isfinite(weight) else None
+    value = finite_float_or_none(weight)
+    # Going through float first keeps the existing representable magnitude
+    # range for Decimal and avoids materializing enormous decimal exponents.
+    if isinstance(weight, Decimal) and value:
+        return Fraction(weight)
+    return value
+
+
 def parity_expectation_value(
     distribution: Mapping[str, float], *, clbits: Sequence[int] | None = None
 ) -> float:
@@ -880,6 +918,9 @@ def parity_expectation_value(
     total weight.  It is the observable ZNE extrapolates, so it is also what
     uncut, mitigated and cut executions report for comparison.
 
+    Decimal weights keep their supplied precision within the supported
+    floating-point magnitude range.
+
     Args:
         distribution: Counts or (quasi-)probabilities keyed by Qiskit bitstrings.
         clbits: Classical bit indices to include, with bit 0 on the right.
@@ -889,9 +930,9 @@ def parity_expectation_value(
         The parity expectation in ``[-1, 1]`` for a probability distribution.
 
     Raises:
-        ValueError: If a weight is non-finite, the mapping carries no positive
-            total weight, a key is malformed, or a selected bit does not fit
-            the keys.
+        ValueError: If the mapping carries no positive total weight, a key is
+            malformed, or a selected bit does not fit the keys. Also raised for
+            a non-finite weight or an expectation outside floating-point range.
     """
     clbits = _validated_clbits(clbits)
     distribution = _complete_readout_counts(distribution)
@@ -900,17 +941,14 @@ def parity_expectation_value(
     nonzero_parities = set()
     requires_exact_sum = False
     for bitstr, weight in distribution.items():
-        value = (
-            int(weight)
-            if isinstance(weight, Integral) and not isinstance(weight, np.timedelta64)
-            else finite_float_or_none(weight)
-        )
+        value = _parity_weight(weight)
         if value is None:
             raise ValueError("distribution weights must be finite real numbers")
-        if isinstance(value, int):
-            # Converting these counts to floats can lose differences between
-            # the even and odd totals before they are subtracted.
-            requires_exact_sum |= abs(value) > 2**53
+        # Converting precise weights to floats before subtracting parity
+        # classes can erase a difference that fits in the final result.
+        requires_exact_sum |= isinstance(value, Fraction) or (
+            isinstance(value, int) and abs(value) > 2**53
+        )
         _validate_bitstring(bitstr)
         parity = _parity(bitstr, clbits)
         if value:
@@ -931,11 +969,23 @@ def parity_expectation_value(
             # The ratio can be finite even when either sum overflows.
             requires_exact_sum = True
     if requires_exact_sum:
-        total = sum(map(Fraction, weights), Fraction())
-        signed = sum(map(Fraction, signed_weights), Fraction())
+        total = sum(
+            (Fraction(*value.as_integer_ratio()) for value in weights), Fraction()
+        )
+        signed = sum(
+            (Fraction(*value.as_integer_ratio()) for value in signed_weights),
+            Fraction(),
+        )
     if not total > 0.0:
         raise ValueError("distribution must carry a positive total weight")
-    return float(signed / total)
+    try:
+        expectation = float(signed / total)
+    except OverflowError:
+        pass
+    else:
+        if isfinite(expectation):
+            return expectation
+    raise ValueError("parity expectation exceeds floating-point range")
 
 
 def _pooled_scale_counts(samples: Sequence[Mapping[str, int]]) -> Mapping[str, int]:

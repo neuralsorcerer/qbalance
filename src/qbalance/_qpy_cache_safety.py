@@ -12,7 +12,10 @@ from functools import cache
 from typing import Any
 
 from qbalance._qpy import _has_unsafe_complex_replay, _uses_rust_qpy
-from qbalance._qpy_library_instructions import needs_library_transport
+from qbalance._qpy_library_instructions import (
+    library_instruction_types,
+    needs_library_transport,
+)
 from qbalance.utils import _circuit_schedule
 
 
@@ -169,6 +172,12 @@ def cache_safe_circuit(circuit: Any, *, for_storage: bool = False) -> bool:
             return False
         visiting.add(identity)
         try:
+            if (
+                for_storage
+                and kind is library_instruction_types().get("PiecewiseChebyshevGate")
+                and callable(operation.f_x)
+            ):
+                return False
             if any(
                 unsafe_expression(parameter)
                 for parameter in getattr(operation, "params", ())

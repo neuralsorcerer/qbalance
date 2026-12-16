@@ -90,6 +90,7 @@ from qbalance.mitigation.zne import parity_expectation_value
 from qbalance.objectives import Objective, default_objective
 from qbalance.search import BanditSearcher, default_candidate_strategies, pareto_front
 from qbalance.strategies import Strategy, StrategySpec, coerce_strategy_specs
+from qbalance.transpile.noise_aware_layout import _physical_qubit_count
 from qbalance.transpile.pipeline import (
     _backend_basis_gates,
     _twirl_instance_count,
@@ -1836,7 +1837,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 
 # Bump when compilation output, cache keys, or artifact transport changes.
-_COMPILE_CACHE_VERSION = 75
+_COMPILE_CACHE_VERSION = 76
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:
@@ -1907,6 +1908,20 @@ def _target_operation_key(operation: Any) -> tuple[Any, ...]:
     return key
 
 
+def _instruction_duration_key(durations: Any) -> tuple[Any, ...]:
+    """Identify a Qiskit instruction timing table, including parameter overrides."""
+    from qiskit.transpiler import InstructionDurations
+
+    if not isinstance(durations, InstructionDurations):
+        raise TypeError("Unsupported instruction duration table")
+    return (
+        durations.dt,
+        durations.duration_by_name,
+        durations.duration_by_name_qubits,
+        durations.duration_by_name_qubits_params,
+    )
+
+
 def _calibration_fingerprint(backend: Any) -> str:
     """Return a stable digest of reported compilation constraints and calibration.
 
@@ -1923,9 +1938,8 @@ def _calibration_fingerprint(backend: Any) -> str:
     items: List[Any] = []
     try:
         from qiskit.providers import BackendV2
-        from qiskit.transpiler import InstructionDurations
+        from qiskit.transpiler import Target
 
-        durations = None
         if isinstance(backend, BackendV2):
             for stage in ("translation", "scheduling"):
                 get_plugin = getattr(backend, f"get_{stage}_stage_plugin", None)
@@ -1934,28 +1948,46 @@ def _calibration_fingerprint(backend: Any) -> str:
                     if plugin_name is not None and not isinstance(plugin_name, str):
                         return "unknown"
                     items.append((f"{stage}_plugin", plugin_name))
-            # The base property reads target.durations(), which the target
-            # calibration already represents. Preset plugins also receive a
-            # backend override independently through PassManagerConfig.
+            # The base property reads target.durations(). An override also
+            # reaches preset plugins independently through PassManagerConfig.
             if (
                 type(backend).instruction_durations
                 is not BackendV2.instruction_durations
             ):
-                durations = backend.instruction_durations
-                if durations is None:
-                    return "unknown"
+                items.append(
+                    (
+                        "backend_instruction_durations",
+                        _instruction_duration_key(backend.instruction_durations),
+                    )
+                )
         coupling_map = getattr(backend, "coupling_map", None)
         if coupling_map is not None:
             get_edges = getattr(coupling_map, "get_edges", None)
             edges = get_edges() if callable(get_edges) else coupling_map
-            items.append(("coupling_map", sorted(tuple(edge) for edge in edges)))
+            # Equal-length routes can be resolved by edge insertion order.
+            items.append(("coupling_map", tuple(tuple(edge) for edge in edges)))
         target = getattr(backend, "target", None)
+        width = _physical_qubit_count(backend, target)
+        if width is not None:
+            items.append(("physical_qubit_count", width))
         if target is not None:
             has_angle_bounds = getattr(target, "has_angle_bounds", None)
             if callable(has_angle_bounds) and has_angle_bounds():
                 # Qiskit can test an angle against a bound but does not expose
                 # the bounds for building a complete cache key.
                 return "unknown"
+            if (
+                isinstance(target, Target)
+                and type(target).durations is not Target.durations
+            ):
+                # Schedulers consult this table even when the individual
+                # target registrations advertise a different duration.
+                items.append(
+                    (
+                        "target_instruction_durations",
+                        _instruction_duration_key(target.durations()),
+                    )
+                )
             for attr in (
                 "num_qubits",
                 "dt",
@@ -1966,12 +1998,25 @@ def _calibration_fingerprint(backend: Any) -> str:
                 "concurrent_measurements",
             ):
                 items.append((attr, getattr(target, attr, None)))
-            for name in sorted(str(n) for n in target.operation_names):
+            registrations = {str(name): target[name] for name in target.operation_names}
+            # BasicSwap can also derive its own graph from target registrations,
+            # independently of any coupling map on the backend.
+            target_edges = tuple(
+                dict.fromkeys(
+                    qargs
+                    for properties in registrations.values()
+                    for qargs in properties
+                    if qargs is not None and len(qargs) == 2
+                )
+            )
+            if target_edges:
+                items.append(("target_coupling_order", target_edges))
+            for name, properties in sorted(registrations.items()):
                 items.append(
                     (name, _target_operation_key(target.operation_from_name(name)))
                 )
                 for qargs, props in sorted(
-                    target[name].items(), key=lambda item: repr(item[0])
+                    properties.items(), key=lambda item: repr(item[0])
                 ):
                     items.append(
                         (
@@ -1993,18 +2038,13 @@ def _calibration_fingerprint(backend: Any) -> str:
             if basis_gates is not None:
                 items.append(("basis_gates", basis_gates))
             durations = _backend_instruction_durations(backend)
-        if durations is not None:
-            if not isinstance(durations, InstructionDurations):
-                return "unknown"
-            items.append(
-                (
-                    "instruction_durations",
-                    durations.dt,
-                    durations.duration_by_name,
-                    durations.duration_by_name_qubits,
-                    durations.duration_by_name_qubits_params,
+            if durations is not None:
+                items.append(
+                    (
+                        "legacy_instruction_durations",
+                        _instruction_duration_key(durations),
+                    )
                 )
-            )
         properties = getattr(backend, "properties", None)
         if callable(properties):
             calibration = properties()

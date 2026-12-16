@@ -252,7 +252,12 @@ class BanditSearcher:
         if recovered is not None:
             score_scale = recovered[1]
         prior_std = 1.0 / prior_root
-        scale = max(score_scale, prior_std)
+        # Scale for the magnitude of this draw instead of dividing by the
+        # prior deviation even when the draw fits without it. Otherwise small
+        # observed deviations may underflow before candidate scores are ranked.
+        safe_draw = float(np.finfo(float).max) / (2 * math.sqrt(z.size))
+        noise_scale = (float(np.max(np.abs(z))) / safe_draw) * max(1.0, prior_std)
+        scale = max(score_scale, noise_scale)
 
         if rank < min(X.shape) and 0 < regularization < math.inf:
             columns = np.maximum(np.max(X, axis=0), 1.0)
@@ -277,12 +282,19 @@ class BanditSearcher:
                 except (FloatingPointError, np.linalg.LinAlgError):
                     pass
 
-        draw = (right @ z) * (prior_std / scale)
+        rotated = right @ (z / scale)
+        draw = rotated * prior_std
         if math.isfinite(regularization):
             # With r² = alpha * sigma², the posterior mean multiplier is
-            # s / (s² + r²), and the standard deviation relative to the
-            # prior is r / sqrt(s² + r²).
-            draw[:rank] *= regularization / posterior_root
+            # s / (s² + r²), and the standard deviation is
+            # sigma / sqrt(s² + r²). Compute it without an overflowing product
+            # or a subnormal intermediate relative to the prior.
+            mantissas, exponents = np.frexp(posterior_root)
+            noise_mantissa, noise_exponent = math.frexp(inverse_std)
+            deviation = np.ldexp(
+                1.0 / (mantissas * noise_mantissa), -exponents - noise_exponent
+            )
+            draw[:rank] = rotated[:rank] * deviation
             if recovered is None:
                 projected = left[:, :rank].T @ normalized
                 mean = projected * (observed / posterior_root) / posterior_root
