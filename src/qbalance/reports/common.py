@@ -9,16 +9,9 @@ from __future__ import annotations
 import os
 import shutil
 from contextlib import suppress
-from decimal import (
-    MAX_EMAX,
-    MIN_EMIN,
-    ROUND_HALF_EVEN,
-    Context,
-    Decimal,
-    InvalidOperation,
-)
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from math import isfinite, lcm
+from math import floor, isfinite, lcm, log10
 from numbers import Rational
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -38,10 +31,38 @@ from qbalance.utils import (
 )
 
 
+def _decimal_integer(text: str) -> int:
+    """Read a signed decimal integer in chunks below the string digit limit."""
+    digits = text[1:] if text.startswith(("+", "-")) else text
+    value = 0
+    for start in range(0, len(digits), 18):
+        chunk = digits[start : start + 18]
+        value = value * 10 ** len(chunk) + int(chunk)
+    return -value if text.startswith("-") else value
+
+
+def _parse_finite_decimal(text: str) -> Decimal:
+    """Preserve a validated finite decimal on both Decimal implementations."""
+    try:
+        return Decimal(text)
+    except ValueError:
+        # The pure Python parser converts the coefficient to an integer.
+        # The tuple constructor accepts the same digits without that step.
+        mantissa, _, exponent = text.strip().lower().replace("_", "").partition("e")
+        sign = int(mantissa.startswith("-"))
+        whole, _, fraction = mantissa.lstrip("+-").partition(".")
+        digits = tuple(map(int, whole + fraction))
+        return Decimal((sign, digits, _decimal_integer(exponent) - len(fraction)))
+
+
 def _read_matrix_decimal(token: str) -> Decimal | float:
     """Preserve decimal metric tokens within the supported float range."""
     narrowed = float(token)
-    return Decimal(token) if narrowed != 0.0 and isfinite(narrowed) else narrowed
+    return (
+        _parse_finite_decimal(token)
+        if narrowed != 0.0 and isfinite(narrowed)
+        else narrowed
+    )
 
 
 def load_matrix(path: Path, *, preserve_decimal: bool = False) -> Dict[str, Any]:
@@ -379,6 +400,23 @@ def aggregate(rows: List[Dict[str, Any]]) -> Dict[str, float]:
     return _display_means(_metric_means(rows))
 
 
+def _decimal_ratio(value: Decimal) -> tuple[int, int]:
+    """Convert a finite decimal without depending on the integer string limit."""
+    try:
+        return value.as_integer_ratio()
+    except ValueError:
+        # Python's Decimal implementation converts its entire coefficient
+        # from text at once. Build that same integer in bounded chunks.
+        sign, digits, exponent = value.as_tuple()
+        assert isinstance(exponent, int)
+        numerator = _decimal_integer("".join(map(str, digits)))
+        if sign:
+            numerator = -numerator
+        if exponent >= 0:
+            return numerator * 10**exponent, 1
+        return Fraction(numerator, 10**-exponent).as_integer_ratio()
+
+
 def _metric_ratio(raw: Any) -> tuple[int, int] | None:
     """Keep the precision of supported numeric metrics."""
     scalar = raw
@@ -397,7 +435,7 @@ def _metric_ratio(raw: Any) -> tuple[int, int] | None:
         text = scalar.strip()
         digits = text[1:] if text.startswith(("+", "-")) else text
         if digits.isdecimal():
-            return int(Decimal(text)), 1
+            return _decimal_integer(text), 1
 
     number = finite_float_or_none(raw)
     if number is None:
@@ -406,7 +444,10 @@ def _metric_ratio(raw: Any) -> tuple[int, int] | None:
         # Checking the magnitude first avoids expanding arbitrary decimal
         # exponents for text outside the supported floating-point range.
         with suppress(InvalidOperation):
-            return Decimal(scalar).as_integer_ratio()
+            decimal_value = (
+                _parse_finite_decimal(scalar) if isinstance(scalar, str) else scalar
+            )
+            return _decimal_ratio(decimal_value)
     return number.as_integer_ratio()
 
 
@@ -456,20 +497,37 @@ def _display_means(means: Mapping[str, Fraction | None]) -> Dict[str, float]:
 def _format_mean(value: Fraction | None) -> str:
     if value is None:
         return "nan"
+    if not value:
+        return "0"
     try:
         return f"{value:.4g}"
     except ValueError:
         # Fraction formatting converts the numerator and denominator to text,
         # so Python's integer-string digit limit can reject a short result.
-        context = Context(
-            prec=4, rounding=ROUND_HALF_EVEN, Emin=MIN_EMIN, Emax=MAX_EMAX
-        )
-        rounded = context.divide(Decimal(value.numerator), Decimal(value.denominator))
-        rounded = rounded.normalize(context)
-        if -4 <= rounded.adjusted() < 4:
+        # Find the decimal exponent by scaling the exact ratio into [1, 10).
+        numerator, denominator = abs(value.numerator), value.denominator
+        exponent = floor((numerator.bit_length() - denominator.bit_length()) * log10(2))
+        if exponent < 0:
+            numerator *= 10**-exponent
+        else:
+            denominator *= 10**exponent
+        while numerator < denominator:
+            numerator *= 10
+            exponent -= 1
+        while numerator >= 10 * denominator:
+            denominator *= 10
+            exponent += 1
+
+        coefficient = round(Fraction(1000 * numerator, denominator))
+        if coefficient == 10_000:
+            coefficient = 1000
+            exponent += 1
+        digits = tuple(map(int, str(coefficient).rstrip("0")))
+        rounded = Decimal((int(value < 0), digits, exponent + 1 - len(digits)))
+        if -4 <= exponent < 4:
             return f"{rounded:f}"
-        significand, exponent = f"{rounded:e}".split("e")
-        return f"{significand}e{int(exponent):+03d}"
+        significand, _ = f"{rounded:e}".split("e")
+        return f"{significand}e{exponent:+03d}"
 
 
 def _report_tables(

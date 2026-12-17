@@ -366,9 +366,14 @@ def test_reports_preserve_precision_of_decimal_json_numbers(tmp_path, render_rep
     )
 
 
+@pytest.mark.parametrize("pure_decimal", [False, True])
 def test_reports_round_high_precision_decimal_without_stringifying_ratio(
-    tmp_path, render_report
+    tmp_path, render_report, pure_decimal, monkeypatch
 ):
+    if pure_decimal:
+        from _pydecimal import Decimal
+
+        monkeypatch.setattr(report_common, "Decimal", Decimal)
     matrix = tmp_path / "matrix.json"
     depth = "1.0005" + "0" * 4500 + "1"
     matrix.write_text(
@@ -383,7 +388,14 @@ def test_reports_round_high_precision_decimal_without_stringifying_ratio(
     assert "1.001" in report
 
 
-def test_reports_keep_long_integer_text_counts(tmp_path, render_report):
+@pytest.mark.parametrize("pure_decimal", [False, True])
+def test_reports_keep_long_integer_text_counts(
+    tmp_path, render_report, pure_decimal, monkeypatch
+):
+    if pure_decimal:
+        from _pydecimal import Decimal
+
+        monkeypatch.setattr(report_common, "Decimal", Decimal)
     rows = [
         {
             "backend": "sim",
