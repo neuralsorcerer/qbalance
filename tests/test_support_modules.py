@@ -338,6 +338,64 @@ def test_aer_backend_optional_dependency(monkeypatch):
         aer.resolve("aer:simulator")
 
 
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "aer:from_backend:aer:simulator",
+        "aer:from_backend:aer:from_backend:aer:simulator",
+    ],
+)
+def test_aer_resolves_an_unconstrained_builtin_simulator(spec):
+    pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    from qbalance.execution import run_counts
+
+    backend = backend_resolver.resolve_backend(spec)
+    backend.set_options(max_parallel_threads=1)
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+
+    assert backend.coupling_map is None
+    assert run_counts(backend, circuit, shots=8, seed_simulator=3) == {"1": 8}
+
+
+def test_aer_still_converts_a_simulator_owned_by_an_external_plugin(monkeypatch):
+    qiskit_aer = pytest.importorskip("qiskit_aer")
+    original = qiskit_aer.AerSimulator(max_parallel_threads=1)
+    replacement = qiskit_aer.AerSimulator(max_parallel_threads=1)
+    monkeypatch.setattr(backend_resolver, "_PLUGINS", {"aer": lambda _: original})
+
+    def convert(backend, simulator_cls):
+        assert backend is original
+        assert simulator_cls is qiskit_aer.AerSimulator
+        return replacement
+
+    monkeypatch.setattr(aer, "_aer_from_backend", convert)
+    assert aer.resolve("aer:from_backend:aer:simulator") is replacement
+
+
+def test_aer_resolves_a_real_ibm_snapshot_with_its_calibration():
+    pytest.importorskip("qiskit_aer")
+    pytest.importorskip("qiskit_ibm_runtime.fake_provider")
+    from qiskit import QuantumCircuit
+
+    from qbalance.execution import run_counts
+
+    backend = aer.resolve("aer:from_backend:fake:ibm:manila")
+    backend.set_options(max_parallel_threads=1)
+    circuit = QuantumCircuit(5, 1)
+    circuit.x(3)
+    circuit.measure(3, 0)
+
+    assert backend.target.num_qubits == 5
+    assert backend.options.noise_model is not None
+    counts = run_counts(backend, circuit, shots=32, seed_simulator=3)
+    assert sum(counts.values()) == 32
+    assert counts.get("1", 0) > 16
+
+
 def test_builtin_make_tiny_and_get_dataset_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(builtin_data, "user_data_dir", lambda app: str(tmp_path))
     root = builtin_data.get_builtin_dataset_dir("tiny")
@@ -859,7 +917,10 @@ def test_package_logger_defers_to_a_host_that_configured_logging():
         logging.root.handlers[:] = saved_root
 
 
-def test_logging_configured_after_import_receives_every_record_once():
+@pytest.mark.parametrize("host_scope", ["root", "package", "child"])
+def test_logging_configured_after_import_receives_every_record_once(
+    monkeypatch, host_scope
+):
     """Regression: a handler installed at import kept records from the host.
 
     Applications import their libraries before calling ``basicConfig``.  The
@@ -887,7 +948,8 @@ def test_logging_configured_after_import_receives_every_record_once():
         logger = get_logger("qbalance.probe_order")
         (fallback,) = package_logger.handlers
         fallback_stream = io.StringIO()
-        fallback.setStream(fallback_stream)
+        monkeypatch.setattr(fallback, "stream", fallback_stream)
+        monkeypatch.setattr(logger, "handlers", [])
 
         # Nothing configured yet: qbalance's own handler prints the record.
         logger.warning("before host logging")
@@ -895,7 +957,12 @@ def test_logging_configured_after_import_receives_every_record_once():
 
         # The application configures logging after importing qbalance.
         host_stream = io.StringIO()
-        logging.root.addHandler(logging.StreamHandler(host_stream))
+        host_logger = {
+            "root": logging.root,
+            "package": package_logger,
+            "child": logger,
+        }[host_scope]
+        host_logger.addHandler(logging.StreamHandler(host_stream))
         logger.warning("after host logging")
         assert host_stream.getvalue().count("after host logging") == 1
         assert "after host logging" not in fallback_stream.getvalue()
@@ -904,6 +971,49 @@ def test_logging_configured_after_import_receives_every_record_once():
         package_logger.propagate = saved_propagate
         package_logger.setLevel(saved_level)
         logging.root.handlers[:] = saved_root
+
+
+def test_fallback_logger_uses_current_stderr(monkeypatch):
+    import logging
+    from contextlib import redirect_stderr
+    from io import StringIO
+
+    from qbalance.logging import LOGGER_NAME, get_logger
+
+    package_logger = logging.getLogger(LOGGER_NAME)
+    monkeypatch.setattr(package_logger, "handlers", [])
+    monkeypatch.setattr(logging.root, "handlers", [])
+    with StringIO() as original, redirect_stderr(original):
+        logger = get_logger("qbalance.probe_stderr")
+    with redirect_stderr(StringIO()) as current:
+        logger.warning("reaches current stderr")
+
+    assert current.getvalue().count("reaches current stderr") == 1
+    assert "Logging error" not in current.getvalue()
+
+
+def test_concurrent_logger_setup_installs_a_single_fallback(monkeypatch):
+    import logging
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from qbalance.logging import LOGGER_NAME, get_logger
+
+    package_logger = logging.getLogger(LOGGER_NAME)
+    monkeypatch.setattr(package_logger, "handlers", [])
+    monkeypatch.setattr(logging.root, "handlers", [])
+    install = package_logger.addHandler
+    both_checked = Barrier(2)
+
+    def install_together(handler):
+        both_checked.wait(timeout=10)
+        install(handler)
+
+    monkeypatch.setattr(package_logger, "addHandler", install_together)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(get_logger, ["qbalance.probe_first", "qbalance.probe_second"]))
+
+    assert len(package_logger.handlers) == 1
 
 
 def test_package_namespace_matches_its_declared_api():

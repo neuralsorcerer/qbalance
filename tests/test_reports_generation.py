@@ -15,6 +15,7 @@ import re
 import stat
 import sys
 import types
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -227,6 +228,39 @@ def test_aggregate_rounds_large_integer_mean_after_averaging():
     assert f"{result:.4g}" == "1.001e+18"
 
 
+def test_aggregate_preserves_integer_precision_of_scalar_arrays():
+    first, second = 2**53 + 1, 2**53 + 2
+    rows = [
+        {"metrics": {"depth": np.array(first, dtype=np.int64)}},
+        {"metrics": {"depth": second}},
+    ]
+
+    assert report_common.aggregate(rows)["depth"] == float(second)
+
+
+def test_aggregate_keeps_rational_metrics_exact_through_cancellation():
+    rows = [
+        {"metrics": {"estimated_error": value}}
+        for value in (Fraction(1, 3), Fraction(2, 3), -1)
+    ]
+
+    assert report_common.aggregate(rows)["estimated_error"] == 0.0
+
+
+@pytest.mark.skipif(
+    np.finfo(np.longdouble).nmant <= np.finfo(float).nmant,
+    reason="longdouble has no extra precision",
+)
+def test_aggregate_keeps_extended_float_precision_until_after_averaging():
+    first, second = 2**53 + 1, 2**53 + 2
+    rows = [
+        {"metrics": {"depth": np.longdouble(first)}},
+        {"metrics": {"depth": second}},
+    ]
+
+    assert report_common.aggregate(rows)["depth"] == float(second)
+
+
 def test_aggregate_combines_decimal_text_and_binary_float_values():
     rows = [
         {"metrics": {"estimated_error": "0.1"}},
@@ -240,6 +274,27 @@ def test_aggregate_preserves_large_integer_counts_until_float_conversion():
     rows = [{"metrics": {"depth": 10**324}}, {"metrics": {"depth": 1}}]
 
     assert report_common.aggregate(rows)["depth"] == math.inf
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "fraction",
+        pytest.param(
+            "longdouble",
+            marks=pytest.mark.skipif(
+                np.finfo(np.longdouble).maxexp <= np.finfo(float).maxexp,
+                reason="longdouble has no larger exponent range",
+            ),
+        ),
+    ],
+)
+def test_aggregate_includes_finite_metrics_outside_the_float_range(kind):
+    large = Fraction(10**400, 3) if kind == "fraction" else np.longdouble("1e400")
+    rows = [{"metrics": {"depth": value}} for value in (large, -large, 3)]
+
+    assert report_common.aggregate(rows)["depth"] == 1.0
+    assert report_common.aggregate(rows[:1])["depth"] == math.inf
 
 
 @pytest.fixture(params=[report_md.render_markdown, report_html.render_html])
@@ -309,6 +364,41 @@ def test_reports_preserve_precision_of_decimal_json_numbers(tmp_path, render_rep
     assert isinstance(
         report_common.load_matrix(matrix)["results"][0]["metrics"]["depth"], float
     )
+
+
+def test_reports_round_high_precision_decimal_without_stringifying_ratio(
+    tmp_path, render_report
+):
+    matrix = tmp_path / "matrix.json"
+    depth = "1.0005" + "0" * 4500 + "1"
+    matrix.write_text(
+        '{"results": [{"backend": "sim", "strategy": {"optimization_level": 1},'
+        f'"metrics": {{"depth": {depth}}}'
+        "}]}",
+        encoding="utf-8",
+    )
+
+    report = render_report(matrix, tmp_path / "report").read_text(encoding="utf-8")
+
+    assert "1.001" in report
+
+
+def test_reports_keep_long_integer_text_counts(tmp_path, render_report):
+    rows = [
+        {
+            "backend": "sim",
+            "strategy": {"optimization_level": level},
+            "metrics": {"depth": depth},
+        }
+        for level, depth in ((3, "1" + "0" * 4499 + "1"), (1, "+1" + "0" * 4500))
+    ]
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text(json.dumps({"results": rows}), encoding="utf-8")
+
+    report = render_report(matrix, tmp_path / "report").read_text(encoding="utf-8")
+
+    assert report.index("opt1") < report.index("opt3")
+    assert "1e+4500" in report
 
 
 def test_reports_keep_tie_order_and_sort_missing_means_last(tmp_path, render_report):

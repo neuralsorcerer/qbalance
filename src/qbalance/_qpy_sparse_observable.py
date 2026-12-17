@@ -46,10 +46,34 @@ def _lie_trotter_writer_type() -> type[Any]:
     return LieTrotter
 
 
+@cache
+def _matrix_exponential_writer_type() -> type[Any]:
+    from qiskit.synthesis.evolution import MatrixExponential as QiskitMatrixExponential
+
+    # QPY looks up the original class by name on read. The stateless class
+    # has no settings, but inherits a property that raises NotImplementedError.
+    class MatrixExponential(QiskitMatrixExponential):
+        @property
+        def settings(self) -> dict[str, Any]:
+            return {}
+
+    return MatrixExponential
+
+
+def _has_no_matrix_exponential_settings(kind: type[Any]) -> bool:
+    from qiskit.synthesis.evolution import EvolutionSynthesis, MatrixExponential
+
+    return kind is MatrixExponential and kind.settings is EvolutionSynthesis.settings
+
+
 def pauli_evolution_for_native_qpy(operation: Any) -> Any:
     from qiskit.synthesis.evolution import LieTrotter
 
     synthesis = operation.synthesis
+    if _has_no_matrix_exponential_settings(type(synthesis)):
+        operation = operation.copy()
+        operation.synthesis = _matrix_exponential_writer_type()()
+        return operation
     if type(synthesis) is not LieTrotter or synthesis.preserve_order:
         return operation
     settings = synthesis.settings
@@ -67,7 +91,9 @@ def needs_pauli_evolution_transport(operation: Any) -> bool:
     from qiskit.quantum_info import SparseObservable
     from qiskit.synthesis.evolution import QDrift
 
-    if type(operation.synthesis) is QDrift:
+    # Native QPY records the Hamiltonian and synthesis settings but drops
+    # any decomposition already assigned to the gate.
+    if operation._definition is not None or type(operation.synthesis) is QDrift:
         return True
     if qpy.QPY_VERSION >= 17:
         return False
@@ -124,7 +150,11 @@ def encode_pauli_evolution(
     synthesis = type(strategy)
     if getattr(evolution, synthesis.__name__, None) is not synthesis:
         raise ValueError("QPY Pauli evolution requires a Qiskit synthesis strategy")
-    settings = dict(strategy.settings)
+    settings = (
+        {}
+        if _has_no_matrix_exponential_settings(synthesis)
+        else dict(strategy.settings)
+    )
     if synthesis is evolution.LieTrotter and not strategy.preserve_order:
         settings["preserve_order"] = False
     if synthesis is evolution.QDrift:
@@ -163,6 +193,27 @@ def encode_pauli_evolution(
             params.append(operator.to_list(array=True))
     record.update(grouped=grouped, operators=encoded_operators)
     return params
+
+
+def _synthesize_sparse_observable_matrix(evolution: Any) -> Any:
+    from qiskit.quantum_info import SparseObservable, SparsePauliOp
+    from qiskit.synthesis.evolution import MatrixExponential
+
+    def convert(operator: Any) -> Any:
+        if isinstance(operator, SparseObservable):
+            return SparsePauliOp.from_sparse_observable(operator)
+        return operator
+
+    # Convert only a temporary gate, so the loaded gate retains the original
+    # observable and grouping for future bindings and exports.
+    operators = evolution.operator
+    converted = evolution.copy()
+    converted.operator = (
+        [convert(operator) for operator in operators]
+        if isinstance(operators, list)
+        else convert(operators)
+    )
+    return MatrixExponential().synthesize(converted)
 
 
 def decode_pauli_evolution(
@@ -231,10 +282,19 @@ def decode_pauli_evolution(
         settings.pop("order", None)
         if "rng_id" in record or "rng_state" in record:
             settings["seed"] = _restore_drift_generator(record, generators)
+    strategy = synthesis(**settings)
+    if (
+        synthesis is evolution.MatrixExponential
+        and not hasattr(SparseObservable, "to_matrix")
+        and any(isinstance(operator, SparseObservable) for operator in decoded)
+    ):
+        # Keep the exact built-in strategy type and its ability to travel to
+        # transpiler workers. This instance alone needs the legacy conversion.
+        strategy.synthesize = _synthesize_sparse_observable_matrix
     return constructor(
         decoded if grouped else decoded[0],
         time=params[0],
-        synthesis=synthesis(**settings),
+        synthesis=strategy,
     )
 
 

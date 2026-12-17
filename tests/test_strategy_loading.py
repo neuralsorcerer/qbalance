@@ -91,6 +91,22 @@ def test_load_strategy_specs_rejects_a_decimal_that_changes_the_zne_fold(tmp_pat
         load_strategy_specs(path)
 
 
+@pytest.mark.parametrize("token", ["0.99999999999999999999999", "1e-1000"])
+def test_load_strategy_specs_rejects_numbers_that_round_to_boolean(tmp_path, token):
+    path = tmp_path / "strategy.json"
+    path.write_text(f'{{"mthree": {token}}}', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="mthree must be a boolean or exact 0 or 1"):
+        load_strategy_specs(path)
+
+
+def test_load_strategy_specs_accepts_exact_boolean_numbers(tmp_path):
+    path = tmp_path / "strategy.json"
+    path.write_text('{"mthree": 1.0, "zne": 0.0}', encoding="utf-8")
+
+    assert load_strategy_specs(path) == [StrategySpec(mthree=True, zne=False)]
+
+
 @pytest.mark.parametrize("kind", ["matrix", "workload"])
 def test_load_strategy_specs_preserves_folds_from_saved_binary64_values(tmp_path, kind):
     spec = StrategySpec(zne=True, zne_factors=(1.0, 3.0, 3.0000000000000004e20))

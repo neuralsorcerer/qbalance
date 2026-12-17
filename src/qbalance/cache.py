@@ -148,6 +148,15 @@ def _validate_flip_maps(metrics: dict[str, Any], circuits: Sequence[Any]) -> Non
             )
 
 
+def _decode_cache_metadata(payload: str) -> Any:
+    return json.loads(
+        payload,
+        object_pairs_hook=lambda pairs: _unique_json_object(
+            pairs, description="cache metadata"
+        ),
+    )
+
+
 def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]]:
     """Load every cached circuit of an entry, with its metadata.
 
@@ -155,7 +164,8 @@ def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]
         entry: CacheEntry describing where cached circuit artifacts are stored.
 
     Returns:
-        ``(circuits, meta)``, or ``None`` when the entry is incomplete.
+        ``(circuits, meta)``, or ``None`` when the entry is incomplete or its
+        digest does not match. Digest hex digits may use either case.
 
     Raises:
         OptionalDependencyError: If qiskit is unavailable.
@@ -174,12 +184,7 @@ def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]
     # during its first update to the new format.
     try:
         payload = qpy_path.read_bytes()
-        stored = json.loads(
-            meta.read_text(encoding="utf-8"),
-            object_pairs_hook=lambda pairs: _unique_json_object(
-                pairs, description="cache metadata"
-            ),
-        )
+        stored = _decode_cache_metadata(meta.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
 
@@ -188,7 +193,7 @@ def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]
         if len(stored) not in (2, 3) or not isinstance(stored[1], dict):
             raise ValueError(f"Invalid cache metadata in {meta}")
         digest, stored, *schedule_section = stored
-        if digest != stable_hash_bytes(payload):
+        if not isinstance(digest, str) or digest.lower() != stable_hash_bytes(payload):
             return None
         if schedule_section:
             schedules = schedule_section[0]
@@ -300,7 +305,8 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
         OptionalDependencyError: If qiskit is not installed.
         OSError: If the entry cannot be written.
         ValueError: If the ensemble is empty or metadata is not a dictionary.
-            Invalid measurement flip maps also raise this error.
+            Invalid measurement flip maps or duplicate keys in encoded JSON also
+            raise this error.
         Exception: Whatever QPY raises for a circuit it cannot serialize;
             nothing is written then.
     """
@@ -325,6 +331,7 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
     if any(schedule is not None for schedule in schedules):
         stored.append(schedules)
     metadata = json.dumps(stored, indent=2, sort_keys=True, allow_nan=False)
+    _decode_cache_metadata(metadata)
 
     # Serialize publication only. QPY and metadata encoding can run concurrently.
     entry.dir.mkdir(parents=True, exist_ok=True)

@@ -491,9 +491,13 @@ def _generate_pm(
 
             preserve_sparse_bounded_u_basis(preset)
         if "hamiltonian" in registrations:
-            from qbalance.transpile._basis_translation import preserve_hamiltonian_basis
+            from qbalance.transpile._basis_translation import (
+                preserve_bounded_hamiltonian_wraps,
+                preserve_hamiltonian_basis,
+            )
 
             preserve_hamiltonian_basis(preset)
+            preserve_bounded_hamiltonian_wraps(preset, target)
         from qbalance.transpile._synthesis_switch import (
             preserve_synthesis_switch_labels,
         )
@@ -676,10 +680,40 @@ def _carry_u_rejections(error: Exception, retry_error: Exception) -> None:
             setattr(error, flag, True)
 
 
+def _stock_disconnected_layout(error: Exception) -> bool:
+    """Recognize the stock router rejecting a layout across components."""
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    missing_component = isinstance(error, TypeError) and error.args == (
+        "list indices must be integers or slices, not NoneType",
+    )
+    different_components = isinstance(
+        error, TranspilerError
+    ) and error.message.startswith(
+        "The circuit has an invalid layout as two qubits need to interact in disconnected "
+        "components of the coupling map."
+    )
+    if not (missing_component or different_components):
+        return False
+    traceback = error.__traceback__
+    if traceback is None:
+        return False
+    while traceback.tb_next is not None:
+        traceback = traceback.tb_next
+    frame = traceback.tb_frame
+    return (
+        frame.f_globals.get("__name__")
+        == "qiskit.transpiler.passes.layout.disjoint_utils"
+        and frame.f_code.co_name == "require_layout_isolated_to_component"
+    )
+
+
 def _rejected_initial_layout(
     error: Exception, *, include_invalid_layout: bool = True
 ) -> bool:
     """Identify target translation or routing errors a different layout may avoid."""
+    if include_invalid_layout and _stock_disconnected_layout(error):
+        return True
     message = str(error).lower()
     if not any(
         fragment in message
@@ -866,16 +900,16 @@ def _retry_ordered_layouts(
 ) -> tuple[Any, int, str | None] | None:
     from qiskit.transpiler.exceptions import TranspilerError
 
-    if spec.layout_method not in (None, NOISE_AWARE_LAYOUT) or not (
-        _rejected_initial_layout(error)
-        or (
-            spec.routing_method == "none"
-            and isinstance(error, TranspilerError)
-            and error.message.startswith(
-                "No routing method selected, but circuit is not routed to device. "
-                "CheckMap Error: "
-            )
+    no_routing = (
+        spec.routing_method == "none"
+        and isinstance(error, TranspilerError)
+        and error.message.startswith(
+            "No routing method selected, but circuit is not routed to device. "
+            "CheckMap Error: "
         )
+    )
+    if spec.layout_method not in (None, NOISE_AWARE_LAYOUT) or not (
+        no_routing or _rejected_initial_layout(error)
     ):
         return None
 
@@ -889,28 +923,45 @@ def _retry_ordered_layouts(
         )
         if layout is not None:
             yield layout
-        yield from _sparse_ordered_layouts(
-            backend, circuit, allow_canonical_rx=True, include_sparse_native=True
-        )
+        for allow_symmetric_orientations in (False, True):
+            yield from _sparse_ordered_layouts(
+                backend,
+                circuit,
+                allow_canonical_rx=True,
+                include_sparse_native=True,
+                allow_symmetric_orientations=allow_symmetric_orientations,
+            )
 
-    attempted = [initial_layout]
-    layouts = chain(
-        _sparse_ordered_layouts(
-            backend, circuit, allow_canonical_rx=True, include_sparse_native=False
-        ),
-        native_layouts(),
-    )
-    try:
+    def attempts() -> Iterator[tuple[StrategySpec, Any, str | None]]:
+        attempted = [initial_layout]
+        layouts = chain(
+            _sparse_ordered_layouts(
+                backend, circuit, allow_canonical_rx=True, include_sparse_native=False
+            ),
+            native_layouts(),
+        )
+        fallback = "sparse_alias" if initial_layout is not None else None
         for layout in layouts:
-            if layout in attempted:
-                continue
-            attempted.append(layout)
+            if layout not in attempted:
+                attempted.append(layout)
+                yield spec, layout, fallback
+        if (
+            initial_layout is None
+            and spec.optimization_level == 0
+            and (no_routing or _stock_disconnected_layout(error))
+        ):
+            # The default level-zero layout is trivial. A gate that needs
+            # synthesis may have no exact registration to guide a sparse retry.
+            yield spec.model_copy(update={"layout_method": "sabre"}), None, "sabre"
+
+    try:
+        for retry_spec, layout, fallback in attempts():
             profile_report.passes.clear()
             try:
                 compiled, latency, _ = _compile_with_gate_retries(
                     circuit,
                     backend,
-                    spec,
+                    retry_spec,
                     layout,
                     profile_report,
                     run_options,
@@ -918,11 +969,7 @@ def _retry_ordered_layouts(
                 )
             except Exception:
                 continue
-            return (
-                compiled,
-                latency,
-                "sparse_alias" if initial_layout is not None else None,
-            )
+            return compiled, latency, fallback
     except Exception:
         # A placement hint must not replace the original compiler error.
         return None
@@ -1052,9 +1099,8 @@ def compile_ensemble(
         instances, ``measurement_flip_maps`` holds one flip map per instance
         (``measurement_flip_map`` repeats the first), and ``twirl_instances``
         is the ensemble size. ``layout_fallback`` records a successful
-        ``sparse_alias`` or ``sabre`` retry of a rejected noise-aware placement.
-        ``dd_applied`` indicates
-        that DD inserted pulses in every instance.
+        ``sparse_alias`` or ``sabre`` retry of a rejected automatic placement.
+        ``dd_applied`` indicates that DD inserted pulses in every instance.
 
     Raises:
         OptionalDependencyError: If qiskit is unavailable.
@@ -1171,6 +1217,12 @@ def compile_ensemble(
                 padded, dd_applied = run_dd_pass_manager(dd_pm, out, dd_sequence)
                 out = _restore_layout(padded, instance)
                 schedule_durations = scheduling_options.get("durations")
+                if (properties := getattr(dd_pm, "property_set", None)) is not None:
+                    from qbalance.transpile._dd_padding import SCHEDULING_DURATIONS
+
+                    schedule_durations = properties.get(
+                        SCHEDULING_DURATIONS, schedule_durations
+                    )
             except Exception as e:
                 dd_applied = False
                 log.warning("DD insertion failed (continuing without DD): %s", e)

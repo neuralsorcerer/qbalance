@@ -2601,6 +2601,22 @@ def test_invalid_cache_update_keeps_previous_entry(tmp_path, invalid_field):
     assert metrics == {"depth": 1}
 
 
+def test_cache_preserves_previous_entry_when_metadata_keys_alias_in_json(tmp_path):
+    entry = get_entry("distinct-json-keys", tmp_path)
+    original = QuantumCircuit(1, name="original")
+    save_compiled(entry, original, {"depth": 1})
+    annotations = {"\ud83d\ude00": "surrogate pair", "\U0001f600": "scalar"}
+
+    with pytest.raises(ValueError, match="Duplicate key.*cache metadata"):
+        save_compiled(
+            entry, QuantumCircuit(2, name="replacement"), {"annotations": annotations}
+        )
+
+    circuit, metrics = load_compiled(entry)
+    assert circuit == original
+    assert metrics == {"depth": 1}
+
+
 def test_first_dataset_writer_wins_without_overwrite(tmp_path, monkeypatch):
     destination = tmp_path / "dataset"
     dumped = Barrier(2, timeout=15)
@@ -2694,6 +2710,21 @@ def test_cached_files_can_share_a_directory_and_detect_mismatched_versions(tmp_p
     (tmp_path / "meta.json").write_text('{"name": "old"}', encoding="utf-8")
     circuit, metrics = load_compiled(entry)
     assert circuit.name == metrics["name"] == "old"
+
+
+def test_cache_accepts_uppercase_hex_digest(tmp_path):
+    entry = get_entry("uppercase-digest", tmp_path)
+    circuit = QuantumCircuit(1, name="cached")
+    circuit.x(0)
+    metrics = {"depth": 1}
+    save_compiled(entry, circuit, metrics)
+    meta_path = entry.dir / "meta.json"
+    metadata = json.loads(meta_path.read_bytes())
+    digest = metadata[0]
+    metadata[0] = digest.upper()
+    meta_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    assert load_compiled(entry) == (circuit, metrics)
 
 
 def test_cache_read_during_first_update_of_legacy_metadata(tmp_path, monkeypatch):

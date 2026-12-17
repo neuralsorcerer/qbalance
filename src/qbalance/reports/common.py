@@ -9,17 +9,27 @@ from __future__ import annotations
 import os
 import shutil
 from contextlib import suppress
-from decimal import Decimal, InvalidOperation
+from decimal import (
+    MAX_EMAX,
+    MIN_EMIN,
+    ROUND_HALF_EVEN,
+    Context,
+    Decimal,
+    InvalidOperation,
+)
 from fractions import Fraction
 from math import isfinite, lcm
-from numbers import Integral
+from numbers import Rational
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, Iterator, List, Mapping, cast
 
+import numpy as np
+
 from qbalance.strategies import StrategySpec
 from qbalance.utils import (
     _directory_write_lock,
+    _has_numpy_mask,
     _replace_with_retry,
     _try_posix_rename_exchange,
     atomic_write_bytes,
@@ -370,23 +380,33 @@ def aggregate(rows: List[Dict[str, Any]]) -> Dict[str, float]:
 
 
 def _metric_ratio(raw: Any) -> tuple[int, int] | None:
-    """Keep the precision of supported integer and decimal metrics."""
-    if type(raw) is int:
-        return raw, 1
-    if isinstance(raw, str):
+    """Keep the precision of supported numeric metrics."""
+    scalar = raw
+    if isinstance(raw, np.ndarray) and raw.ndim == 0 and not _has_numpy_mask(raw):
+        scalar = raw[()]
+    if isinstance(scalar, Rational) and not isinstance(scalar, np.timedelta64):
+        return int(scalar.numerator), int(scalar.denominator)
+    if isinstance(scalar, np.floating):
+        if not np.isfinite(scalar):
+            return None
+        return cast(tuple[int, int], scalar.as_integer_ratio())
+    if isinstance(scalar, str):
         with suppress(ValueError):
-            return int(raw), 1
+            return int(scalar), 1
+        # A valid decimal count can exceed int()'s string conversion limit.
+        text = scalar.strip()
+        digits = text[1:] if text.startswith(("+", "-")) else text
+        if digits.isdecimal():
+            return int(Decimal(text)), 1
 
     number = finite_float_or_none(raw)
     if number is None:
         return None
-    if isinstance(raw, Integral):
-        return int(raw), 1
-    if isinstance(raw, (str, Decimal)) and number != 0.0:
+    if isinstance(scalar, (str, Decimal)) and number != 0.0:
         # Checking the magnitude first avoids expanding arbitrary decimal
         # exponents for text outside the supported floating-point range.
         with suppress(InvalidOperation):
-            return Decimal(raw).as_integer_ratio()
+            return Decimal(scalar).as_integer_ratio()
     return number.as_integer_ratio()
 
 
@@ -433,6 +453,25 @@ def _display_means(means: Mapping[str, Fraction | None]) -> Dict[str, float]:
     return displayed
 
 
+def _format_mean(value: Fraction | None) -> str:
+    if value is None:
+        return "nan"
+    try:
+        return f"{value:.4g}"
+    except ValueError:
+        # Fraction formatting converts the numerator and denominator to text,
+        # so Python's integer-string digit limit can reject a short result.
+        context = Context(
+            prec=4, rounding=ROUND_HALF_EVEN, Emin=MIN_EMIN, Emax=MAX_EMAX
+        )
+        rounded = context.divide(Decimal(value.numerator), Decimal(value.denominator))
+        rounded = rounded.normalize(context)
+        if -4 <= rounded.adjusted() < 4:
+            return f"{rounded:f}"
+        significand, exponent = f"{rounded:e}".split("e")
+        return f"{significand}e{int(exponent):+03d}"
+
+
 def _report_tables(
     results: List[Dict[str, Any]],
 ) -> Iterator[tuple[str, list[tuple[str, Dict[str, str], str]]]]:
@@ -456,10 +495,7 @@ def _report_tables(
         yield backend, [
             (
                 label,
-                {
-                    key: f"{value:.4g}" if value is not None else "nan"
-                    for key, value in means.items()
-                },
+                {key: _format_mean(value) for key, value in means.items()},
                 failures,
             )
             for label, means, failures in items

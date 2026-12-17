@@ -20,10 +20,16 @@ from io import BytesIO
 from itertools import count
 from numbers import Integral
 from pathlib import Path
-from threading import Lock
 from types import FunctionType, SimpleNamespace
 from typing import Any, BinaryIO
 
+from qbalance._qpy_annotations import (
+    annotated_power_scope,
+    decode_annotated_controls,
+    decode_annotated_powers,
+    encode_annotated_controls,
+    encode_annotated_powers,
+)
 from qbalance._qpy_library_instructions import (
     decode_library_instruction,
     encode_instruction_name,
@@ -60,6 +66,7 @@ from qbalance._qpy_sparse_observable import (
     sparse_observable_lengths,
 )
 from qbalance._qpy_vector_parameters import (
+    conflicting_vector_roots,
     is_retained_vector_parameter,
     remap_operation,
     vector_parameter_decoder,
@@ -72,6 +79,7 @@ from qbalance._qpy_wide_switch import (
     encode_wide_switch,
     switch_case_scope,
 )
+from qbalance._warnings import warning_filter_lock
 from qbalance.utils import (
     _circuit_schedule,
     _replace_control_flow_blocks,
@@ -85,7 +93,6 @@ _SYMBOLIC_NAME = "qbalance_symbolic_delay"
 _EXPRESSION_DELAY_NAME = "qbalance_expression_delay"
 _REFLECTED_REPLAY = {1: 18, 3: 19, 4: 20, 18: 1, 19: 3, 20: 4}
 _NANOSECONDS_PER_UNIT = {"ps": 1e-3, "ns": 1.0, "us": 1e3, "ms": 1e6, "s": 1e9}
-_MCX_CONSTRUCTION_WARNING_LOCK = Lock()
 
 
 def _is_encoding(value: Any) -> bool:
@@ -362,6 +369,8 @@ def _encode_operations(
     box_durations: dict[str, int] = {}
     wide_conditions: dict[str, int] = {}
     wide_switches: dict[str, dict[str, Any]] = {}
+    annotated_controls: dict[str, list[list[int]]] = {}
+    annotated_powers: dict[str, dict[str, int]] = {}
     switch_wire_clbits: dict[str, tuple[Any, ...]] = {}
     open_cx_labels: dict[str, str] = {}
     control_labels: dict[str, dict[str, str | int]] = {}
@@ -372,17 +381,24 @@ def _encode_operations(
     circuit_arguments: list[str] = []
     scalar_arguments: dict[str, list[Any]] = {}
     children: dict[str, Any] = {}
-    remap_vector_parameter, vector_parameters = vector_parameter_encoder(loop_binders)
+    # QPY v18 identifies vector table rows by root alone. Preserve conflicting
+    # descriptors while leaving the standalone parameters' UUIDs intact.
+    split_roots, scoped_roots = (
+        conflicting_vector_roots(circuit) if native_version == 18 else (set(), set())
+    )
+    remap_vector_parameter, vector_parameters, vector_uses = vector_parameter_encoder(
+        loop_binders, split_roots, scoped_roots
+    )
     native_loops = native_version in (17, 18)
     validate_replay = native_loops and not fingerprint
 
-    def remap_parameter(value: Any) -> Any:
+    def remap_parameter(value: Any, path: str) -> Any:
         if validate_replay and _has_unsafe_complex_replay(value):
             raise ValueError(
                 "Cannot export a complex parameter expression with native QPY "
                 "because the reader swaps its real and imaginary components"
             )
-        return remap_vector_parameter(value)
+        return remap_vector_parameter(value, path)
 
     def uses_loop_carrier(operation: Any) -> bool:
         return type(operation) is ForLoopOp and (
@@ -428,16 +444,22 @@ def _encode_operations(
             scalar_arguments[path] = record
         return carrier
 
-    def prepare_switch(index: str, operation: Any) -> Any:
+    def prepare_operation(index: str, operation: Any) -> Any:
         if type(operation) is SwitchCaseOp and index.isdecimal():
             entry = circuit.data[int(index)]
             operation, record, clbits = encode_wide_switch(operation, entry)
             if record is not None:
                 wide_switches[index] = record
                 switch_wire_clbits[index] = clbits
+        operation, powers = encode_annotated_powers(operation)
+        if powers:
+            annotated_powers[index] = powers
         return operation
 
     def encode(index: str, operation: Any) -> Any:
+        operation, control_records = encode_annotated_controls(operation)
+        if control_records:
+            annotated_controls[index] = control_records
         literal_library_arguments = has_literal_library_arguments(operation)
         if literal_library_arguments:
             # Expose the carrier's literal arguments before recursively
@@ -474,7 +496,7 @@ def _encode_operations(
                     )
 
                 value = _rewrite_literal_argument(
-                    remap_parameter(value), key, encode_literal, rewrite_scalar
+                    remap_parameter(value, key), key, encode_literal, rewrite_scalar
                 )
                 if wrap_circuits and isinstance(value, QuantumCircuit):
                     # Rust otherwise loads the entire list as control-flow blocks.
@@ -611,8 +633,8 @@ def _encode_operations(
         circuit,
         encode_child,
         encode,
-        remap_phase=remap_parameter,
-        prepare=prepare_switch,
+        remap_phase=partial(remap_parameter, path="phase"),
+        prepare=prepare_operation,
         remap_clbits=lambda index, clbits: switch_wire_clbits.get(index, clbits),
     )
     encoded, ancillas = encode_ancillas(
@@ -629,6 +651,10 @@ def _encode_operations(
         details["wide_conditions"] = wide_conditions
     if wide_switches:
         details["wide_switches"] = wide_switches
+    if annotated_controls:
+        details["annotated_controls"] = annotated_controls
+    if annotated_powers:
+        details["annotated_powers"] = annotated_powers
     if open_cx_labels:
         details["open_cx_labels"] = open_cx_labels
     if control_labels:
@@ -647,6 +673,11 @@ def _encode_operations(
         details["scalar_arguments"] = scalar_arguments
     if vector_parameters:
         details["vector_parameters"] = dict(sorted(vector_parameters.items()))
+    if vector_uses:
+        details["vector_parameter_uses"] = {
+            path: dict(sorted(records.items()))
+            for path, records in sorted(vector_uses.items())
+        }
     if children:
         details["children"] = children
     return encoded, details
@@ -725,6 +756,8 @@ def _decode_operations(
     box_durations = encoding.get("box_durations", {})
     wide_conditions = encoding.get("wide_conditions", {})
     wide_switches = encoding.get("wide_switches", {})
+    annotated_controls = encoding.get("annotated_controls", {})
+    annotated_powers = encoding.get("annotated_powers", {})
     children = encoding.get("children", {})
     loops = encoding.get("loop_parameters", {})
     open_cx_labels = encoding.get("open_cx_labels", {})
@@ -735,6 +768,7 @@ def _decode_operations(
     circuit_arguments = encoding.get("circuit_arguments", [])
     scalar_arguments = encoding.get("scalar_arguments", {})
     vector_parameters = encoding.get("vector_parameters", {})
+    vector_uses = encoding.get("vector_parameter_uses", {})
     if not isinstance(records, dict) or not isinstance(children, dict):
         raise ValueError("Invalid QBalance QPY delay instructions")
     if not isinstance(box_durations, dict):
@@ -743,6 +777,10 @@ def _decode_operations(
         raise ValueError("Invalid QBalance QPY register predicates")
     if not isinstance(wide_switches, dict):
         raise ValueError("Invalid QBalance QPY wide switches")
+    if not isinstance(annotated_controls, dict):
+        raise ValueError("Invalid QBalance QPY annotated controls")
+    if not isinstance(annotated_powers, dict):
+        raise ValueError("Invalid QBalance QPY annotated powers")
     if not isinstance(loops, dict):
         raise ValueError("Invalid QBalance QPY loop parameters")
     if not isinstance(library_instructions, dict):
@@ -774,6 +812,8 @@ def _decode_operations(
     unrestored_boxes = set(box_durations)
     unrestored_wide_conditions = set(wide_conditions)
     unrestored_wide_switches = set(wide_switches)
+    unrestored_annotations = set(annotated_controls)
+    unrestored_powers = set(annotated_powers)
     switch_extra_clbits: dict[str, int] = {}
     missing_children = set(children)
     unrestored_loops = set(loops)
@@ -783,8 +823,13 @@ def _decode_operations(
     unrestored_names = set(instruction_names)
     unrestored_circuits = set(circuit_arguments)
     unrestored_scalars = set(scalar_arguments)
-    remap_parameter, unrestored_parameters = vector_parameter_decoder(
-        vector_parameters, circuit.parameters if vector_parameters else ()
+    has_vector_records = bool(vector_parameters or vector_uses)
+    remap_parameter, unrestored_parameters, unrestored_vector_uses = (
+        vector_parameter_decoder(
+            vector_parameters,
+            vector_uses,
+            circuit.parameters if has_vector_records else (),
+        )
     )
 
     def decode_child(key: str, child: Any) -> Any:
@@ -800,6 +845,9 @@ def _decode_operations(
         return decode_scalar_argument(value, scalar_arguments[path])
 
     def decode(index: str, operation: Any) -> Any:
+        if index in annotated_controls:
+            unrestored_annotations.remove(index)
+            operation = decode_annotated_controls(operation, annotated_controls[index])
         if isinstance(operation, Instruction) and not isinstance(
             operation, ControlFlowOp
         ):
@@ -819,21 +867,21 @@ def _decode_operations(
                     value = value[0]
                     unrestored_circuits.remove(key)
                 return _rewrite_literal_argument(
-                    remap_parameter(value) if vector_parameters else value,
+                    remap_parameter(value, key) if has_vector_records else value,
                     key,
                     decode_child,
                     decode_scalar if scalar_arguments else None,
                 )
 
             operation = remap_operation(operation, decode_argument)
+        if index in annotated_powers:
+            unrestored_powers.remove(index)
+            operation = decode_annotated_powers(operation, annotated_powers[index])
         if index in library_instructions:
             unrestored_library.remove(index)
             return decode_library_instruction(
                 operation, library_instructions[index], generators
             )
-        if index in library_labels:
-            unrestored_library_labels.remove(index)
-            operation = restore_library_label(operation, library_labels[index])
         if index in loops:
             unrestored_loops.remove(index)
             loop = loops[index]
@@ -864,6 +912,9 @@ def _decode_operations(
             operation = labeled_native_control(
                 record["gate"], record["state"], record["label"]
             )
+        if index in library_labels:
+            unrestored_library_labels.remove(index)
+            operation = restore_library_label(operation, library_labels[index])
         if index in instruction_names:
             unrestored_names.remove(index)
             operation = restore_instruction_name(operation, instruction_names[index])
@@ -947,7 +998,11 @@ def _decode_operations(
         restored,
         decode_child,
         decode,
-        remap_phase=remap_parameter if vector_parameters else None,
+        remap_phase=(
+            (lambda phase: remap_parameter(phase, "phase"))
+            if has_vector_records
+            else None
+        ),
         remap_clbits=restore_clbits,
     )
     if unrestored or missing_children:
@@ -960,6 +1015,12 @@ def _decode_operations(
         )
     if unrestored_wide_switches:
         raise ValueError("QBalance QPY wide switch refers to a missing instruction")
+    if unrestored_annotations:
+        raise ValueError(
+            "QBalance QPY annotated control refers to a missing instruction"
+        )
+    if unrestored_powers:
+        raise ValueError("QBalance QPY annotated power refers to a missing instruction")
     if unrestored_loops:
         raise ValueError("QBalance QPY loop record refers to a missing instruction")
     if unrestored_library:
@@ -978,7 +1039,7 @@ def _decode_operations(
         raise ValueError(
             "QBalance QPY controlled gate label refers to a missing instruction"
         )
-    if unrestored_parameters:
+    if unrestored_parameters or unrestored_vector_uses:
         raise ValueError("QBalance QPY parameter record refers to a missing parameter")
     if "metadata" in encoding or "name" in encoding:
         if decoded is circuit:
@@ -1002,25 +1063,25 @@ def _restore_scope_timing(circuit: Any, encoding: dict[str, Any]) -> None:
     wide_switches = encoding.get("wide_switches", {})
 
     def restore_child(path: str, child: Any) -> Any:
+        scope, path = annotated_power_scope(encoding, path)
         instruction, _, branch = path.partition(".")
-        record = wide_switches.get(instruction)
+        record = scope.get("wide_switches", {}).get(instruction)
         if record is not None and "extra_clbits" in record and branch.isdecimal():
-            child_encoding = switch_case_scope(
-                encoding, instruction, int(branch), record
-            )
+            child_encoding = switch_case_scope(scope, instruction, int(branch), record)
         else:
-            child_encoding = children.get(path)
+            child_encoding = scope.get("children", {}).get(path)
         if child_encoding:
             _restore_scope_timing(child, child_encoding)
         return child
 
     def restore_fields(path: str, operation: Any) -> Any:
         operation = _rewrite_instruction_circuits(operation, path, restore_child)
-        label = records.get(path, {}).get("label")
+        scope, path = annotated_power_scope(encoding, path)
+        label = scope.get("instructions", {}).get(path, {}).get("label")
         if label is not None and operation.label != label:
             operation = operation.copy()
             operation.label = label
-        name = instruction_names.get(path)
+        name = scope.get("instruction_names", {}).get(path)
         if name is not None and operation._name != name["name"]:
             operation = restore_instruction_name(operation, name)
         return operation
@@ -1515,7 +1576,7 @@ def _legacy_qpy_loader(
                     # Qiskit 2.0's supported MCX constructor calls its own
                     # pending-deprecated ancilla helper, even for closed gates.
                     if kind.__name__ == "MCXGate":
-                        with _MCX_CONSTRUCTION_WARNING_LOCK, warnings.catch_warnings():
+                        with warning_filter_lock, warnings.catch_warnings():
                             warnings.filterwarnings(
                                 "ignore",
                                 message=(

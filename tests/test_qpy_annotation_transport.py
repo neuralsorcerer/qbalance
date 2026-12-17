@@ -4,6 +4,7 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
+from enum import IntEnum
 from io import BytesIO
 
 import pytest
@@ -11,15 +12,20 @@ from qiskit import QuantumCircuit, qpy, transpile
 from qiskit.circuit import (
     AnnotatedOperation,
     ControlledGate,
+    ControlModifier,
     InverseModifier,
     Parameter,
+    PowerModifier,
 )
-from qiskit.circuit.library import CRXGate, RXGate
+from qiskit.circuit.annotated_operation import _canonicalize_modifiers
+from qiskit.circuit.library import CRXGate, RXGate, XGate
+from qiskit.exceptions import QiskitError
 from qiskit.quantum_info import Operator
 from qiskit.transpiler import CouplingMap
 
 from qbalance import load_qpy_circuits
 from qbalance._qpy import _restore_annotated_parameters, dump_qpy, load_qpy
+from qbalance.cache import fingerprint_circuit
 from qbalance.dataset import save_dataset
 
 
@@ -156,3 +162,94 @@ def test_bound_annotations_do_not_require_a_rebuild():
     circuit.append(_annotated_rotation(0.42), [0])
 
     assert _restore_annotated_parameters(circuit) is circuit
+
+
+def test_qpy_preserves_wide_annotated_controls_and_modifier_order():
+    angle = Parameter("angle")
+    state = (1 << 63) | (1 << 32) | 9
+
+    def program(mask):
+        modifiers = [
+            ControlModifier(2, 1),
+            ControlModifier(64, mask),
+            InverseModifier(),
+            ControlModifier(33, (1 << 32) | 2),
+        ]
+        annotation = AnnotatedOperation(RXGate(angle), modifiers)
+        circuit = QuantumCircuit(annotation.num_qubits, name="wide_control")
+        circuit.append(annotation, circuit.qubits)
+        return circuit
+
+    source = program(state)
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    stream.seek(0)
+    (plain,) = qpy.load(stream)
+    stream.seek(0)
+    (restored,) = load_qpy(qpy, stream)
+
+    original = source.data[0].operation
+    carrier = plain.data[0].operation
+    assert carrier.modifiers == [
+        ControlModifier(2, 1),
+        ControlModifier(32, (1 << 31) | 1),
+        ControlModifier(32, 9),
+        InverseModifier(),
+        ControlModifier(1, 1),
+        ControlModifier(32, 2),
+    ]
+    assert _canonicalize_modifiers(carrier.modifiers) == _canonicalize_modifiers(
+        original.modifiers
+    )
+    assert restored.data[0].operation.modifiers == original.modifiers
+    assert tuple(restored.parameters) == (angle,)
+    assert restored.assign_parameters({angle: 0.44}).data[
+        0
+    ].operation.base_op.params == [0.44]
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(program(state - 1)) != fingerprint_circuit(source)
+
+
+@pytest.mark.parametrize(
+    ("parameterized", "enum_power"), [(False, False), (True, False), (False, True)]
+)
+def test_qpy_preserves_exact_integer_annotation_power(parameterized, enum_power):
+    class Powers(IntEnum):
+        ODD = (1 << 53) + 1
+
+    power = Powers.ODD if enum_power else int(Powers.ODD)
+    angle = Parameter("angle")
+
+    def program(exponent):
+        base = RXGate(angle, label="rotation") if parameterized else XGate()
+        operation = AnnotatedOperation(
+            base, [InverseModifier(), PowerModifier(exponent)]
+        )
+        circuit = QuantumCircuit(1, name="exact_power")
+        circuit.append(operation, [0])
+        return circuit
+
+    source = program(power)
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    stream.seek(0)
+    (plain,) = qpy.load(stream)
+    stream.seek(0)
+    (restored,) = load_qpy(qpy, stream)
+
+    assert restored.data[0].operation.modifiers == [
+        InverseModifier(),
+        PowerModifier(power),
+    ]
+    assert type(restored.data[0].operation.modifiers[-1].power) is int
+    assert fingerprint_circuit(source) == fingerprint_circuit(restored)
+    assert fingerprint_circuit(program(power - 1)) != fingerprint_circuit(source)
+    assert tuple(restored.parameters) == ((angle,) if parameterized else ())
+    if parameterized:
+        source = source.assign_parameters({angle: 0.45})
+        restored = restored.assign_parameters({angle: 0.45})
+    else:
+        assert Operator(restored).equiv(Operator(XGate()))
+    assert Operator(source).equiv(Operator(restored))
+    with pytest.raises(QiskitError, match="qbalance_exact_annotated_power"):
+        Operator(plain)

@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Sized
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from numbers import Integral
@@ -37,6 +38,15 @@ from unicodedata import normalize
 
 import numpy as np
 from platformdirs import user_cache_dir
+from qiskit.circuit import (
+    Barrier,
+    BreakLoopOp,
+    ContinueLoopOp,
+    Delay,
+    Measure,
+    Operation,
+    Store,
+)
 
 # Concurrent replacements of the same destination can deny one another access
 # on Windows.  A fixed set of locks avoids an unbounded path-to-lock registry;
@@ -653,6 +663,19 @@ def _directory_replacement_lock(target: Path) -> Iterator[None]:
         yield
 
 
+def _contains_working_directory(directory: os.stat_result) -> bool:
+    """Check directory identity against the process's current path and ancestors."""
+    try:
+        current = Path.cwd()
+    except FileNotFoundError:
+        # An already unlinked working directory has no named ancestor to check.
+        return False
+    return any(
+        os.path.samestat(directory, ancestor.stat())
+        for ancestor in (current, *current.parents)
+    )
+
+
 @contextmanager
 def replacing_directory(
     target: Path,
@@ -685,7 +708,8 @@ def replacing_directory(
 
     Raises:
         OSError: If the staging directory cannot be created or swapped in.
-        ValueError: If ``overwrite`` is not a boolean.
+        ValueError: If ``overwrite`` is not a boolean or the replacement would
+            remove the working directory or an ancestor.
     """
     overwrite = validate_flag("overwrite", overwrite)
     target = Path(target).absolute()
@@ -706,9 +730,14 @@ def replacing_directory(
                 if os.path.lexists(target):
                     if not overwrite:
                         raise FileExistsError(f"{target} exists (use overwrite=True)")
-                    if stat.S_ISDIR(target.lstat().st_mode) and (
-                        _try_posix_rename_exchange(staging, target)
-                    ):
+                    previous = target.lstat()
+                    is_directory = stat.S_ISDIR(previous.st_mode)
+                    if is_directory and _contains_working_directory(previous):
+                        raise ValueError(
+                            f"Cannot replace {target} because it contains the "
+                            "current working directory."
+                        )
+                    if is_directory and _try_posix_rename_exchange(staging, target):
                         retired = staging
                         committed = True
                     else:
@@ -848,7 +877,7 @@ def load_json(
 
 def _schedule_inputs(circuit: Any) -> tuple[Any, ...]:
     """Capture the instruction order and operands used for timing."""
-    from qiskit.circuit import ControlFlowOp, Delay
+    from qiskit.circuit import ControlFlowOp
 
     return tuple(
         (
@@ -1012,8 +1041,6 @@ def _schedule_timing_conflicts(
     circuit: Any, starts: list[Any], duration: int | float | None, unit: str
 ) -> bool:
     """Find impossible starts or explicit delays without estimating gate durations."""
-    from qiskit.circuit import Delay
-
     delay_ends: dict[Any, int | float] = {}
     last_starts: dict[Any, int | float] = {}
     for entry, start in zip(circuit.data, starts, strict=True):
@@ -1169,13 +1196,17 @@ SCHEDULING_DIRECTIVES = frozenset({"barrier", "delay"})
 
 def _is_scheduling_directive(operation: Any) -> bool:
     """Identify scheduling instructions even when a custom gate shares a name."""
-    if getattr(operation, "name", "") not in SCHEDULING_DIRECTIVES:
-        return False
+    return isinstance(operation, (Barrier, Delay)) or (
+        getattr(operation, "name", "") in SCHEDULING_DIRECTIVES
+        and not isinstance(operation, Operation)
+    )
 
-    from qiskit.circuit import Barrier, Delay, Operation
 
-    return isinstance(operation, (Barrier, Delay)) or not isinstance(
-        operation, Operation
+def _is_measurement(operation: Any) -> bool:
+    """Recognize native measurements and lightweight circuit stand-ins."""
+    return isinstance(operation, Measure) or (
+        not isinstance(operation, Operation)
+        and getattr(operation, "name", "") == "measure"
     )
 
 
@@ -1198,14 +1229,11 @@ def _is_inactive_control_flow(operation: Any) -> bool:
 
 def _classical_store_operation(operation: Any) -> Any | None:
     """Find the Store executed directly or through an Aer instruction wrapper."""
-    name = getattr(operation, "name", "")
-    if name not in {"store", "aer_store"}:
+    if isinstance(operation, Store):
+        return operation
+    if getattr(operation, "name", "") != "aer_store":
         return None
 
-    from qiskit.circuit import Store
-
-    if name == "store":
-        return operation if isinstance(operation, Store) else None
     try:
         from qiskit_aer.library.control_flow_instructions import AerStore
     except ImportError:
@@ -1282,15 +1310,13 @@ def is_terminal_measurement(
     Raises:
         None.
     """
-    from qiskit.circuit import Measure
-
     _, qargs, cargs = data[index]
     for later_inst, later_qargs, later_cargs in data[index + 1 :]:
         if (
             _is_scheduling_directive(later_inst)
             or _is_inactive_control_flow(later_inst)
             or _is_identity_store(later_inst)
-            or (within_readout_group and isinstance(later_inst, Measure))
+            or (within_readout_group and _is_measurement(later_inst))
         ):
             continue
         if shares_bit(qargs, later_qargs) or shares_bit(cargs, later_cargs):
@@ -1317,16 +1343,17 @@ _T = TypeVar("_T")
 _LOOP_JUMPS = frozenset({"break_loop", "continue_loop"})
 
 
-def _is_loop_jump(operation: Any) -> bool:
-    """Recognize an actual exit or continue instruction."""
-    if getattr(operation, "name", "") not in _LOOP_JUMPS:
-        return False
-
-    from qiskit.circuit import BreakLoopOp, ContinueLoopOp, Operation
-
-    return isinstance(operation, (BreakLoopOp, ContinueLoopOp)) or not isinstance(
-        operation, Operation
-    )
+def _loop_jump_kind(operation: Any) -> str | None:
+    """Identify loop exits by type, with names for lightweight stand-ins."""
+    if isinstance(operation, BreakLoopOp):
+        return "break_loop"
+    if isinstance(operation, ContinueLoopOp):
+        return "continue_loop"
+    if not isinstance(operation, Operation):
+        name = getattr(operation, "name", None)
+        if isinstance(name, str) and name in _LOOP_JUMPS:
+            return name
+    return None
 
 
 def _statically_reachable_blocks(operation: Any) -> tuple[tuple[Any, ...], bool]:
@@ -1367,7 +1394,7 @@ def executable_instruction_parts(
         parts = instruction_parts(entry)
         operation = parts[0]
         name = getattr(operation, "name", "")
-        if _is_loop_jump(operation):
+        if _loop_jump_kind(operation) is not None:
             if include_loop_jump:
                 yield parts
             break
@@ -1385,7 +1412,7 @@ def executable_instruction_parts(
 def _exits_current_block(operation: Any, *, resolve_literals: bool = False) -> bool:
     """Whether all paths through an instruction jump out of its block."""
     name = getattr(operation, "name", "")
-    if _is_loop_jump(operation):
+    if _loop_jump_kind(operation) is not None:
         return True
     if name not in {"box", "if_else", "switch_case"}:
         # A nested loop consumes its own break and continue instructions.
@@ -1410,9 +1437,18 @@ def _exits_current_block(operation: Any, *, resolve_literals: bool = False) -> b
     )
 
 
+def _indexset_length(indices: Sized) -> int:
+    """Count loop indices even when a range exceeds the platform length limit."""
+    if isinstance(indices, range) and indices:
+        step = abs(indices.step)
+        span = abs(indices.stop - indices.start)
+        return (span + step - 1) // step
+    return len(indices)
+
+
 def _loop_iterations(operation: Any) -> int:
     """Shorten a for loop when its first iteration is guaranteed to break."""
-    iterations = len(operation.params[0])
+    iterations = _indexset_length(operation.params[0])
     if iterations > 1:
         data = getattr(operation.blocks[0], "data", None) or ()
         for instruction, _, _ in executable_instruction_parts(
@@ -1428,8 +1464,9 @@ def _loop_iterations(operation: Any) -> int:
 def _may_continue_loop(operation: Any) -> bool:
     """Whether an instruction may continue the loop that contains it."""
     name = getattr(operation, "name", "")
-    if _is_loop_jump(operation):
-        return name == "continue_loop"
+    jump = _loop_jump_kind(operation)
+    if jump is not None:
+        return jump == "continue_loop"
     if name in {"for_loop", "while_loop"}:
         return False
     blocks, _ = _statically_reachable_blocks(operation)
@@ -1492,7 +1529,7 @@ def _needs_executed_metrics(circuit: Any, *, track_store_bits: bool = False) -> 
     """Whether blocks, jumps, or precise store dependencies need a custom walk."""
     return any(
         getattr(operation, "blocks", None)
-        or _is_loop_jump(operation)
+        or _loop_jump_kind(operation) is not None
         or (track_store_bits and _classical_store_operation(operation) is not None)
         for operation, _, _ in map(
             instruction_parts, getattr(circuit, "data", None) or ()
@@ -1561,9 +1598,19 @@ def _block_depth_transfer(
     block: Any, circuit: Any, qargs: tuple[Any, ...], cargs: tuple[Any, ...]
 ) -> _DepthTransfer:
     """Map a block's depth dependencies onto its caller's wires."""
-    ports = {("q", i): ("q", bit_index(circuit, bit)) for i, bit in enumerate(qargs)}
+    ports: dict[_DepthWire, _DepthWire] = {
+        ("q", i): ("q", bit_index(circuit, bit)) for i, bit in enumerate(qargs)
+    }
     ports.update(
         {("c", i): ("c", bit_index(circuit, bit)) for i, bit in enumerate(cargs)}
+    )
+    # A block can be reused by multiple instructions. Its local variables
+    # are allocated anew each time, while captured variables share a wire.
+    ports.update(
+        {
+            ("var", variable.var): ("var", object())
+            for variable in getattr(block, "iter_declared_vars", lambda: ())()
+        }
     )
     body: _DepthTransfer = {}
     for step in _depth_steps(block):
@@ -1635,17 +1682,19 @@ def _depth_steps(circuit: Any) -> Iterator[_DepthTransfer]:
                 _executed_depth(block) for block in reachable
             )
             weight = max(block_levels.values(), default=0)
-            # Block signatures can include wires that only occur after a jump.
-            qargs = tuple(
-                bit for i, bit in enumerate(qargs) if ("q", i) in block_levels
-            )
-            cargs = tuple(
-                bit for i, bit in enumerate(cargs) if ("c", i) in block_levels
-            )
+            # Boxes synchronize their whole interface, even on idle ports.
+            # Other block signatures can include wires that only occur after a jump.
+            if name != "box":
+                qargs = tuple(
+                    bit for i, bit in enumerate(qargs) if ("q", i) in block_levels
+                )
+                cargs = tuple(
+                    bit for i, bit in enumerate(cargs) if ("c", i) in block_levels
+                )
             variables.extend(
                 var.var
                 for var in getattr(operation, "iter_captured_vars", lambda: ())()
-                if ("var", var.var) in block_levels
+                if name == "box" or ("var", var.var) in block_levels
             )
         wires = [("q", bit_index(circuit, bit)) for bit in qargs]
         wires.extend(
@@ -1866,11 +1915,20 @@ def _is_identity_store(operation: Any) -> bool:
     from qiskit.circuit.classical import expr
 
     destination = _lower_literal_clbit_indices(store.lvalue)
-    return (
-        isinstance(destination, expr.Var)
-        and not destination.standalone
-        and destination == _lower_literal_clbit_indices(store.rvalue)
-    )
+    if not isinstance(destination, expr.Var) or destination.standalone:
+        return False
+    source = _lower_literal_clbit_indices(store.rvalue)
+    # Applying the same Boolean negation or fixed-width complement twice
+    # preserves every bit. A width change or cast in between need not.
+    while (
+        isinstance(source, expr.Unary)
+        and isinstance(source.operand, expr.Unary)
+        and source.op == source.operand.op
+        and source.op in (expr.Unary.Op.LOGIC_NOT, expr.Unary.Op.BIT_NOT)
+        and source.type == source.operand.type == source.operand.operand.type
+    ):
+        source = source.operand.operand
+    return bool(destination == source)
 
 
 def _reachable_measurement_blocks(operation: Any) -> tuple[Any, ...]:
@@ -1881,10 +1939,7 @@ def _reachable_measurement_blocks(operation: Any) -> tuple[Any, ...]:
 
 
 def _constant_classical_value(expression: Any) -> int | None:
-    """Evaluate a supported constant expression without assuming runtime values."""
-    if not getattr(expression, "const", False):
-        return None
-
+    """Evaluate supported expressions whose result is independent of runtime values."""
     # The provenance evaluator can also resolve runtime reads given their state.
     from qbalance._readout_provenance import _known_value
 
@@ -1945,15 +2000,16 @@ def _measurement_paths(
         data, include_loop_jump=True
     ):
         name = getattr(operation, "name", "")
-        if name in _LOOP_JUMPS:
-            exits.setdefault(name, set()).update(outputs)
+        if (jump := _loop_jump_kind(operation)) is not None:
+            exits.setdefault(jump, set()).update(outputs)
             return exits, measured
-        store = operation if name == "store" else _classical_store_operation(operation)
+        store = _classical_store_operation(operation)
         if store is not None and _is_identity_store(store):
             continue
-        if accesses is not None and outputs:
+        blocks, literal_condition = _readout_blocks(operation, resolve_constants=True)
+        if accesses is not None and outputs and literal_condition is None:
             accesses.feedback.update(outputs.intersection(_read_clbits(operation)))
-        if name == "measure":
+        if _is_measurement(operation):
             measured = True
             outputs.update(cargs)
         elif store is not None:
@@ -1967,7 +2023,6 @@ def _measurement_paths(
             ):
                 outputs.difference_update(stored)
 
-        blocks, literal_condition = _readout_blocks(operation)
         if blocks:
             paths, block_measured = _measurement_block_paths(
                 operation, blocks, cargs, outputs, accesses, literal_condition
@@ -2091,7 +2146,7 @@ def _contains_measurement(data: Any) -> bool:
 
 
 def _reject_conditional_measurements(circuit: Any) -> None:
-    """Refuse a circuit whose control-flow blocks measure.
+    """Refuse a circuit with measurements in reachable control-flow blocks.
 
     The per-bit map only sees top-level measurements.  A measurement inside a
     control-flow block (``if_else``, ``switch``, a loop, ``box``) acts on the
@@ -2103,13 +2158,15 @@ def _reject_conditional_measurements(circuit: Any) -> None:
     ``01``.  Readout mitigation must not be attempted on such a circuit.
 
     Raises:
-        ValueError: If a control-flow block of ``circuit`` measures.
+        ValueError: If a reachable control-flow block of ``circuit`` measures.
     """
     try:
         conditional = any(
             _contains_measurement(getattr(block, "data", None) or ())
             for entry in list(getattr(circuit, "data", None) or [])
-            for block in _readout_blocks(instruction_parts(entry)[0])[0]
+            for block in _readout_blocks(
+                instruction_parts(entry)[0], resolve_constants=True
+            )[0]
         )
     except ValueError:
         # Not a readable circuit: there is no measurement map to protect.
@@ -2132,8 +2189,7 @@ def _measurement_map(circuit: Any, *, reject_feedback: bool = False) -> Dict[int
     try:
         for entry in list(getattr(circuit, "data", None) or []):
             inst, qargs, cargs = instruction_parts(entry)
-            name = getattr(inst, "name", "")
-            if name == "measure" and len(qargs) == len(cargs) == 1:
+            if _is_measurement(inst) and len(qargs) == len(cargs) == 1:
                 output = bit_index(circuit, cargs[0])
                 mapping[output] = bit_index(circuit, qargs[0])
                 overwritten.discard(output)

@@ -527,6 +527,16 @@ def _rational_distance_ratio(
     return result, denominator
 
 
+def _distance_as_float(numerator: int, denominator: int) -> float:
+    """Round an exact distance using the public overflow error."""
+    try:
+        return numerator / denominator
+    except OverflowError as exc:
+        raise ValueError(
+            "Integrated area is not finite; check value/grid scales."
+        ) from exc
+
+
 def _exact_distance(
     x1: np.ndarray,
     x2: np.ndarray,
@@ -541,12 +551,7 @@ def _exact_distance(
         else _rational_distance_ratio
     )
     result, denominator = distance_ratio(x1, x2, w1, w2, metric)
-    try:
-        return result / denominator
-    except OverflowError as exc:
-        raise ValueError(
-            "Integrated area is not finite; check value/grid scales."
-        ) from exc
+    return _distance_as_float(result, denominator)
 
 
 def _distance(
@@ -591,13 +596,26 @@ def _distance(
     prefix2 = _cdf_on_grid(grid, xs2, np.cumsum(counts2, dtype=np.int64))
     # Both cumulative counts fit on the common denominator. Subtract their
     # integer numerators first so only the actual difference is rounded.
-    numerator = prefix1 * (denominator // a.size) - prefix2 * (denominator // b.size)
-    delta = np.abs(numerator) / denominator
+    numerator = np.abs(
+        prefix1 * (denominator // a.size) - prefix2 * (denominator // b.size)
+    )
     if metric == "ks":
-        return float(np.max(delta))
-    if not np.any(delta):
+        return int(np.max(numerator)) / denominator
+    active_intervals = np.count_nonzero(numerator)
+    if active_intervals == 0:
         return 0.0
+    first = int(np.argmax(numerator != 0))
+    end = first + active_intervals
+    height = int(numerator[first])
+    if np.all(numerator[first:end] == height):
+        # Equal mass added to both distributions can subdivide a constant
+        # gap. Integrate the entire contiguous span as one exact product.
+        gap = Fraction(height, denominator)
+        width = Fraction(float(grid[end])) - Fraction(float(grid[first]))
+        area = width * (gap**2 if metric == "cvm" else gap)
+        return _distance_as_float(area.numerator, area.denominator)
 
+    delta = numerator / denominator
     float_info = np.finfo(float)
     try:
         result = _integrate_piecewise_constant(delta, grid, squared=metric == "cvm")
@@ -689,12 +707,7 @@ def _integrate_piecewise_constant(
         width = Fraction(float(upper)) - Fraction(float(lower))
         value = Fraction(float(height))
         total += width * (value * value if squared else value)
-    try:
-        return float(total)
-    except OverflowError as exc:
-        raise ValueError(
-            "Integrated area is not finite; check value/grid scales."
-        ) from exc
+    return _distance_as_float(total.numerator, total.denominator)
 
 
 def cvm_1d(

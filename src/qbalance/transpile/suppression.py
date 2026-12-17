@@ -701,6 +701,21 @@ _DD_SEQUENCE_LABELS = {
 }
 
 
+def _dd_clock_durations(target: Any, durations: Any) -> Any:
+    """Supply the hardware clock for a seconds-only DD timing table."""
+    dt = getattr(target, "dt", None)
+    get_durations = getattr(target, "durations", None)
+    if dt is None or not isfinite(dt) or dt <= 0 or not callable(get_durations):
+        return durations
+    selected = get_durations() if durations is None else durations
+
+    from qiskit.transpiler import InstructionDurations
+
+    if type(selected) is not InstructionDurations or selected.dt is not None:
+        return durations
+    return InstructionDurations(selected, dt=dt)
+
+
 def resolve_dd_sequence(
     backend: Any, sequence: str = "XY4", *, durations: Any = None
 ) -> List[Any]:
@@ -713,6 +728,7 @@ def resolve_dd_sequence(
     target = getattr(backend, "target", None)
     if target is None:
         return _compatible_dd_sequence(dd_seq, _backend_basis_gates(backend))
+    durations = _dd_clock_durations(target, durations)
     return _compatible_dd_sequence(dd_seq, _operation_names(target), target, durations)
 
 
@@ -736,7 +752,12 @@ def _append_timing_alignment(
     """Align each scheduled operation using the grid for its instruction type."""
     pulse_alignment = getattr(target, "pulse_alignment", 1)
     acquire_alignment = getattr(target, "acquire_alignment", 1)
-    if pulse_alignment == acquire_alignment == 1:
+    seconds_on_device_clock = (
+        durations is not None
+        and durations.dt is None
+        and getattr(target, "dt", None) is not None
+    )
+    if pulse_alignment == acquire_alignment == 1 and not seconds_on_device_clock:
         return
 
     from qbalance.transpile._dd_padding import RepairScheduledOverlaps
@@ -755,6 +776,11 @@ def build_timing_pass_manager(target: Any, *, durations: Any = None) -> Any:
         pad_with_durations,
         preserve_padding_clbits,
     )
+
+    if durations is None and getattr(target, "dt", None) is not None:
+        target_durations = target.durations()
+        if target_durations.dt is None:
+            durations = target_durations
 
     aliases, restore = _target_alias_passes(target, calibrate=True)
     scheduler = ALAPScheduleAnalysis(
@@ -806,14 +832,16 @@ def build_dd_pass_manager(
             "qiskit is required for dynamical decoupling"
         ) from e
 
-    dd_seq = resolve_dd_sequence(backend, sequence, durations=durations)
-
     # Qiskit recommends scheduling first, then padding idle intervals with the
     # requested DD sequence.  Modern Qiskit scheduler/padding passes accept a
     # Target (or InstructionDurations), not a Backend object.  Passing the
     # Backend positionally makes the scheduler treat it as an iterable duration
     # table and fails for BackendV2 implementations such as GenericBackendV2.
     target = getattr(backend, "target", None)
+    original_durations = durations
+    durations = _dd_clock_durations(target, durations)
+    check_tick_conversion = durations is not original_durations
+    dd_seq = resolve_dd_sequence(backend, sequence, durations=durations)
     if target is None:
         # Older backends may only expose a basis-gate list.  Keep translator
         # behavior when a basis is available; otherwise skip translation rather
@@ -872,6 +900,10 @@ def build_dd_pass_manager(
     if aliases:
         timed, _ = _target_alias_passes(target, calibrate=True)
         pm.append(timed)
+    if check_tick_conversion:
+        from qbalance.transpile._dd_padding import CheckDDDeviceClock
+
+        pm.append(CheckDDDeviceClock(durations))
     pm.append(schedule_pass)
     if target is not None:
         _append_timing_alignment(pm, target, durations)

@@ -440,8 +440,9 @@ class BalancedWorkload:
                 delete this workload's own dataset. Also raised when a copied
                 artifact does not match its recorded digest, an evaluated
                 record's format or schedule has changed, QASM includes cannot
-                be resolved, the dataset has invalid or duplicate names, or
-                results have missing or unknown circuit names.
+                be resolved, the dataset has invalid or duplicate names, the
+                backend spec is invalid, or results have missing or unknown
+                circuit names.
         """
         overwrite = validate_flag("overwrite", overwrite)
         out_dir = Path(out_dir)
@@ -476,7 +477,7 @@ class BalancedWorkload:
         dataset._verify_root()
         dataset.records = copy.deepcopy(dataset.records)
         results = {
-            "backend_spec": self.backend_spec,
+            "backend_spec": _require_backend_spec(self.backend_spec),
             "dataset_index_sha256": None,
             "objective": dict(self.objective.weights),
             "selections": {
@@ -623,8 +624,8 @@ class BalancedWorkload:
         Raises:
             FileExistsError: If ``zip_path`` exists and ``overwrite`` is false.
             IsADirectoryError: If ``zip_path`` is a directory and ``overwrite`` is true.
-            ValueError: If ``overwrite`` is not a boolean or the destination
-                is a file in the source dataset.
+            ValueError: If ``overwrite`` is not a boolean, the destination is
+                a file in the source dataset, or the workload cannot be saved.
         """
         overwrite = validate_flag("overwrite", overwrite)
         zip_path = Path(zip_path)
@@ -795,6 +796,15 @@ def _require_json_object(value: Any, field: str) -> Mapping[str, Any]:
     return value
 
 
+def _require_backend_spec(value: Any) -> str:
+    """Validate the backend identity required by a workload artifact."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(
+            "Balanced workload results must include a non-empty backend_spec."
+        )
+    return value
+
+
 def _format_name_set(names: Iterable[str]) -> str:
     """Format circuit-name sets deterministically for error messages."""
     return ", ".join(sorted(names))
@@ -949,11 +959,7 @@ def load_balanced_workload(out_dir: Path | str) -> BalancedWorkload:
 
     payload = _require_json_object(data, "results")
 
-    backend_spec = payload.get("backend_spec")
-    if not isinstance(backend_spec, str) or not backend_spec:
-        raise ValueError(
-            "Balanced workload results must include a non-empty backend_spec."
-        )
+    backend_spec = _require_backend_spec(payload.get("backend_spec"))
 
     objective_payload = payload.get("objective", {})
     if objective_payload is None:
@@ -1264,15 +1270,15 @@ class Workload:
                 for spec in candidates[:budget]:
                     _evaluate_and_record(spec)
             else:
-                baseline_score = _objective_score(baseline_metrics[rec.name], obj)
+                baseline_score = _bandit_score(baseline_metrics[rec.name], obj)
 
                 def _observe(
                     spec: StrategySpec,
                     metrics: Dict[str, Any],
-                    reference_score: float = baseline_score,
+                    reference_score: float | Fraction = baseline_score,
                 ) -> None:
                     target = _bandit_target(
-                        _objective_score(metrics, obj), reference_score
+                        _bandit_score(metrics, obj), reference_score
                     )
                     if target is not None:
                         bandit.observe(spec, target)
@@ -1319,7 +1325,10 @@ class Workload:
                     objective=obj,
                     alternatives=ranked[1:],
                 )
-            selections[rec.name] = Strategy(spec=chosen_spec, metrics=chosen_m)
+            # Keep later edits to a selection from changing its evidence.
+            selections[rec.name] = Strategy(
+                spec=chosen_spec, metrics=copy.deepcopy(chosen_m)
+            )
 
         if evaluation_history:
             _warn_about_unused_objective_terms(
@@ -1358,7 +1367,24 @@ def _warn_about_unused_objective_terms(
         )
 
 
-def _bandit_target(score: Any, baseline_score: float) -> Optional[float]:
+def _bandit_score(metrics: Mapping[str, Any], objective: Objective) -> float | Fraction:
+    """Keep the measured score exact for computing a relative observation."""
+    reported = _objective_score(metrics, objective)
+    if type(objective) is not Objective or not math.isfinite(reported):
+        return reported
+    measured = sum(
+        (
+            product
+            for key, product, _ in objective._term_products(metrics)
+            if key not in _OBJECTIVE_METADATA_KEYS
+        ),
+        Fraction(),
+    )
+    # Custom and explicit historical scores may disagree with the measurements.
+    return measured if finite_float_or_none(measured) == reported else reported
+
+
+def _bandit_target(score: Any, baseline_score: float | Fraction) -> Optional[float]:
     """Return the bandit's observation: a score relative to the circuit's baseline.
 
     One surrogate is shared by every circuit, and raw objective scores scale
@@ -1372,7 +1398,15 @@ def _bandit_target(score: Any, baseline_score: float) -> Optional[float]:
     reference = finite_float_or_none(baseline_score)
     if score_f is None or reference is None:
         return None
-    return score_f if reference == 0.0 else _relative_delta(score_f, reference)
+    value = score if isinstance(score, Fraction) else Fraction(score_f)
+    baseline = (
+        baseline_score if isinstance(baseline_score, Fraction) else Fraction(reference)
+    )
+    return (
+        score_f
+        if baseline == 0
+        else finite_float_or_none((value - baseline) / abs(baseline))
+    )
 
 
 def _relative_delta(value: float, baseline: float) -> Optional[float]:
@@ -1900,7 +1934,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 
 # Bump when compilation output, cache keys, or artifact transport changes.
-_COMPILE_CACHE_VERSION = 77
+_COMPILE_CACHE_VERSION = 85
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:
@@ -1913,6 +1947,7 @@ def _target_operation_key(operation: Any) -> tuple[Any, ...]:
         ParameterExpression,
         QuantumCircuit,
     )
+    from qiskit.circuit.library import PauliEvolutionGate
 
     if isinstance(operation, type):
         return operation.__module__, operation.__qualname__
@@ -1952,6 +1987,24 @@ def _target_operation_key(operation: Any) -> tuple[Any, ...]:
         operation.num_clbits,
         tuple(params),
     )
+    if base_class is PauliEvolutionGate:
+        # Only the evolution time is in params. QPY also captures the
+        # Hamiltonian, its synthesis settings, and any assigned definition.
+        probe = QuantumCircuit(operation.num_qubits, name="qbalance_target_evolution")
+        probe.append(operation, probe.qubits)
+        if probe.parameters:
+            probe.assign_parameters(
+                {
+                    symbol: Parameter(
+                        symbol.name, uuid=uuid5(NAMESPACE_OID, symbol.name)
+                    )
+                    for symbol in probe.parameters
+                },
+                inplace=True,
+            )
+        if not cache_safe_circuit(probe):
+            raise TypeError("Unsupported target Pauli evolution")
+        return (*key, fingerprint_circuit(probe))
     if base_class in (Gate, Instruction, ControlledGate):
         if base_class is ControlledGate:
             base_gate = operation.base_gate
@@ -1972,10 +2025,12 @@ def _target_operation_key(operation: Any) -> tuple[Any, ...]:
 
 
 def _instruction_duration_key(durations: Any) -> tuple[Any, ...]:
-    """Identify a Qiskit instruction timing table, including parameter overrides."""
+    """Identify a built-in Qiskit timing table, including parameter overrides."""
     from qiskit.transpiler import InstructionDurations
 
-    if not isinstance(durations, InstructionDurations):
+    # Qiskit calls get() during scheduling. A custom implementation can
+    # return different durations even when all the stored mappings agree.
+    if type(durations) is not InstructionDurations:
         raise TypeError("Unsupported instruction duration table")
     return (
         durations.dt,
@@ -2039,12 +2094,14 @@ def _calibration_fingerprint(backend: Any) -> str:
                 # Qiskit can test an angle against a bound but does not expose
                 # the bounds for building a complete cache key.
                 return "unknown"
-            if (
-                isinstance(target, Target)
-                and type(target).durations is not Target.durations
-            ):
-                # Schedulers consult this table even when the individual
-                # target registrations advertise a different duration.
+            if isinstance(target, Target):
+                # A custom support predicate can reject registered gates
+                # without changing the target's calibration data.
+                native_support = Target.instruction_supported.__get__(target)
+                if target.instruction_supported != native_support:
+                    return "unknown"
+                # Schedulers consult the effective table, which may be
+                # overridden or updated independently of the registrations.
                 items.append(
                     (
                         "target_instruction_durations",

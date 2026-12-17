@@ -1709,6 +1709,103 @@ def test_mthree_is_reproducible_for_a_seed_on_any_simulator(spec):
     assert mitigate() == mitigate()
 
 
+def test_mthree_uses_aer_readout_for_a_backend_without_run():
+    pytest.importorskip("mthree")
+    pytest.importorskip("qiskit_aer")
+    fake_provider = pytest.importorskip("qiskit_ibm_runtime.fake_provider")
+    from qiskit import QuantumCircuit
+
+    from qbalance.backends import resolve_backend
+    from qbalance.execution.ensemble import run_ensemble
+
+    class TargetOnlyBackend(fake_provider.FakeManilaV2):
+        run = None
+
+    circuit = QuantumCircuit(5, 1)
+    circuit.x(3)
+    circuit.measure(3, 0)
+    target_only = TargetOnlyBackend()
+    simulator = resolve_backend("aer:from_backend:fake:ibm:manila")
+    actual = run_ensemble(target_only, [circuit], {}, shots=128, seed=3, mthree=True)
+    expected = run_ensemble(simulator, [circuit], {}, shots=128, seed=3, mthree=True)
+
+    assert actual.counts == expected.counts
+    assert actual.mthree_error is None
+    assert actual.mthree_probs == expected.mthree_probs
+    assert actual.mthree_probs and sum(actual.mthree_probs.values()) == pytest.approx(1)
+
+
+@pytest.mark.parametrize("ensemble", [False, True])
+def test_mthree_ignores_explicit_zero_count_bins(ensemble):
+    pytest.importorskip("mthree")
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit_aer.noise import NoiseModel, ReadoutError
+
+    noise = NoiseModel()
+    noise.add_readout_error(ReadoutError([[0.92, 0.08], [0.25, 0.75]]), [0])
+    noise.add_readout_error(ReadoutError([[0.94, 0.06], [0.28, 0.72]]), [1])
+    backend = aer.AerSimulator(
+        noise_model=noise, max_parallel_threads=1, seed_simulator=4
+    )
+
+    def mitigate(counts):
+        if ensemble:
+            return mthree_mod.mitigate_twirled_counts(
+                backend, [counts], [{}], [0, 1], calibration_shots=4000, seed=4
+            )
+        return mthree_mod.apply_mthree_mitigation(
+            backend, counts, [0, 1], calibration_shots=4000
+        )
+
+    compact = {"00": 9, "10": 3}
+    padded = {"01": 0, "11": 0, **compact}
+    assert mitigate(padded) == mitigate(compact)
+    assert padded["01"] == padded["11"] == 0
+
+
+def test_mthree_rejects_an_unobserved_histogram_before_calibration(monkeypatch):
+    mthree = pytest.importorskip("mthree")
+
+    def fail_calibration(*args, **kwargs):
+        pytest.fail("A histogram without observations should not calibrate")
+
+    monkeypatch.setattr(mthree, "M3Mitigation", fail_calibration)
+    with pytest.raises(ValueError, match="at least one shot"):
+        mthree_mod.apply_mthree_mitigation(object(), {"0": 0, "1": 0}, [0])
+
+
+@pytest.mark.parametrize("method", ["statevector", "stabilizer"])
+def test_mthree_calibrates_with_an_aer_basis_that_cannot_synthesize_x(method):
+    pytest.importorskip("mthree")
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit_aer.noise import NoiseModel, ReadoutError
+
+    from qbalance.execution import run_counts
+
+    noise = NoiseModel(basis_gates=["h"])
+    noise.add_readout_error(ReadoutError([[0.8, 0.2], [0.35, 0.65]]), [1])
+    backend = aer.AerSimulator(
+        method=method, basis_gates=["h"], noise_model=noise, max_parallel_threads=1
+    )
+    basis = backend.configuration().basis_gates
+    assert "x" not in basis and "x" not in backend.target.operation_names
+    circuit = QuantumCircuit(2, 1)
+    circuit.h(1)
+    circuit.h(1)
+    circuit.measure(1, 0)
+    raw = run_counts(backend, circuit, shots=6000, seed_simulator=13)
+
+    probabilities = mthree_mod.mitigate_twirled_counts(
+        backend, [raw], [{}], [1], calibration_shots=6000, seed=5
+    )
+
+    assert raw["0"] / 6000 == pytest.approx(0.8, abs=0.03)
+    assert probabilities["0"] > 0.96
+    assert backend.configuration().basis_gates == basis
+    assert backend.options.noise_model is noise
+
+
 def test_fold_global_runs_leading_resets_once_ahead_of_the_folded_unitary():
     """Regression: a reset preamble made every circuit using it unfoldable.
 

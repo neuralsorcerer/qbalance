@@ -803,6 +803,38 @@ def test_matrix_preserves_the_dataset_snapshot_at_publication(
     assert workload.Workload.from_path(root).dataset.load_circuits() == [new]
 
 
+@pytest.mark.parametrize("output_in_replacement", [False, True])
+def test_matrix_checks_source_boundaries_when_the_dataset_symlink_moves(
+    tmp_path, monkeypatch, output_in_replacement
+):
+    original = save_dataset(tmp_path / "original", [QuantumCircuit(1, name="old")])
+    replacement = save_dataset(
+        tmp_path / "replacement", [QuantumCircuit(1, name="new")]
+    )
+    source = tmp_path / "source"
+    try:
+        source.symlink_to(original.root, target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip("directory symlinks are not available")
+
+    output = (replacement if output_in_replacement else original).root / "matrix.json"
+    output.write_bytes(b"original output")
+    resolve_backend = matrix.resolve_backend
+
+    def retarget_source(spec):
+        backend = resolve_backend(spec)
+        source.unlink()
+        source.symlink_to(replacement.root, target_is_directory=True)
+        return backend
+
+    monkeypatch.setattr(matrix, "resolve_backend", retarget_source)
+
+    with pytest.raises(ValueError, match="Dataset directory.*changed"):
+        matrix.run_matrix(source, ["fake:generic:2"], [StrategySpec()], output)
+
+    assert output.read_bytes() == b"original output"
+
+
 @pytest.mark.parametrize("alias", ["symlink", "hardlink"])
 def test_matrix_final_publication_protects_late_artifact_aliases(
     tmp_path, monkeypatch, alias
@@ -1469,6 +1501,40 @@ def test_width_and_timing_constraints_invalidate_cached_transpilation():
     assert len({fingerprint(3, 1), fingerprint(3, 16), fingerprint(5, 1)}) == 3
 
 
+def test_workload_rechecks_custom_target_instruction_support(tmp_path, monkeypatch):
+    class DynamicTarget(Target):
+        permit_x = True
+
+        def instruction_supported(self, *args, **kwargs):
+            name = kwargs.get("operation_name", args[0] if args else None)
+            if name == "x" and not self.permit_x:
+                return False
+            return super().instruction_supported(*args, **kwargs)
+
+    target = DynamicTarget(num_qubits=1)
+    target.add_instruction(XGate(), {(0,): None})
+    backend = SimpleNamespace(name="dynamic-hardware", target=target)
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    circuit = QuantumCircuit(1, name="x")
+    circuit.x(0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    work = workload.Workload.from_dataset(dataset).set_target("dynamic-hardware")
+    baseline = StrategySpec(optimization_level=1, routing_method="sabre")
+
+    def adjust(cache):
+        return work.adjust(
+            strategies=[baseline], objective={"depth": 1}, cache_root=tmp_path / cache
+        )
+
+    assert adjust("shared").selections["x"].metrics["depth"] == 1
+    target.permit_x = False
+
+    with pytest.raises(QBalanceError, match="unsupported 'x'"):
+        adjust("fresh")
+    with pytest.raises(QBalanceError, match="unsupported 'x'"):
+        adjust("shared")
+
+
 def test_changed_legacy_basis_does_not_reuse_the_old_compilation(tmp_path, monkeypatch):
     circuit = QuantumCircuit(1, name="q")
     circuit.x(0)
@@ -1881,6 +1947,64 @@ def test_workload_cache_tracks_generic_target_gate_definitions(tmp_path, monkeyp
     assert compiled_operations == [["calibrated"], ["x"]]
 
 
+def test_workload_cache_tracks_the_target_pauli_evolution_operator(
+    tmp_path, monkeypatch
+):
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import SparsePauliOp
+    from qiskit.transpiler import InstructionProperties
+
+    def evolution(axis):
+        return PauliEvolutionGate(SparsePauliOp(axis), time=0.2)
+
+    native_axis = "Z"
+
+    def resolve(_):
+        target = Target(num_qubits=1)
+        target.add_instruction(
+            evolution(native_axis), {(0,): InstructionProperties(error=0.25)}
+        )
+        target.add_instruction(
+            RZGate(Parameter("angle")), {(0,): InstructionProperties(error=0.125)}
+        )
+        return SimpleNamespace(name="calibrated-hardware", target=target)
+
+    circuit = QuantumCircuit(1, name="evolution")
+    circuit.append(evolution("Z"), [0])
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    work = workload.Workload.from_dataset(dataset).set_target("calibrated-hardware")
+    monkeypatch.setattr(workload, "resolve_backend", resolve)
+    compile_ensemble = workload.compile_ensemble
+    compiled = []
+
+    def record_compile(circuit, **options):
+        instances, metrics = compile_ensemble(circuit, **options)
+        compiled.append(instances[0].data[0].operation.name)
+        return instances, metrics
+
+    monkeypatch.setattr(workload, "compile_ensemble", record_compile)
+    baseline = StrategySpec(optimization_level=1, routing_method="sabre")
+
+    def estimated_error(cache):
+        result = work.adjust(
+            strategies=[baseline],
+            objective={"estimated_error": 1},
+            cache_root=tmp_path / cache,
+        )
+        return result.selections["evolution"].metrics["estimated_error"]
+
+    assert estimated_error("shared") == pytest.approx(0.25)
+    assert estimated_error("shared") == pytest.approx(0.25)
+    assert compiled == ["PauliEvolution"]
+
+    native_axis = "X"
+    fresh = estimated_error("fresh")
+    assert fresh == pytest.approx(0.125)
+    assert estimated_error("shared") == fresh
+    assert estimated_error("shared") == fresh
+    assert compiled == ["PauliEvolution", "rz", "rz"]
+
+
 class _TargetDispatchBackend(GenericBackendV2):
     def __init__(self, target):
         from qiskit.providers.basic_provider import BasicSimulator
@@ -2213,7 +2337,10 @@ def test_backend_duration_override_invalidates_cached_schedules(tmp_path, monkey
     assert adjust("shared") == [0, 12]
 
 
-def test_target_duration_override_invalidates_cached_schedules(tmp_path, monkeypatch):
+@pytest.mark.parametrize("duration_source", ["updated", "replaced", "computed"])
+def test_target_duration_table_invalidates_cached_schedules(
+    tmp_path, monkeypatch, duration_source
+):
     from qiskit.circuit import Delay
     from qiskit.transpiler import InstructionProperties
 
@@ -2223,21 +2350,40 @@ def test_target_duration_override_invalidates_cached_schedules(tmp_path, monkeyp
     source = save_dataset(tmp_path / "dataset", [circuit])
     x_duration = 4
 
+    class ComputedDurations(InstructionDurations):
+        def get(self, inst, qubits, unit="dt", parameters=None):
+            if getattr(inst, "name", inst) == "x":
+                return self._convert_unit(x_duration, "dt", unit)
+            return super().get(inst, qubits, unit=unit, parameters=parameters)
+
     class TimingTarget(Target):
         def durations(self):
-            return InstructionDurations(
-                [("x", (0,), x_duration, "dt"), ("measure", (0,), 8, "dt")], dt=1e-9
+            table_type = (
+                ComputedDurations
+                if duration_source == "computed"
+                else InstructionDurations
+            )
+            ticks = 4 if duration_source == "computed" else x_duration
+            return table_type(
+                [("x", (0,), ticks, "dt"), ("measure", (0,), 8, "dt")], dt=1e-9
             )
 
     backend = GenericBackendV2(1, ["x"], seed=0)
-    target = TimingTarget(num_qubits=1, dt=1e-9)
+    target_type = Target if duration_source == "updated" else TimingTarget
+    target = target_type(num_qubits=1, dt=1e-9)
     target.add_instruction(XGate(), {(0,): InstructionProperties(duration=4e-9)})
     target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8e-9)})
     target.add_instruction(Delay(Parameter("t")), {(0,): None})
     backend._target = target
     monkeypatch.setattr(backend, "get_scheduling_stage_plugin", lambda: "alap", False)
     monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    compile_ensemble = workload.compile_ensemble
+    compilations = []
     schedules = []
+
+    def record_compile(circuit, **options):
+        compilations.append(options["spec"])
+        return compile_ensemble(circuit, **options)
 
     def record_run(backend, instances, metrics, *, shots, **options):
         compiled = instances[0]
@@ -2251,6 +2397,7 @@ def test_target_duration_override_invalidates_cached_schedules(tmp_path, monkeyp
         )
         return EnsembleRun(counts={"1": shots})
 
+    monkeypatch.setattr(workload, "compile_ensemble", record_compile)
     monkeypatch.setattr(workload, "run_ensemble", record_run)
     candidate = StrategySpec(optimization_level=1, routing_method="sabre")
     work = workload.Workload.from_dataset(source).set_target("backend")
@@ -2268,10 +2415,14 @@ def test_target_duration_override_invalidates_cached_schedules(tmp_path, monkeyp
     assert adjust("shared") == before
 
     x_duration = 12
+    if duration_source == "updated":
+        target.durations().update([("x", (0,), x_duration, "dt")])
     after = adjust("fresh")
     assert after != before
     assert adjust("shared") == after
     assert adjust("shared") == after
+    expected_compilations = 5 if duration_source == "computed" else 3
+    assert compilations == [candidate] * expected_compilations
 
 
 def test_workload_caches_exact_target_parameter_expressions(tmp_path, monkeypatch):

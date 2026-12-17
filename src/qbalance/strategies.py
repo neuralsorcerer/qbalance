@@ -112,6 +112,26 @@ class StrategySpec(BaseModel):
     resilience_level: Optional[int] = None  # IBM Runtime EstimatorV2 concept (0..2)
 
     @field_validator(
+        "pauli_twirling",
+        "dynamical_decoupling",
+        "measurement_twirling",
+        "mthree",
+        "zne",
+        "cutting",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_boolean_fields(cls, value: Any, info: ValidationInfo) -> Any:
+        scalar = _validate_numeric_scalar(value)
+        if isinstance(scalar, (Decimal, Rational, np.floating)):
+            # Pydantic can round other numeric values to 0 or 1 before testing.
+            finite = not isinstance(scalar, Decimal) or scalar.is_finite()
+            if not finite or scalar not in (0, 1):
+                raise ValueError(f"{info.field_name} must be a boolean or exact 0 or 1")
+            return bool(scalar)
+        return scalar
+
+    @field_validator(
         "optimization_level",
         "num_twirls",
         "zne_degree",

@@ -6,7 +6,14 @@
 
 import pytest
 from qiskit import QuantumCircuit, transpile
-from qiskit.circuit import Delay, Instruction, Measure
+from qiskit.circuit import (
+    AnnotatedOperation,
+    Delay,
+    Gate,
+    Instruction,
+    Measure,
+    PowerModifier,
+)
 from qiskit.circuit.library import HGate, XGate
 from qiskit.providers.fake_provider import GenericBackendV2
 from qiskit.transpiler import InstructionProperties, PassManager, Target
@@ -25,6 +32,13 @@ def _embed(child, placement):
         if placement == "definition":
             operation = Instruction("opaque", 1, 0, [])
             operation.definition = child
+        elif placement in ("power", "nested_power"):
+            gate = Gate("timed_gate", 1, [])
+            gate.definition = child
+            power = (1 << 53) + 1
+            operation = AnnotatedOperation(gate, PowerModifier(power))
+            if placement == "nested_power":
+                operation = AnnotatedOperation(operation, PowerModifier(-power))
         else:
             argument = child if placement == "argument" else (child,)
             operation = Instruction("opaque", 1, 0, [argument])
@@ -38,11 +52,17 @@ def _embedded(parent, placement):
         return operation.blocks[0]
     if placement == "definition":
         return operation.definition
+    if placement in ("power", "nested_power"):
+        if placement == "nested_power":
+            operation = operation.base_op
+        return operation.base_op.definition
     (argument,) = operation.params
     return argument if placement == "argument" else argument[0]
 
 
-@pytest.mark.parametrize("placement", ["branch", "definition", "argument", "tuple"])
+@pytest.mark.parametrize(
+    "placement", ["branch", "definition", "argument", "tuple", "power", "nested_power"]
+)
 def test_qpy_preserves_a_nested_compiler_schedule(tmp_path, placement):
     logical = QuantumCircuit(1, name="timed_body")
     logical.h(0)
@@ -69,7 +89,7 @@ def test_qpy_preserves_a_nested_compiler_schedule(tmp_path, placement):
     restored_child = _embedded(restored, placement)
     assert _circuit_schedule(restored_child) == expected
     assert _circuit_schedule(_embedded(source, placement)) == expected
-    if placement == "definition":
+    if placement in ("definition", "power", "nested_power"):
         assert restored_child.name == child.name
     assert fingerprint_circuit(restored) == fingerprint_circuit(source)
 

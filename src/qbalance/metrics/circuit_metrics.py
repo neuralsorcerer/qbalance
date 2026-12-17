@@ -8,10 +8,11 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
-from qiskit.circuit import Measure, Operation
+from qiskit.circuit import Operation
 from qiskit.circuit.library import TdgGate, TGate
 
 from qbalance.utils import (
+    _is_measurement,
     executed_operation_count,
     operation_depth,
     operation_size,
@@ -57,10 +58,7 @@ def extract_circuit_metrics(circuit: Any) -> Dict[str, int | float]:
         otherwise.
     """
     meas = executed_operation_count(
-        circuit,
-        lambda operation, qargs: _matches_instruction(
-            operation, (Measure,), ("measure",)
-        ),
+        circuit, lambda operation, qargs: _is_measurement(operation)
     )
     t = executed_operation_count(
         circuit,

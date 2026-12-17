@@ -47,6 +47,8 @@ QBalance loads QPY v14 through v16 with the Python reader to preserve the real a
 
 For Rust QPY v17 and v18, QBalance saves vector-backed loop indices as temporary standalone parameters. When loading through the Rust QPY reader, `qbalance.load_qpy_circuits()` and the dataset loader restore the original vector element and its loop scope. Plain Qiskit loads and older Python readers retain the temporary loop parameter.
 
+For QPY v18, QBalance preserves elements from resized parameter vectors that share a root identity, including different sizes attached to separate uses of the same element. Plain Qiskit readers see standalone parameters with the original UUIDs. One parameter continues to bind every visible use of the same element. QBalance restores the vector size at each use.
+
 When saving with the Rust QPY writer, QBalance records labels in the circuit metadata for CX, CY, CZ, CH, CS, CSdg, CSX, CSwap, CCX, CCZ, C3X, and C3SX when at least one control is open. It records C4X labels for every control state. QBalance loaders restore the gate type, label, and control state, including inside control-flow blocks and custom definitions. Plain Qiskit readers use the original control states and leave the recorded labels in metadata. QBalance can also recover native labels on these gates in supported QPY v13 through v18 artifacts.
 
 In historical QPY v13 artifacts, QBalance restores legacy `c_if` conditions as `IfElseOp` instructions for these controlled gates, CRX, CRY, CRZ, CPhase, CU, CU1, CU3, MCPhase, MCU1, and standard one-qubit unitary gates such as X, H, RZ, and U. The gate inside the branch retains its original parameters, control state, qubit order, and any label. The condition uses the original classical bit or register and comparison value. QBalance also restores the saved control masks of MCPhase, MCU1, and MCX when loading QPY v13 through v17 with the Python reader.
@@ -71,6 +73,10 @@ For QPY versions 14 through 16, QBalance stores sparse observable Pauli evolutio
 
 Lie–Trotter evolution retains the setting that allows reordering Hamiltonian terms. Where Qiskit supports the operator in native QPY, plain Qiskit readers also restore this setting.
 
+QBalance preserves the `MatrixExponential` strategy on Pauli evolution gates. Where Qiskit lacks direct `SparseObservable` matrix conversion, the QBalance loader keeps the original observable and converts it only when synthesizing the gate. Plain Qiskit readers also restore the strategy when the gate can use native QPY.
+
+Pauli evolution gates retain their assigned decompositions. Plain Qiskit readers see an instruction implementing the saved decomposition. QBalance also restores the evolution gate and its synthesis settings.
+
 QBalance saves QDrift evolution with its synthesis settings and current random generator state. It preserves any already-synthesized definition and shared random sequences across circuits in the same QPY file. Use the QBalance loader to reconstruct these gates.
 
 Bit-flip and phase oracle gates retain their Boolean expression and variable order. QBalance reconstructs the oracle without synthesizing it during export.
@@ -82,6 +88,12 @@ Up-to-diagonal multi-controlled gates retain their matrix and their control and 
 QBalance preserves labels on initialization, forward state preparation, quantum Fourier transform, diagonal, and uniformly controlled Pauli rotation gates. These gates keep their native QPY representation.
 
 Renamed standard gates and supported library instructions use their native names in the QPY instruction stream. QBalance restores the authored names, including names on open controlled gates.
+
+QBalance restores labels from base gates when a native controlled gate's QPY record omits them.
+
+Annotated controls with masks wider than 32 bits are stored as equivalent consecutive controls. QBalance loaders restore the original modifier list.
+
+Annotated integer powers with magnitude at least `2**53` require the QBalance loader. It restores the exact exponent and parameter bindings. Plain Qiskit readers see an opaque instruction and cannot execute it.
 
 Plain Qiskit QPY readers see concrete non-tick delays as native duration expressions. Use the qbalance reader for unbound delays, or bind their parameters before exporting for use with plain Qiskit. Older artifacts whose writer discarded units need to be regenerated from the original circuits to recover those units.
 

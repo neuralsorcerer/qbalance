@@ -18,14 +18,16 @@ from qiskit.circuit import (
     InverseModifier,
     Parameter,
     ParameterVector,
+    PowerModifier,
 )
-from qiskit.circuit.library import RXGate
+from qiskit.circuit.library import RXGate, RYGate
 from qiskit.circuit.parametervector import ParameterVectorElement
 from qiskit.transpiler import PassManager
 from qiskit.transpiler.passes import UnrollForLoops
 
 from qbalance._qpy import _uses_rust_qpy, dump_qpy, load_qpy
 from qbalance._qpy_loop_parameters import encode_loop_parameter, restore_loop_parameter
+from qbalance.cache import fingerprint_circuit
 from qbalance.dataset import save_dataset
 
 
@@ -66,6 +68,45 @@ def test_qpy_preserves_used_and_unused_vector_loop_parameters(use_index):
     assert set(loaded.parameters) == set(circuit.parameters)
     assert list(body.parameters) == ([index] if use_index else [])
     assert circuit.data[0].operation.params[1] == index
+
+
+@pytest.mark.parametrize("exponent", [0.5, (1 << 53) + 1])
+def test_qpy_fingerprint_preserves_retained_annotated_loop(exponent):
+    vector = ParameterVector("index", 4)
+    index = vector[3]
+    vector.resize(1)
+
+    def program(stop=3, gate=RXGate, body_name="calibrated-body"):
+        body = QuantumCircuit(1, name=body_name)
+        base = gate(index, label="rotation")
+        body.append(AnnotatedOperation(base, PowerModifier(exponent)), [0])
+        circuit = QuantumCircuit(1, name="loop-program")
+        circuit.append(ForLoopOp(range(stop), index, body), [0])
+        return circuit
+
+    source = program()
+    restored = _round_trip(source)
+    loop = restored.data[0].operation
+    body = _assert_loop(loop, index, None)
+    annotation = body.data[0].operation
+    assert annotation.modifiers == [PowerModifier(exponent)]
+    assert annotation.base_op.params == [index]
+    assert annotation.base_op.label == "rotation"
+    assert body.assign_parameters({index: 0.32}).data[0].operation.base_op.params == [
+        0.32
+    ]
+
+    expected = fingerprint_circuit(source)
+    assert fingerprint_circuit(restored) == expected
+    assert fingerprint_circuit(_round_trip(restored)) == expected
+    assert fingerprint_circuit(program(stop=4)) != expected
+    assert fingerprint_circuit(program(gate=RYGate)) != expected
+    if not _uses_rust_qpy(qpy):
+        assert body.name == "calibrated-body"
+        assert (
+            fingerprint_circuit(program(body_name="calibrated-body-120-121"))
+            != expected
+        )
 
 
 @pytest.mark.skipif(not _uses_rust_qpy(qpy), reason="requires lexical loop binders")

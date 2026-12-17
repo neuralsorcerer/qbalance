@@ -16,6 +16,7 @@ from qiskit.circuit.library import (
     RYYGate,
     RZZGate,
     SwapGate,
+    XXMinusYYGate,
     iSwapGate,
 )
 from qiskit.converters import circuit_to_dag, dag_to_circuit
@@ -36,7 +37,20 @@ _SYMMETRIC_GATES = {
     "ryy": RYYGate,
     "rzz": RZZGate,
     "swap": SwapGate,
+    # Exchanging operands leaves the |00> and |11> states unchanged.
+    "xx_minus_yy": XXMinusYYGate,
 }
+
+
+def is_symmetric_target_registration(name: str, operation: Any) -> bool:
+    """Whether a registration can implement either logical operand order."""
+    gate_class = _SYMMETRIC_GATES.get(getattr(operation, "name", ""))
+    return (
+        gate_class is not None
+        and getattr(operation, "base_class", None) is gate_class
+        and getattr(operation, "ctrl_state", 1) == 1
+        and target_alias_name_is_safe(name, operation)
+    )
 
 
 class _OrientNativeSymmetricGates(TransformationPass):
@@ -130,15 +144,11 @@ def native_symmetric_orientation_pass(
     if not isinstance(target, Target):
         return None
     aliases = {}
-    for intrinsic, gate_class in _SYMMETRIC_GATES.items():
+    for intrinsic in _SYMMETRIC_GATES:
         registrations = {}
         for name in names.get(intrinsic, ()):
             operation = target.operation_from_name(name)
-            if (
-                getattr(operation, "base_class", None) is gate_class
-                and getattr(operation, "ctrl_state", 1) == 1
-                and target_alias_name_is_safe(name, operation)
-            ):
+            if is_symmetric_target_registration(name, operation):
                 registrations[name] = target[name]
         if any(
             None not in instructions

@@ -346,10 +346,7 @@ def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
     from qiskit.transpiler.passes import Unroll3qOrMore
 
     def has_measurement(block: Any) -> bool:
-        return any(
-            isinstance(entry.operation, Measure)
-            for entry in block.get_instructions("measure")
-        )
+        return any(isinstance(entry.operation, Measure) for entry in block.data)
 
     circuit, _ = _expose_defined_operations(circuit, has_measurement)
     active = [
@@ -1254,8 +1251,10 @@ def _cut_sampler_input(circuit: Any, shots: int) -> Any:
     return SamplerPub(circuit, shots=shots, validate=False)
 
 
-def _reconstruction_readouts(circuit: Any) -> dict[str, tuple[bool, ...]]:
-    """Identify which slots of each reconstruction register receive a measurement."""
+def _reconstruction_readouts(circuit: Any) -> dict[str, tuple[tuple[bool, bool], ...]]:
+    """Identify reconstruction measurements and classical QPD flags."""
+    from qbalance._readout_provenance import _possible_classical_one_bits
+
     registers = [
         register
         for register in circuit.cregs
@@ -1264,8 +1263,15 @@ def _reconstruction_readouts(circuit: Any) -> dict[str, tuple[bool, ...]]:
     if not registers:
         return {}
     measured = set(measured_clbits(circuit) or ())
+    classical_ones = _possible_classical_one_bits(circuit)
     return {
-        register.name: tuple(bit_index(circuit, bit) in measured for bit in register)
+        register.name: tuple(
+            (
+                bit_index(circuit, bit) in measured,
+                register.name == "qpd_measurements" and bit in classical_ones,
+            )
+            for bit in register
+        )
         for register in registers
     }
 

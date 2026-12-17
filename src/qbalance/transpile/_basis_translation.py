@@ -24,6 +24,7 @@ from qiskit.transpiler.preset_passmanagers import generate_translation_passmanag
 from qbalance.transpile._synthesis_switch import _basis_with_switch_labels
 from qbalance.transpile._target_aliases import CheckTargetAliasBasis
 from qbalance.transpile._target_operations import (
+    _unsupported_target_gate_error,
     add_sx_equivalences,
     sx_alias_names,
     target_alias_name_is_safe,
@@ -446,6 +447,76 @@ def preserve_hamiltonian_basis(preset: Any) -> None:
             task.run = _check_hamiltonian_basis(task)
         elif isinstance(task, BaseController):
             tasks.extend(getattr(task, "tasks", ()))
+
+
+class _CheckedHamiltonian(Gate):
+    def __init__(self, name: str, original: HamiltonianGate):
+        super().__init__(name, original.num_qubits, [])
+        self.original = original
+
+
+def _wrap_angles_with_hamiltonian(task: Any) -> Callable[[DAGCircuit], DAGCircuit]:
+    run: Callable[[DAGCircuit], DAGCircuit] = task.run
+    target = task.target
+    if not target.gate_has_angle_bounds("hamiltonian") or not isinstance(
+        target.operation_from_name("hamiltonian"), HamiltonianGate
+    ):
+        return run
+
+    marker_name = "qbalance_checked_hamiltonian"
+    while marker_name in target.operation_names:
+        marker_name += "_"
+
+    def fragment(operation: Gate) -> DAGCircuit:
+        circuit = QuantumCircuit(operation.num_qubits)
+        circuit.append(operation, circuit.qubits)
+        return circuit_to_dag(circuit)
+
+    def protect(operation: Any, qubits: tuple[int, ...], _: bool) -> DAGCircuit | None:
+        if operation.name != "hamiltonian" or not isinstance(
+            operation, HamiltonianGate
+        ):
+            return None
+        if not _gate_registration_supported(target, operation.name, operation, qubits):
+            raise _unsupported_target_gate_error(operation.name, qubits)
+        return fragment(_CheckedHamiltonian(marker_name, operation))
+
+    def restore(operation: Any, _qubits: tuple[int, ...], _: bool) -> DAGCircuit | None:
+        if type(operation) is _CheckedHamiltonian:
+            return fragment(operation.original)
+        return None
+
+    @wraps(run)
+    def wrap(dag: DAGCircuit) -> DAGCircuit:
+        if not dag.count_ops(recurse=True).get("hamiltonian"):
+            return run(dag)
+        # The stock pass only accepts scalars. Validate the evolution time and
+        # leave these gates in place while it wraps the other operations.
+        prepared = copy(dag)
+        physical = tuple(range(dag.num_qubits()))
+        if not _rewrite_pulses(prepared, physical, protect):
+            return run(dag)
+        wrapped = run(prepared)
+        _rewrite_pulses(wrapped, physical, restore)
+        return wrapped
+
+    return wrap
+
+
+def preserve_bounded_hamiltonian_wraps(preset: Any, target: Any) -> None:
+    """Validate bounded matrix-valued gates before stock angle wrapping."""
+    has_bounds = getattr(target, "gate_has_angle_bounds", None)
+    if not callable(has_bounds) or not has_bounds("hamiltonian"):
+        return
+    from qiskit.transpiler.passes import WrapAngles
+
+    tasks = [preset.to_flow_controller()]
+    while tasks:
+        task = tasks.pop()
+        if isinstance(task, BaseController):
+            tasks.extend(getattr(task, "tasks", ()))
+        elif type(task) is WrapAngles and "run" not in vars(task):
+            task.run = _wrap_angles_with_hamiltonian(task)
 
 
 def preserve_sparse_bounded_u_basis(preset: Any) -> None:

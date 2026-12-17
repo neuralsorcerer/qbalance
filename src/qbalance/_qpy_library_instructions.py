@@ -147,9 +147,27 @@ def _native_library_label_types() -> dict[str, type[Any]]:
     }
 
 
+def _native_controlled_base(operation: Any) -> Any:
+    from qiskit.circuit import ControlledGate, library
+
+    if not isinstance(operation, ControlledGate):
+        return None
+    kind = operation.base_class
+    if kind is not ControlledGate and getattr(library, kind.__name__, None) is kind:
+        return operation.base_gate
+    return None
+
+
 def library_label_record(operation: Any) -> dict[str, str | None] | None:
     kind = type(operation)
     if kind is not _native_library_label_types().get(kind.__name__):
+        base = _native_controlled_base(operation)
+        if base is not None and base.label is not None and kind is operation.base_class:
+            return {
+                "class": kind.__name__,
+                "base_class": base.base_class.__name__,
+                "base_label": base.label,
+            }
         return None
     label = operation.label
     if label is None and kind.__name__ != "StatePreparation":
@@ -158,6 +176,24 @@ def library_label_record(operation: Any) -> dict[str, str | None] | None:
 
 
 def restore_library_label(operation: Any, record: Any) -> Any:
+    message = "QBalance QPY label does not match its library instruction"
+    if isinstance(record, dict) and "base_label" in record:
+        base = _native_controlled_base(operation)
+        label = record["base_label"]
+        if (
+            base is None
+            or record.get("class") != operation.base_class.__name__
+            or record.get("base_class") != base.base_class.__name__
+            or not isinstance(label, str)
+        ):
+            raise ValueError(message)
+        if base.label == label:
+            return operation
+        restored = operation.to_mutable()
+        restored.base_gate = base.to_mutable()
+        restored.base_gate.label = label
+        return restored
+
     kind = type(operation)
     if (
         not isinstance(record, dict)
@@ -166,7 +202,7 @@ def restore_library_label(operation: Any, record: Any) -> Any:
         or "label" not in record
         or (record["label"] is not None and not isinstance(record["label"], str))
     ):
-        raise ValueError("QBalance QPY label does not match its library instruction")
+        raise ValueError(message)
     if operation.label == record["label"]:
         return operation
     restored = operation.to_mutable()

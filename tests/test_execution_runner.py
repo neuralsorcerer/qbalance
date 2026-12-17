@@ -712,6 +712,28 @@ def test_run_counts_rejects_circuit_with_only_unreachable_measurements(jump):
         runner.run_counts(NoSubmissionBackend(), circuit, shots=8)
 
 
+@pytest.mark.parametrize(("jump", "expected"), [("break", "1"), ("continue", "0")])
+def test_aer_skips_unreachable_operations_after_a_renamed_loop_jump(jump, expected):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BreakLoopOp, ContinueLoopOp, Gate
+
+    operation = BreakLoopOp(1, 0) if jump == "break" else ContinueLoopOp(1, 0)
+    operation.name = "renamed_jump"
+    body = QuantumCircuit(1)
+    body.x(0)
+    body.append(operation, [0])
+    body.append(Gate("unreachable_gate", 1, []), [0])
+    circuit = QuantumCircuit(1, 1)
+    circuit.for_loop(range(2), None, body, [0], [])
+    circuit.measure(0, 0)
+
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=8, seed_simulator=3
+    ) == {expected: 8}
+    assert circuit.data[0].operation.blocks[0].data[1].operation.name == "renamed_jump"
+
+
 def test_run_counts_recovers_loose_classical_slots():
     from qiskit import QuantumCircuit
     from qiskit.circuit import Clbit
@@ -981,6 +1003,120 @@ def test_aer_allows_ordinary_classical_stores_and_write_only_standalone_uint():
     assert runner.run_counts(aer.AerSimulator(), circuit, shots=4) == {"00": 4}
 
 
+@pytest.mark.parametrize("conditional", [False, True])
+def test_aer_wide_literal_store_preserves_all_register_bits(conditional):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+
+    register = ClassicalRegister(66, "wide")
+    output = ClassicalRegister(1, "out")
+    circuit = QuantumCircuit(QuantumRegister(2), register, output)
+    value = (1 << 64) + 5
+    circuit.x(0)
+    circuit.measure(0, register[65])
+    if conditional:
+        with circuit.if_test((register[65], 1)):
+            circuit.store(register, value)
+    else:
+        circuit.store(register, value)
+    with circuit.if_test((register[64], 1)):
+        circuit.x(1)
+    circuit.measure(1, output[0])
+    original = circuit.copy()
+
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
+    ) == {f"1 {value:066b}": 4}
+    assert circuit == original
+
+
+@pytest.mark.parametrize(
+    ("control", "comparison", "literal", "expected"),
+    [
+        ("if", "equal", 2, 0),
+        ("if", "unequal", 2, 1),
+        ("if", "equal", (1 << 64) + 2, 1),
+        ("while", "equal", (1 << 64) + 2, 1),
+        ("store", "equal", (1 << 64) + 2, 1),
+        ("store", "unequal", (1 << 64) + 2, 0),
+    ],
+)
+def test_aer_compares_wide_unsigned_registers_exactly(
+    control, comparison, literal, expected
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr, types
+
+    register = ClassicalRegister(65, "wide")
+    output = ClassicalRegister(1, "out")
+    circuit = QuantumCircuit(QuantumRegister(2), register, output)
+    circuit.x(0)
+    circuit.measure(0, register[1])
+    circuit.measure(0, register[64])
+    if comparison == "equal":
+        predicate = expr.equal(register, literal)
+    else:
+        predicate = expr.not_equal(expr.Value(literal, types.Uint(65)), register)
+    if control == "store":
+        circuit.store(output[0], predicate)
+    elif control == "if":
+        with circuit.if_test(predicate):
+            circuit.x(1)
+        circuit.measure(1, output[0])
+    else:
+        with circuit.while_loop(predicate):
+            circuit.x(1)
+            circuit.break_loop()
+        circuit.measure(1, output[0])
+    original = circuit.copy()
+
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
+    ) == {f"{expected} {(1 << 64) + 2:065b}": 4}
+    assert circuit == original
+
+
+@pytest.mark.parametrize(
+    ("comparison", "literal", "literal_first", "expected"),
+    [
+        ("less", 3, False, 0),
+        ("less_equal", (1 << 64) + 2, False, 1),
+        ("greater", 2, False, 1),
+        ("greater_equal", 2, False, 1),
+        ("less", (1 << 64) + 3, True, 0),
+        ("greater", (1 << 64) + 3, True, 1),
+        ("less_equal", (1 << 65) - 1, False, 1),
+        ("greater", (1 << 65) - 1, False, 0),
+    ],
+)
+def test_aer_wide_unsigned_register_order_uses_the_high_bits(
+    comparison, literal, literal_first, expected
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr, types
+
+    register = ClassicalRegister(65, "wide")
+    output = ClassicalRegister(1, "out")
+    circuit = QuantumCircuit(QuantumRegister(2), register, output)
+    circuit.x(0)
+    circuit.measure(0, register[1])
+    circuit.measure(0, register[64])
+    constant = expr.Value(literal, types.Uint(65))
+    operands = (constant, register) if literal_first else (register, constant)
+    predicate = getattr(expr, comparison)(*operands)
+    with circuit.if_test(predicate):
+        circuit.x(1)
+    circuit.measure(1, output[0])
+    original = circuit.copy()
+
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
+    ) == {f"{expected} {(1 << 64) + 2:065b}": 4}
+    assert circuit == original
+
+
 @pytest.mark.parametrize("operand", ["store-target", "store-value", "condition"])
 def test_affected_aer_rejects_remapped_classical_block_operands(monkeypatch, operand):
     aer = pytest.importorskip("qiskit_aer")
@@ -1170,6 +1306,40 @@ def test_aer_computed_uint_switch_with_selector_bits_outside_case_wires():
     assert runner.run_counts(
         aer.AerSimulator(max_parallel_threads=1), circuit, shots=8, seed_simulator=0
     ) == {"01": 8}
+
+
+@pytest.mark.parametrize("wide_case", [False, True])
+@pytest.mark.parametrize("high_bit", [False, True])
+def test_aer_switch_on_a_typed_wide_register_dispatches_exactly(wide_case, high_bit):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr
+
+    selector = ClassicalRegister(65, "wide")
+    output = ClassicalRegister(2, "out")
+    circuit = QuantumCircuit(QuantumRegister(3), selector, output)
+    circuit.x(0)
+    circuit.measure(0, selector[0])
+    if high_bit:
+        circuit.measure(0, selector[64])
+    wide_label = (1 << 64) + 1
+    with circuit.switch(expr.lift(selector), label="wide_selector") as case:
+        with case(1):
+            circuit.x(1)
+        if wide_case:
+            with case(wide_label):
+                circuit.x(2)
+        with case(case.DEFAULT):
+            circuit.x([1, 2])
+    circuit.measure([1, 2], output)
+    original = circuit.copy()
+
+    expected = ("10" if wide_case else "11") if high_bit else "01"
+    register_value = wide_label if high_bit else 1
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=8, seed_simulator=0
+    ) == {f"{expected} {register_value:065b}": 8}
+    assert circuit == original
 
 
 @pytest.mark.parametrize("declared", ["unused", "write-only"])

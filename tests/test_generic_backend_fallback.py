@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -12,7 +13,10 @@ from qiskit import QuantumCircuit
 from qiskit.providers.fake_provider import GenericBackendV2
 from qiskit.utils import optionals
 
+from qbalance._warnings import warning_filter_lock
+from qbalance.backends.aer import _aer_from_backend
 from qbalance.execution import run_counts
+from qbalance.execution.runner import _submit_backend_job
 
 
 def test_generic_backend_runs_without_aer_when_warnings_are_errors():
@@ -26,6 +30,33 @@ def test_generic_backend_runs_without_aer_when_warnings_are_errors():
         counts = run_counts(backend, circuit, shots=8, seed_simulator=7)
 
     assert counts == {"10": 8}
+
+
+@pytest.mark.parametrize("conversion", [False, True])
+def test_backend_warning_filters_hold_a_shared_reentrant_guard(conversion):
+    def lock_available():
+        acquired = warning_filter_lock.acquire(blocking=False)
+        if acquired:
+            warning_filter_lock.release()
+        return acquired
+
+    def check(*args, **kwargs):
+        assert lock_available()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            assert not executor.submit(lock_available).result(timeout=10)
+        return "ran"
+
+    if conversion:
+
+        class Simulator:
+            from_backend = staticmethod(check)
+
+        assert _aer_from_backend(None, Simulator) == "ran"
+    else:
+        check.__module__ = GenericBackendV2.__module__
+        with optionals.HAS_AER.disable_locally():
+            assert _submit_backend_job(check, None, {}) == "ran"
+    assert lock_available()
 
 
 def test_generic_backend_runs_cutting_without_aer_when_warnings_are_errors():

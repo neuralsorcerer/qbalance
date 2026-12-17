@@ -23,7 +23,17 @@ from qiskit.circuit import (
 )
 from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
 from qiskit.circuit.exceptions import CircuitError
-from qiskit.circuit.library import CXGate, HamiltonianGate, SXGate, UnitaryGate, XGate
+from qiskit.circuit.library import (
+    CXGate,
+    DiagonalGate,
+    HamiltonianGate,
+    SXGate,
+    UCRXGate,
+    UCRYGate,
+    UCRZGate,
+    UnitaryGate,
+    XGate,
+)
 from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
 from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.transpiler import TransformationPass
@@ -98,6 +108,28 @@ def target_operation_matches(operation: Any, registered: Any) -> bool:
         )
         return _same_parameter(matrix, expected_matrix) and (
             flexible_time or _same_parameter(time, expected_time)
+        )
+    if registered_class in (DiagonalGate, UCRXGate, UCRYGate, UCRZGate):
+        if (
+            operation.num_qubits != registered.num_qubits
+            or getattr(operation, "rot_axes", None)
+            != getattr(registered, "rot_axes", None)
+            or len(operation.params) != len(registered.params)
+            or not all(
+                _same_parameter(actual, expected)
+                for actual, expected in zip(
+                    operation.params, registered.params, strict=True
+                )
+            )
+        ):
+            return False
+        if operation._definition is registered._definition:
+            return True
+        # Uniform rotations wrap their elementary decomposition in a
+        # circuit-named instruction. Compare the bodies through those names.
+        return bool(
+            operation.definition.decompose(reps=2)
+            == registered.definition.decompose(reps=2)
         )
     if isinstance(registered, ControlledGate) and (
         not isinstance(operation, ControlledGate)

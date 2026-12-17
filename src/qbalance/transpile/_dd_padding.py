@@ -6,7 +6,7 @@
 
 from collections.abc import Callable, Sequence
 from functools import wraps
-from math import ulp
+from math import ceil, isclose, isfinite, ulp
 from typing import Any
 
 from qiskit.circuit import (
@@ -85,6 +85,12 @@ def suppression_durations(
     selected: InstructionDurations, default: InstructionDurations
 ) -> InstructionDurations:
     """Use preset timings first, with Target timings for newly inserted gates."""
+    if (
+        type(selected) is not InstructionDurations
+        or type(default) is not InstructionDurations
+    ):
+        # Stored rows cannot reproduce a provider's custom duration lookup.
+        return selected
     merged = InstructionDurations(dt=selected.dt)
     # A global entry from the selected table must also take precedence over
     # more specific entries supplied only by the fallback table.
@@ -121,12 +127,25 @@ def pad_with_durations(padding: Any, durations: InstructionDurations) -> None:
     padding.get_duration = get_duration
 
 
-def _alignment(operation: Any, pulse: int, acquisition: int) -> int:
+def _alignment(operation: Any, pulse: int, acquisition: int) -> int | None:
     if isinstance(operation, (Measure, Reset)):
         return acquisition
     if isinstance(operation, Gate):
         return pulse
-    return 1
+    return None
+
+
+def _align_seconds(
+    start: int | float, alignment: int | None, dt: float | None, tolerance: float
+) -> int | float:
+    if alignment is None or dt is None or not isfinite(dt) or dt <= 0:
+        return start
+    spacing = alignment * dt
+    position = start / spacing
+    nearest = round(position) * spacing
+    if abs(start - nearest) <= max(tolerance, 4 * ulp(start)):
+        return start
+    return ceil(position) * spacing
 
 
 def _operation_duration(
@@ -168,6 +187,7 @@ def schedule_requires_repair(
         return False
 
     in_ticks = unit == "dt"
+    dt = getattr(target, "dt", None)
     # ALAP obtains absolute starts by subtracting from the schedule length.
     # Allow roundoff at that scale when the scheduler uses floating-point seconds.
     tolerance: int | float = 0
@@ -181,7 +201,10 @@ def schedule_requires_repair(
         if not entry.qubits and not entry.clbits:
             continue
         operation = entry.operation
-        if in_ticks and start % _alignment(operation, pulse, acquisition):
+        alignment = _alignment(operation, pulse, acquisition)
+        if in_ticks and start % (alignment or 1):
+            return True
+        if not in_ticks and _align_seconds(start, alignment, dt, tolerance) != start:
             return True
         earliest = _earliest_start(
             operation, entry.qubits, entry.clbits, available, clbit_write_latency
@@ -216,12 +239,15 @@ class RepairScheduledOverlaps(AnalysisPass):
         self._durations = target.durations() if durations is None else durations
         self._pulse_alignment = target.pulse_alignment
         self._acquire_alignment = target.acquire_alignment
+        self._dt = getattr(target, "dt", None)
 
     def run(self, dag: Any) -> None:
-        if self.property_set["time_unit"] != "dt":
+        unit = self.property_set["time_unit"]
+        if unit not in {"dt", "s"} or (unit == "s" and self._dt is None):
             return
 
         starts = self.property_set["node_start_time"]
+        tolerance = 4 * ulp(max(starts.values(), default=0)) if unit == "s" else 0
         clbit_latency = self.property_set.get("clbit_write_latency", 0)
         available: dict[Any, int | float] = {}
         for node in dag.topological_op_nodes():
@@ -233,13 +259,40 @@ class RepairScheduledOverlaps(AnalysisPass):
             alignment = _alignment(
                 operation, self._pulse_alignment, self._acquire_alignment
             )
-            start += -start % alignment
+            if unit == "dt":
+                start += -start % (alignment or 1)
+            else:
+                start = _align_seconds(start, alignment, self._dt, tolerance)
             starts[node] = start
 
             qubits = [dag.find_bit(bit).index for bit in node.qargs]
-            end = start + _operation_duration(operation, qubits, self._durations)
+            end = start + _operation_duration(operation, qubits, self._durations, unit)
             for bit in node.qargs + node.cargs:
                 available[bit] = end
+
+
+class CheckDDDeviceClock(AnalysisPass):
+    """Check that changing a seconds-based schedule to device ticks is safe."""
+
+    def __init__(self, durations: InstructionDurations) -> None:
+        super().__init__()
+        self._durations = durations
+
+    def run(self, dag: DAGCircuit) -> None:
+        dt = self._durations.dt
+        for node in dag.op_nodes():
+            qubits = [dag.find_bit(bit).index for bit in node.qargs]
+            seconds = _operation_duration(node.op, qubits, self._durations, "s")
+            ticks = seconds / dt
+            if (
+                not isfinite(ticks)
+                or ticks < 0
+                or not isclose(seconds, round(ticks) * dt, rel_tol=0, abs_tol=1e-15)
+            ):
+                raise TranspilerError(
+                    f"DD cannot time {node.op.name!r} in whole device ticks."
+                )
+        self.property_set[SCHEDULING_DURATIONS] = self._durations
 
 
 class PadAlignedDynamicalDecoupling(PadDynamicalDecoupling):

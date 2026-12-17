@@ -85,6 +85,16 @@ def test_strategy_numeric_field_validation_applies_to_unchecked_copies():
         coerce_strategy_specs([invalid])
 
 
+@pytest.mark.parametrize("value", [Decimal("sNaN"), 1 - Fraction(1, 2**55)])
+def test_strategy_boolean_options_validate_exact_scalars(value):
+    with pytest.raises(ValueError, match="pauli_twirling must be a boolean"):
+        StrategySpec(pauli_twirling=np.array(value, dtype=object))
+
+    spec = StrategySpec(pauli_twirling=Fraction(1), measurement_twirling="no")
+    assert spec.pauli_twirling is True
+    assert spec.measurement_twirling is False
+
+
 @pytest.mark.parametrize(
     "factor",
     [1 + Fraction(1, 2**55), Decimal("1.0000000000000000001"), 2**53 + 3],

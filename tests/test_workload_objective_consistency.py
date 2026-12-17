@@ -31,6 +31,92 @@ def measured_workload(tmp_path):
     return workload.Workload.from_dataset(dataset).set_target("fake:generic:2")
 
 
+@pytest.mark.parametrize(
+    ("metric", "baseline", "candidate", "weight", "relative_change"),
+    [
+        ("depth", 2**53, 2**53 + 1, 1.0, 2.0**-53),
+        ("estimated_error", 0.25, 0.5, math.ulp(0.0), 1.0),
+    ],
+    ids=["large-depth", "subnormal-score"],
+)
+def test_bandit_observes_relative_change_before_rounding_objective_scores(
+    measured_workload, monkeypatch, metric, baseline, candidate, weight, relative_change
+):
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: SimpleNamespace())
+    candidate_spec = StrategySpec(optimization_level=0)
+
+    def compile_candidate(circuit, backend, spec, **options):
+        value = candidate if spec == candidate_spec else baseline
+        return [circuit], {metric: value}
+
+    observations = []
+
+    def observe(searcher, spec, score):
+        observations.append((spec, score))
+
+    monkeypatch.setattr(workload, "_compile_cached", compile_candidate)
+    monkeypatch.setattr(workload.BanditSearcher, "observe", observe)
+
+    result = measured_workload.adjust(
+        objective={metric: weight}, search="bandit", strategies=[candidate_spec]
+    )
+
+    assert result.baseline_metrics["trial"]["objective_score"] == (
+        result.selections["trial"].metrics["objective_score"]
+    )
+    assert observations == [(candidate_spec, relative_change)]
+
+
+@pytest.mark.parametrize("allow_regression", [False, True])
+def test_selected_flip_maps_are_independent_from_evaluation_evidence(
+    measured_workload, tmp_path, allow_regression
+):
+    candidate = StrategySpec(
+        optimization_level=0, measurement_twirling=True, num_twirls=4
+    )
+    result = measured_workload.adjust(
+        objective={"depth": 1},
+        strategies=[candidate],
+        allow_regression=allow_regression,
+        cache_root=tmp_path / "cache",
+    )
+    selected = result.selections["trial"]
+    if allow_regression:
+        assert selected.spec == candidate
+        evidence = result.evaluation_history["trial"][0].metrics
+    else:
+        assert selected.metrics["selected_by_regression_guard"] is True
+        evidence = result.baseline_metrics["trial"]
+
+    flip_map = evidence["measurement_flip_maps"][0]
+    expected = dict(flip_map)
+    selected.metrics["measurement_flip_maps"][0][0] = 1 - flip_map.get(0, 0)
+
+    assert flip_map == expected
+
+
+@pytest.mark.parametrize("archive", [False, True], ids=["directory", "zip"])
+def test_export_rejects_an_empty_backend_spec_without_replacing_output(
+    measured_workload, tmp_path, archive
+):
+    balanced = workload.BalancedWorkload(
+        measured_workload.dataset,
+        "fake:generic:2",
+        {"trial": Strategy(StrategySpec(), {"depth": 2})},
+    )
+    destination = tmp_path / ("output.zip" if archive else "output")
+    publish = balanced.to_download if archive else balanced.save
+    publish(destination)
+    results = destination if archive else destination / "results.json"
+    before = results.read_bytes()
+
+    balanced.backend_spec = ""
+    with pytest.raises(ValueError, match="non-empty backend_spec"):
+        publish(destination, overwrite=True)
+
+    assert results.read_bytes() == before
+
+
 @pytest.mark.parametrize("baseline_fails", [False, True])
 def test_failed_baseline_is_incomparable_in_objective_reports(
     measured_workload, tmp_path, monkeypatch, baseline_fails

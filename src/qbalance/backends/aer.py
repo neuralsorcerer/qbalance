@@ -6,13 +6,36 @@
 
 from __future__ import annotations
 
+import re
+import warnings
 from typing import Any
 
+from qbalance._warnings import warning_filter_lock
+from qbalance.backends import resolver as backend_resolver
 from qbalance.backends.resolver import resolve_backend
 from qbalance.errors import OptionalDependencyError, QBalanceError
 from qbalance.logging import get_logger
 
 log = get_logger(__name__)
+_IBM_MAX_CIRCUITS_WARNING = (
+    "max_circuits is deprecated as of qiskit-ibm-runtime 0.37.0 and will be "
+    "removed no sooner than 3 months after the release date. Please see our "
+    "documentation on job limits https://docs.quantum.ibm.com/guides/job-limits#job-limits."
+)
+
+
+def _aer_from_backend(backend: Any, simulator_cls: Any) -> Any:
+    """Copy a backend into Aer without its obsolete IBM job-limit warning."""
+    # Older Runtime snapshots warn when Aer reads max_circuits to make a
+    # simulator configuration. Keep the original factory and calibration.
+    with warning_filter_lock, warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=rf"(?-i:{re.escape(_IBM_MAX_CIRCUITS_WARNING)})\Z",
+            category=DeprecationWarning,
+            module=r"qiskit_aer\.backends\.aer_simulator\Z",
+        )
+        return simulator_cls.from_backend(backend)
 
 
 def resolve(spec: str) -> Any:
@@ -64,8 +87,19 @@ def resolve(spec: str) -> Any:
 
     nested = ":".join(parts[2:])
     backend = resolve_backend(nested)
+    plugins = backend_resolver._PLUGINS
+    if (
+        parts[2] == "aer"
+        and plugins is not None
+        and plugins.get("aer") is resolve
+        and type(backend) is AerSimulator
+        and backend.coupling_map is None
+    ):
+        # The built-in resolver just created this simulator. Reuse it when
+        # there is no coupling map for AerSimulator.from_backend to copy.
+        return backend
     try:
-        return AerSimulator.from_backend(backend)
+        return _aer_from_backend(backend, AerSimulator)
     except Exception as e:
         raise QBalanceError(
             f"Could not build an Aer simulator from {nested!r}: {e}"

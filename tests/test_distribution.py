@@ -455,6 +455,42 @@ def test_unweighted_distances_preserve_the_order_of_nearby_cdf_gaps(distance, po
     assert measured == pytest.approx(expected, rel=2e-16, abs=0.0)
 
 
+@pytest.mark.parametrize("shared_sample", [None, "before", "inside"])
+@pytest.mark.parametrize(
+    ("distance", "power", "samples"),
+    [
+        (emd_1d, 1, ((2.583485294133233, 25, 39), (4.9682409502562175, 8, 24))),
+        (cvm_1d, 2, ((1.7305115292480187, 14, 37), (0.672117711840703, 17, 28))),
+    ],
+)
+def test_unweighted_distance_rounds_a_constant_gap_once(
+    shared_sample, distance, power, samples
+):
+    expected = []
+    actual = []
+    for width, lower_count, total in samples:
+        first = np.repeat([0.0, width], [lower_count, total - lower_count])
+        second = np.full(total, width)
+        if shared_sample is not None:
+            common = np.full(total, width / 2 if shared_sample == "inside" else -1.0)
+            first = np.concatenate((common, first))
+            second = np.concatenate((common, second))
+        gap = Fraction(lower_count, first.size)
+        expected.append(float(Fraction(width) * gap**power))
+        with np.errstate(all="raise"):
+            actual.append(distance(first, second))
+
+    assert expected[0] < expected[1]
+    assert actual == expected
+
+
+@pytest.mark.parametrize(("distance", "expected"), [(emd_1d, 1.0), (cvm_1d, 0.5)])
+def test_unweighted_distance_excludes_the_zero_gap_between_equal_height_intervals(
+    distance, expected
+):
+    assert distance([0.0, 2.0], [1.0, 3.0]) == expected
+
+
 def test_weighted_distances_align_subnormal_intervals_between_extreme_endpoints():
     maximum = float(np.finfo(float).max)
     step = 16 * float(np.finfo(float).smallest_subnormal)

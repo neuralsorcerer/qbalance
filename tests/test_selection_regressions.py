@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from qiskit import QuantumCircuit
-from qiskit.circuit import Gate
+from qiskit.circuit import Barrier, Delay, Gate
 from qiskit.circuit.classical import expr
 
 from qbalance.diagnostics.distribution import cvm_1d, emd_1d, ks_1d, weighted_cdf
@@ -132,6 +132,18 @@ def test_custom_gate_named_like_a_scheduling_directive_retains_its_cost(name):
     assert not is_terminal_measurement(list(map(instruction_parts, circuit.data)), 0)
 
 
+@pytest.mark.parametrize("directive", [Barrier(1), Delay(4)])
+def test_renamed_scheduling_directives_preserve_terminal_measurements(directive):
+    operation = directive.copy(name="backend_directive")
+    circuit = QuantumCircuit(1, 1)
+    circuit.measure(0, 0)
+    reference = circuit.copy()
+    circuit.append(operation, [0])
+
+    assert extract_circuit_metrics(circuit) == extract_circuit_metrics(reference)
+    assert is_terminal_measurement(list(map(instruction_parts, circuit.data)), 0)
+
+
 @pytest.mark.parametrize(
     "name", ["for_loop", "break_loop", "continue_loop", "switch_case"]
 )
@@ -181,6 +193,109 @@ def test_renamed_measurement_and_t_gates_keep_their_type_specific_counts():
     reference.tdg(0)
     reference.measure(0, 0)
     assert extract_circuit_metrics(circuit) == extract_circuit_metrics(reference)
+
+
+@pytest.mark.parametrize("variant", ["renamed", "name_collision"])
+def test_readout_layout_uses_measurement_type(variant):
+    from qiskit.circuit import Instruction, Measure
+
+    from qbalance.utils import (
+        measured_clbits,
+        measured_output_clbits,
+        measured_qubits_by_clbit,
+        measurement_mitigation_layout,
+    )
+
+    circuit = QuantumCircuit(3, 3)
+    if variant == "renamed":
+        measurement = Measure().to_mutable()
+        measurement.name = "backend_readout"
+        circuit.append(measurement, [2], [1])
+    else:
+        circuit.measure(2, 1)
+        circuit.append(Instruction("measure", 1, 1, []), [0], [2])
+
+    assert extract_circuit_metrics(circuit)["measures"] == 1
+    assert measured_output_clbits(circuit) == (1,)
+    assert measured_clbits(circuit) == [1]
+    assert measured_qubits_by_clbit(circuit) == [2]
+    assert measurement_mitigation_layout(circuit) == ([2], [1])
+
+
+@pytest.mark.parametrize("renamed", [False, True], ids=["custom-name", "renamed-store"])
+def test_readout_analysis_uses_store_type(renamed):
+    from qiskit.circuit import Store
+
+    from qbalance._readout_provenance import measurement_parity_slots
+    from qbalance.utils import measured_output_clbits, measurement_mitigation_layout
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.measure(0, 0)
+    if renamed:
+        operation = Store(expr.lift(circuit.clbits[0]), expr.lift(False))
+        operation.name = "backend_write"
+        circuit.append(operation)
+        with pytest.raises(ValueError, match="overwrite the last measurement"):
+            measurement_mitigation_layout(circuit)
+    else:
+        operation = Gate("custom_x", 1, [])
+        definition = QuantumCircuit(1)
+        definition.x(0)
+        operation.definition = definition
+        circuit.append(operation, [1])
+        operation.name = "store"
+        assert measurement_mitigation_layout(circuit) == ([0], [0])
+
+    slots = () if renamed else (0,)
+    assert measured_output_clbits(circuit) == slots
+    assert measurement_parity_slots(circuit) == (slots, ())
+    assert (
+        is_terminal_measurement(list(map(instruction_parts, circuit.data)), 0)
+        != renamed
+    )
+
+
+@pytest.mark.parametrize("name", ["break_loop", "continue_loop"])
+def test_readout_analysis_ignores_custom_loop_jump_names(name):
+    from qbalance.utils import measured_output_clbits
+
+    circuit = QuantumCircuit(2, 3)
+    circuit.measure(0, 0)
+    operation = Gate("custom_x", 1, [])
+    definition = QuantumCircuit(1)
+    definition.x(0)
+    operation.definition = definition
+    circuit.append(operation, [1])
+    operation.name = name
+    circuit.measure(1, 1)
+
+    assert measured_output_clbits(circuit) == (0, 1)
+
+
+@pytest.mark.parametrize("iterations", [1, 3], ids=["break", "continue"])
+def test_renamed_loop_jump_preserves_metrics_and_readouts(iterations):
+    from qiskit.circuit import BreakLoopOp, ContinueLoopOp
+
+    from qbalance._readout_provenance import measurement_parity_slots
+    from qbalance.utils import measured_output_clbits
+
+    body = QuantumCircuit(2, 2)
+    body.x(0)
+    body.measure(0, 0)
+    jump = BreakLoopOp(2, 2) if iterations == 1 else ContinueLoopOp(2, 2)
+    jump.name = "backend_jump"
+    body.append(jump, [0, 1], [0, 1])
+    body.x(1)
+    body.measure(1, 1)
+    circuit = QuantumCircuit(2, 2)
+    circuit.for_loop(range(3), None, body, [0, 1], [0, 1])
+
+    metrics = extract_circuit_metrics(circuit)
+    assert metrics["depth"] == metrics["size"] == 2 * iterations
+    assert metrics["measures"] == iterations
+    assert metrics["two_qubit_ops"] == 0
+    assert measured_output_clbits(circuit) == (0,)
+    assert measurement_parity_slots(circuit) == ((0,), ())
 
 
 @pytest.mark.parametrize("iterations", [3, 2**53 + 1])
@@ -298,6 +413,62 @@ def test_literal_branch_depth_preserves_the_selected_block_dependencies(branch):
     assert metrics == extract_circuit_metrics(expanded)
 
 
+def test_reused_literal_branch_has_fresh_local_variables():
+    body = QuantumCircuit(1)
+    local = body.add_var("scratch", True)
+    with body.if_test(local):
+        body.x(0)
+
+    circuit = QuantumCircuit(2)
+    circuit.if_test(expr.lift(True), body, [0], [])
+    circuit.if_test(expr.lift(True), body, [1], [])
+
+    metrics = extract_circuit_metrics(circuit)
+    assert metrics["depth"] == 1
+    assert metrics["size"] == 2
+
+
+@pytest.mark.parametrize("logical_op", ["and", "or"])
+def test_decisive_boolean_operand_removes_unreachable_metric_cost(logical_op):
+    circuit = QuantumCircuit(2, 1)
+    circuit.h(0)
+    circuit.measure(0, 0)
+    expanded = circuit.copy()
+    bit = circuit.clbits[0]
+
+    if logical_op == "and":
+        with circuit.while_loop(expr.logic_and(bit, False)):
+            circuit.cx(0, 1)
+    else:
+        with circuit.if_test(expr.logic_or(True, bit)) as otherwise:
+            circuit.x(1)
+        with otherwise:
+            circuit.cx(0, 1)
+        expanded.x(1)
+
+    assert extract_circuit_metrics(circuit) == extract_circuit_metrics(expanded)
+
+
+def test_box_depth_synchronizes_its_idle_qubits():
+    from qiskit.circuit.controlflow import BoxOp
+
+    circuit = QuantumCircuit(2)
+    for _ in range(3):
+        circuit.x(0)
+    expanded = circuit.copy()
+
+    body = QuantumCircuit(2)
+    body.h(1)
+    circuit.append(BoxOp(body), [0, 1])
+    expanded.barrier()
+    expanded.h(1)
+    expanded.barrier()
+    circuit.z(1)
+    expanded.z(1)
+
+    assert extract_circuit_metrics(circuit) == extract_circuit_metrics(expanded)
+
+
 @pytest.mark.parametrize(
     ("iterations", "nesting", "count_type"),
     [(3, 1, float), (2**53 + 1, 1, int), (10**18, 18, int)],
@@ -320,6 +491,33 @@ def test_static_loop_metrics_preserve_exact_counts(iterations, nesting, count_ty
     )
     assert type(metrics["depth"]) is type(metrics["two_qubit_ops"]) is count_type
     assert type(metrics["width"]) is float
+
+
+@pytest.mark.parametrize(
+    ("indices", "count"),
+    [
+        (range(-(2**63), 2**63 - 1), 2**64 - 1),
+        (range(2**63 - 1, -(2**63), -2), 2**63),
+    ],
+)
+def test_range_larger_than_platform_length_has_exact_metrics_and_readout(
+    indices, count
+):
+    from qbalance._readout_provenance import measurement_parity_slots
+
+    body = QuantumCircuit(2, 1)
+    body.cx(0, 1)
+    body.t(1)
+    body.measure(1, 0)
+    circuit = QuantumCircuit(2, 2)
+    circuit.for_loop(indices, None, body, [0, 1], [1])
+
+    metrics = extract_circuit_metrics(circuit)
+    assert metrics["depth"] == metrics["size"] == 3 * count
+    assert (
+        metrics["two_qubit_ops"] == metrics["measures"] == metrics["t_count"] == count
+    )
+    assert measurement_parity_slots(circuit) == ((1,), ())
 
 
 def test_finite_distances_can_span_more_than_float_max():

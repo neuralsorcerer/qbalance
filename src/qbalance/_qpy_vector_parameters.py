@@ -27,6 +27,46 @@ def is_retained_vector_parameter(parameter: Any) -> bool:
     )
 
 
+def conflicting_vector_roots(circuit: Any) -> tuple[set[int], set[int]]:
+    """Separate conflicting roots by whether any element has multiple descriptors."""
+    from qiskit.circuit import ControlFlowOp, ParameterExpression
+    from qiskit.circuit.parametervector import ParameterVectorElement
+
+    descriptors: dict[int, tuple[str, int]] = {}
+    element_descriptors: dict[UUID, tuple[str, int]] = {}
+    conflicts: set[int] = set()
+    ambiguous: set[int] = set()
+
+    def visit(value: Any) -> None:
+        if isinstance(value, (tuple, list)):
+            for item in value:
+                visit(item)
+        elif isinstance(value, ParameterExpression):
+            for parameter in value.parameters:
+                if not isinstance(parameter, ParameterVectorElement):
+                    continue
+                descriptor = (parameter.vector.name, len(parameter.vector))
+                root = parameter.uuid.int - parameter.index
+                if (
+                    element_descriptors.setdefault(parameter.uuid, descriptor)
+                    != descriptor
+                ):
+                    ambiguous.add(root)
+                if parameter.index >= descriptor[1]:
+                    # Retained elements already get their own standalone record.
+                    continue
+                if descriptors.setdefault(root, descriptor) != descriptor:
+                    conflicts.add(root)
+
+    visit(circuit.global_phase)
+    for entry in circuit.data:
+        operation = entry.operation
+        # Block bodies and circuit-valued arguments have separate vector tables.
+        if not isinstance(operation, ControlFlowOp):
+            visit(getattr(operation, "params", ()))
+    return conflicts - ambiguous, ambiguous
+
+
 def _replace_parameters(value: Any, mapping: dict[Any, Any]) -> Any:
     from qiskit.circuit import Parameter, ParameterExpression
 
@@ -43,9 +83,11 @@ def _replace_parameters(value: Any, mapping: dict[Any, Any]) -> Any:
 
 
 def _remap_tuple(
-    value: tuple[Any, ...], remap: Callable[[Any], Any]
+    value: tuple[Any, ...], path: str, remap: Callable[[Any, str], Any]
 ) -> tuple[Any, ...]:
-    rewritten = tuple(remap(item) for item in value)
+    rewritten = tuple(
+        remap(item, f"{path}.{index}") for index, item in enumerate(value)
+    )
     return (
         value
         if all(old is new for old, new in zip(value, rewritten, strict=True))
@@ -82,20 +124,26 @@ def remap_operation(operation: Any, remap: Callable[[Any], Any]) -> Any:
 
 def vector_parameter_encoder(
     loop_binders: frozenset[Any],
-) -> tuple[Callable[[Any], Any], dict[str, list[Any]]]:
+    split_roots: set[int],
+    scoped_roots: set[int],
+) -> tuple[
+    Callable[[Any, str], Any], dict[str, list[Any]], dict[str, dict[str, list[Any]]]
+]:
     from qiskit.circuit import Parameter, ParameterExpression
     from qiskit.circuit.parametervector import ParameterVectorElement
 
     mapping: dict[Any, Any] = {}
     records: dict[str, list[Any]] = {}
+    uses: dict[str, dict[str, list[Any]]] = {}
 
-    def remap(value: Any, *, honor_scope: bool = True) -> Any:
+    def remap(value: Any, path: str, *, honor_scope: bool = True) -> Any:
         if isinstance(value, tuple):
             # Qiskit stores tuples as literal arguments. A loop binding does
             # not rewrite vector elements stored inside them.
-            return _remap_tuple(value, partial(remap, honor_scope=False))
+            return _remap_tuple(value, path, partial(remap, honor_scope=False))
         if not isinstance(value, ParameterExpression):
             return value
+        local = {}
         for parameter in value.parameters:
             if (
                 not isinstance(parameter, ParameterVectorElement)
@@ -104,7 +152,17 @@ def vector_parameter_encoder(
             ):
                 continue
             vector = parameter.vector
-            if parameter.index >= len(vector):
+            root = parameter.uuid.int - parameter.index
+            if root in scoped_roots:
+                # Equal elements can have different vector lengths in separate
+                # arguments. Keep one wire identity and record each descriptor.
+                local[parameter] = Parameter(parameter.name, uuid=parameter.uuid)
+                uses.setdefault(path, {})[parameter.uuid.hex] = [
+                    vector.name,
+                    len(vector),
+                    parameter.index,
+                ]
+            elif parameter.index >= len(vector) or root in split_roots:
                 mapping[parameter] = Parameter(parameter.name, uuid=parameter.uuid)
                 records[parameter.uuid.hex] = [
                     vector.name,
@@ -118,20 +176,23 @@ def vector_parameter_encoder(
                 for parameter, replacement in mapping.items()
                 if parameter not in loop_binders
             }
+        if local:
+            applicable = {**applicable, **local}
         return _replace_parameters(value, applicable)
 
-    return remap, records
+    return remap, records, uses
 
 
 def vector_parameter_decoder(
-    records: Any, parameters: Any
-) -> tuple[Callable[[Any], Any], set[str]]:
+    records: Any, uses: Any, parameters: Any
+) -> tuple[Callable[[Any, str], Any], set[str], set[str]]:
     from qiskit.circuit import Parameter, ParameterExpression
     from qiskit.circuit.parametervector import ParameterVectorElement
 
-    if not isinstance(records, dict):
+    if not isinstance(records, dict) or not isinstance(uses, dict):
         raise ValueError(_INVALID)
     pending = set(records)
+    pending_uses = set(uses)
     mapping = {}
     vectors = {
         (
@@ -143,39 +204,56 @@ def vector_parameter_decoder(
         if isinstance(parameter, ParameterVectorElement)
     }
 
-    def remap(value: Any) -> Any:
+    def restore(parameter: Any, record: Any) -> Any:
+        if (
+            type(parameter) is not Parameter
+            or not isinstance(record, list)
+            or len(record) != 3
+            or not isinstance(record[0], str)
+            or type(record[1]) is not int
+            or type(record[2]) is not int
+            or record[1] < 0
+            or not 0 <= record[2] <= parameter.uuid.int
+        ):
+            raise ValueError(_INVALID)
+        name, size, index = record
+        root = parameter.uuid.int - index
+        vector_key = (name, size, root)
+        vector = vectors.get(vector_key)
+        if vector is None:
+            vector = vectors[vector_key] = parameter_vector(name, size, UUID(int=root))
+        replacement = (
+            vector[index]
+            if index < size
+            else vector_element(vector, index, parameter.uuid)
+        )
+        if replacement.name != parameter.name:
+            raise ValueError(_INVALID)
+        return replacement
+
+    def remap(value: Any, path: str) -> Any:
         if isinstance(value, tuple):
-            return _remap_tuple(value, remap)
+            return _remap_tuple(value, path, remap)
         if not isinstance(value, ParameterExpression):
             return value
+        local_records = uses.get(path, {})
+        if not isinstance(local_records, dict) or (path in uses and not local_records):
+            raise ValueError(_INVALID)
+        local = {}
         for parameter in value.parameters:
             key = parameter.uuid.hex
-            if key not in pending:
-                continue
-            record = records[key]
-            if (
-                type(parameter) is not Parameter
-                or not isinstance(record, list)
-                or len(record) != 3
-                or not isinstance(record[0], str)
-                or type(record[1]) is not int
-                or type(record[2]) is not int
-                or not 0 <= record[1] <= record[2] <= parameter.uuid.int
-            ):
+            if key in local_records:
+                if key in records:
+                    raise ValueError(_INVALID)
+                local[parameter] = restore(parameter, local_records[key])
+            elif key in pending:
+                mapping[parameter] = restore(parameter, records[key])
+                pending.remove(key)
+        if local_records:
+            if len(local) != len(local_records):
                 raise ValueError(_INVALID)
-            name, size, index = record
-            root = parameter.uuid.int - index
-            vector_key = (name, size, root)
-            vector = vectors.get(vector_key)
-            if vector is None:
-                vector = vectors[vector_key] = parameter_vector(
-                    name, size, UUID(int=root)
-                )
-            replacement = vector_element(vector, index, parameter.uuid)
-            if replacement.name != parameter.name:
-                raise ValueError(_INVALID)
-            mapping[parameter] = replacement
-            pending.remove(key)
+            pending_uses.remove(path)
+            return _replace_parameters(value, {**mapping, **local})
         return _replace_parameters(value, mapping)
 
-    return remap, pending
+    return remap, pending, pending_uses

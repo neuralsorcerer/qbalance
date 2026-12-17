@@ -9,10 +9,19 @@ from copy import deepcopy
 
 import pytest
 from qiskit import QuantumCircuit, qpy
-from qiskit.circuit import Delay, Instruction, ParameterVector
+from qiskit.circuit import (
+    AnnotatedOperation,
+    Delay,
+    Instruction,
+    InverseModifier,
+    Parameter,
+    ParameterVector,
+)
+from qiskit.circuit.library import RYGate
 from qiskit.circuit.parametervector import ParameterVectorElement
 
 from qbalance import load_qpy_circuits, save_dataset
+from qbalance._qpy_loop_parameters import parameter_vector, vector_element
 from qbalance.cache import fingerprint_circuit
 
 
@@ -181,25 +190,114 @@ def test_qpy_preserves_retained_vector_in_nested_tuple_parameter(tmp_path):
     assert float(expression.bind({element: 0.25})) == pytest.approx(0.5)
 
 
-@pytest.mark.skipif(
-    hasattr(qpy.common, "QPY_RUST_READ_MIN_VERSION"),
-    reason="exercises the Python QPY reader's per-record vector sizes",
+@pytest.mark.parametrize(
+    "placement", ["angle", "expression", "phase", "annotation", "tuple"]
 )
-def test_legacy_qpy_preserves_resized_copies_with_the_same_root(tmp_path):
+def test_qpy_preserves_resized_copies_with_the_same_root(tmp_path, placement):
     short = ParameterVector("shared", 2)
     long = deepcopy(short)
     long.resize(4)
     assert short[0] == long[0]
-    source = QuantumCircuit(1, name="resized")
-    source.rx(short[0], 0)
-    source.ry(long[3], 0)
+
+    def program(first):
+        circuit = QuantumCircuit(1, name="resized")
+        circuit.rx(first, 0)
+        if placement == "angle":
+            circuit.ry(long[3], 0)
+        elif placement == "expression":
+            circuit.ry(long[3] + first, 0)
+        elif placement == "phase":
+            circuit.global_phase = long[3]
+        elif placement == "annotation":
+            circuit.append(AnnotatedOperation(RYGate(long[3]), InverseModifier()), [0])
+        else:
+            circuit.append(Instruction("tuple_parameter", 1, 0, [(long[3],)]), [0])
+        return circuit
+
+    def second(circuit):
+        if placement == "phase":
+            return circuit.global_phase
+        param = circuit.data[1].operation.params[0]
+        if placement == "expression":
+            return next(
+                parameter for parameter in param.parameters if parameter == long[3]
+            )
+        return param[0] if placement == "tuple" else param
+
+    source = program(short[0])
 
     dataset = save_dataset(tmp_path / "dataset", [source])
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         (restored,) = dataset.load_circuits()
 
-    restored_short = restored.data[0].operation.params[0].vector
-    restored_long = restored.data[1].operation.params[0].vector
-    assert list(restored_short) == list(short)
-    assert list(restored_long) == list(long)
+    restored_short = restored.data[0].operation.params[0]
+    restored_long = second(restored)
+    assert restored_short == short[0]
+    assert restored_long == long[3]
+    assert list(restored_short.vector) == list(short)
+    assert list(restored_long.vector) == list(long)
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    # Qiskit 2.0 can keep the original cached elements when deep copying a vector.
+    alternate = vector_element(long, 0, short[0].uuid)
+    assert fingerprint_circuit(program(alternate)) != fingerprint_circuit(source)
+
+    if placement == "angle" and qpy.QPY_VERSION == 18:
+        with (dataset.root / dataset.records[0].artifact).open("rb") as handle:
+            (plain,) = qpy.load(handle)
+        assert {p.uuid for p in plain.parameters} == {short[0].uuid, long[3].uuid}
+        assert all(type(p) is Parameter for p in plain.parameters)
+        bound = plain.assign_parameters({short[0].name: 0.2, long[3].name: 0.4})
+        assert [entry.operation.params for entry in bound.data] == [[0.2], [0.4]]
+
+
+def test_qpy_preserves_vector_size_per_use_of_a_shared_element(tmp_path):
+    short = ParameterVector("shared", 2)[0]
+    long = parameter_vector("shared", 4, short.uuid)[0]
+    assert short == long and len(short.vector) == 2 and len(long.vector) == 4
+
+    def program(first, second):
+        circuit = QuantumCircuit(1, name="shared_vector_element", global_phase=second)
+        circuit.rx(first, 0)
+        circuit.ry(2 * second, 0)
+        circuit.rz(second, 0)
+        literal = Instruction("tuple_parameter", 1, 0, [(second, (first,))])
+        circuit.append(literal, [0])
+        return circuit
+
+    source = program(short, long)
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+    first = restored.data[0].operation.params[0]
+    (expression_parameter,) = restored.data[1].operation.params[0].parameters
+    second = restored.data[2].operation.params[0]
+    ((literal, (nested,)),) = restored.data[3].operation.params
+    uses = [first, expression_parameter, second, literal, nested, restored.global_phase]
+    assert all(type(parameter) is ParameterVectorElement for parameter in uses)
+    assert all(parameter == short for parameter in uses)
+    assert [len(parameter.vector) for parameter in uses] == [2, 4, 4, 4, 2, 4]
+    assert tuple(restored.parameters) == (short,)
+
+    def assert_binding(circuit):
+        (parameter,) = circuit.parameters
+        assert parameter.uuid == short.uuid
+        bound = circuit.assign_parameters({parameter: 0.25})
+        assert not bound.parameters
+        assert bound.global_phase == 0.25
+        assert [entry.operation.params for entry in bound.data[:3]] == [
+            [0.25],
+            [0.5],
+            [0.25],
+        ]
+
+    assert_binding(restored)
+    if qpy.QPY_VERSION == 18:
+        with (dataset.root / dataset.records[0].artifact).open("rb") as handle:
+            (plain,) = qpy.load(handle)
+        assert all(type(parameter) is Parameter for parameter in plain.parameters)
+        assert_binding(plain)
+
+    expected = fingerprint_circuit(source)
+    assert fingerprint_circuit(restored) == expected
+    assert fingerprint_circuit(program(long, long)) != expected
+    assert fingerprint_circuit(program(long, short)) != expected

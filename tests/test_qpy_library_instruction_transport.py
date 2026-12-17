@@ -6,6 +6,7 @@
 
 from io import BytesIO
 from operator import and_, eq, or_
+from pickle import dumps, loads
 
 import numpy as np
 import pytest
@@ -36,7 +37,12 @@ from qiskit.quantum_info import (
     SparsePauliOp,
     Statevector,
 )
-from qiskit.synthesis.evolution import LieTrotter, QDrift, SuzukiTrotter
+from qiskit.synthesis.evolution import (
+    LieTrotter,
+    MatrixExponential,
+    QDrift,
+    SuzukiTrotter,
+)
 
 from qbalance import load_qpy_circuits, save_dataset
 from qbalance._qpy import _uses_rust_qpy, dump_qpy, load_qpy
@@ -556,6 +562,142 @@ def test_qpy_preserves_lie_trotter_reordering(operator_type):
         assert type(plain.data[0].operation.synthesis) is LieTrotter
         assert not plain.data[0].operation.synthesis.preserve_order
         assert expected.equiv(approximate_operator(plain))
+
+
+@pytest.mark.parametrize("operator_type", [SparsePauliOp, SparseObservable])
+@pytest.mark.parametrize("materialized", [False, True])
+def test_qpy_preserves_nested_matrix_exponential_evolution(operator_type, materialized):
+    hamiltonian = [
+        operator_type.from_list([("X", 0.25)]),
+        operator_type.from_list([("Z", 0.5)]),
+    ]
+    matrix = 0.25 * library.XGate().to_matrix() + 0.5 * library.ZGate().to_matrix()
+    time = Parameter("time")
+
+    def program(strategy, *, build_definition=False):
+        evolution = library.PauliEvolutionGate(hamiltonian, time, synthesis=strategy)
+        if build_definition:
+            decomposition = QuantumCircuit(1, name="matrix_decomposition")
+            decomposition.append(library.HamiltonianGate(matrix, time), [0])
+            evolution.definition = decomposition
+        body = QuantumCircuit(1, name="evolution_body")
+        body.append(evolution, [0])
+        return _circuit(body.to_gate())
+
+    def evolution(circuit):
+        return circuit.data[0].operation.definition.data[0].operation
+
+    source = program(MatrixExponential(), build_definition=materialized)
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    stream.seek(0)
+    (plain,) = qpy.load(stream)
+    stream.seek(0)
+    (restored,) = load_qpy(qpy, stream)
+
+    assert type(evolution(source).synthesis) is MatrixExponential
+    assert type(evolution(restored).synthesis) is MatrixExponential
+    assert evolution(restored).operator == hamiltonian
+    assert (evolution(restored)._definition is not None) is materialized
+    assert tuple(restored.parameters) == (time,)
+    fingerprint = fingerprint_circuit(source)
+    assert fingerprint_circuit(restored) == fingerprint
+    assert fingerprint_circuit(program(LieTrotter())) != fingerprint
+
+    native = not materialized and (
+        operator_type is SparsePauliOp or qpy.QPY_VERSION >= 17
+    )
+    if native:
+        assert type(evolution(plain).synthesis) is MatrixExponential
+
+    def bound_operator(circuit):
+        return Operator(circuit.assign_parameters({time: 0.7}).decompose(reps=2))
+
+    expected = Operator(library.HamiltonianGate(matrix, 0.7))
+    assert expected.equiv(bound_operator(restored))
+    if native:
+        assert expected.equiv(bound_operator(plain))
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_qpy_synthesizes_a_lazy_matrix_exponential_of_projectors(grouped):
+    observable = SparseObservable.from_list([("0+", 0.75), ("ZI", -0.25)])
+    hamiltonian = (
+        [observable, SparsePauliOp("XI", coeffs=[0.375])] if grouped else observable
+    )
+    time = Parameter("time")
+    source = _circuit(
+        library.PauliEvolutionGate(hamiltonian, time, synthesis=MatrixExponential())
+    )
+    restored = _round_trip(source)
+    gate = restored.data[0].operation
+    assert gate._definition is None
+    assert gate.operator == hamiltonian
+    assert tuple(restored.parameters) == (time,)
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+
+    x = library.XGate().to_matrix()
+    z = library.ZGate().to_matrix()
+    i = np.eye(2)
+    expected = 0.75 * np.kron((i + z) / 2, (i + x) / 2) - 0.25 * np.kron(z, i)
+    if grouped:
+        expected += 0.375 * np.kron(x, i)
+    bound = restored.assign_parameters({time: 0.37}).data[0].operation
+    assert Operator(bound.definition).equiv(
+        Operator(library.HamiltonianGate(expected, 0.37))
+    )
+    assert bound.operator == hamiltonian
+    worker_gate = loads(dumps(gate))
+    worker_gate.time = 0.37
+    assert Operator(worker_gate.definition).equiv(Operator(bound.definition))
+    assert gate._definition is None
+    assert fingerprint_circuit(_round_trip(restored)) == fingerprint_circuit(source)
+
+
+def test_qpy_preserves_an_explicit_pauli_evolution_decomposition():
+    time = Parameter("time")
+
+    def program(axis):
+        gate = library.PauliEvolutionGate(
+            SparsePauliOp("Z"),
+            time,
+            label="custom evolution",
+            synthesis=LieTrotter(reps=2),
+        )
+        decomposition = QuantumCircuit(
+            1, name="evolution_decomposition", metadata={"method": axis}
+        )
+        getattr(decomposition, axis)(time, 0)
+        gate.definition = decomposition
+        return _circuit(gate)
+
+    source = program("rx")
+    alternate = program("ry")
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    stream.seek(0)
+    (plain,) = qpy.load(stream)
+    stream.seek(0)
+    (restored,) = load_qpy(qpy, stream)
+
+    assert fingerprint_circuit(source) == fingerprint_circuit(restored)
+    assert fingerprint_circuit(source) != fingerprint_circuit(alternate)
+    gate = restored.data[0].operation
+    assert type(gate) is library.PauliEvolutionGate
+    assert gate.label == "custom evolution"
+    assert gate.definition.metadata == {"method": "rx"}
+    assert type(gate.synthesis) is LieTrotter
+    assert gate.synthesis.reps == 2
+
+    expected = Operator(source.assign_parameters({time: 0.7}).decompose())
+    assert not expected.equiv(
+        Operator(alternate.assign_parameters({time: 0.7}).decompose())
+    )
+    for circuit in (plain, restored):
+        assert tuple(circuit.parameters) == (time,)
+        assert expected.equiv(
+            Operator(circuit.assign_parameters({time: 0.7}).decompose())
+        )
 
 
 @pytest.mark.parametrize("bit_generator", [np.random.PCG64, np.random.MT19937])
@@ -1082,6 +1224,52 @@ def test_qpy_fingerprints_forward_state_preparation_labels():
         operation.label = label
         fingerprints.add(fingerprint_circuit(_circuit(operation)))
     assert len(fingerprints) == 4
+
+
+@pytest.mark.parametrize(
+    ("gate", "controls", "state", "outer_label"),
+    [
+        (library.XGate, 1, 1, None),
+        (library.XGate, 1, 0, "controlled"),
+        (library.RZGate, 1, 0, "rotation"),
+        (library.PhaseGate, 3, 3, "phase"),
+    ],
+)
+def test_qpy_preserves_native_controlled_base_labels(
+    gate, controls, state, outer_label
+):
+    angle = Parameter("angle")
+    params = () if gate is library.XGate else (angle,)
+
+    def program(base_label):
+        base = gate(*params, label=base_label)
+        return _circuit(
+            base.control(controls, label=outer_label, ctrl_state=state, annotated=False)
+        )
+
+    source = program("base")
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    stream.seek(0)
+    (plain,) = qpy.load(stream)
+    stream.seek(0)
+    (restored,) = load_qpy(qpy, stream)
+
+    operation = restored.data[0].operation
+    assert operation.base_class is source.data[0].operation.base_class
+    assert operation.base_gate.label == "base"
+    assert operation.ctrl_state == state
+    assert operation.label == outer_label
+    assert fingerprint_circuit(source) == fingerprint_circuit(restored)
+    assert fingerprint_circuit(source) != fingerprint_circuit(program("alternate"))
+    assert fingerprint_circuit(source) != fingerprint_circuit(program(None))
+    assert program(None).data[0].operation.base_gate.label is None
+
+    def operator(circuit):
+        return Operator(circuit.assign_parameters({angle: 0.4}) if params else circuit)
+
+    assert operator(source).equiv(operator(plain))
+    assert operator(source).equiv(operator(restored))
 
 
 def test_qpy_preserves_native_names_in_nested_definitions():

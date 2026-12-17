@@ -511,6 +511,42 @@ def test_cut_sampler_validates_compiled_readouts_before_submission(
         run_cutting_experiment(experiment, compiled, NoSubmissionBackend(), shots=8)
 
 
+@pytest.mark.parametrize("clear_flag", [False, True])
+def test_cut_sampler_validates_classical_writes_to_the_qpd_register(
+    clear_flag, monkeypatch
+):
+    pytest.importorskip("qiskit_addon_cutting")
+    aer = pytest.importorskip("qiskit_aer")
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.x([0, 1])
+    circuit.measure([0, 1], [0, 1])
+    experiment = prepare_cutting_experiment(circuit, 1)
+    compiled = {
+        label: [subexperiment.copy() for subexperiment in group]
+        for label, group in experiment.subexperiments.items()
+    }
+    first = next(iter(compiled.values()))[0]
+    qpd = next(
+        register for register in first.cregs if register.name == "qpd_measurements"
+    )
+    first.store(qpd[0], True)
+    backend = aer.AerSimulator()
+
+    if clear_flag:
+        first.store(qpd[0], False)
+        parity = run_cutting_experiment(experiment, compiled, backend, shots=8, seed=1)
+        assert parity == 1.0
+        return
+
+    def unexpected_submission(*args, **kwargs):
+        pytest.fail("a classical write changed a QPD flag before submission")
+
+    monkeypatch.setattr(backend, "run", unexpected_submission)
+    with pytest.raises(ValueError, match="changed a reconstruction readout"):
+        run_cutting_experiment(experiment, compiled, backend, shots=8, seed=1)
+
+
 @pytest.mark.parametrize("options_style", ["explicit", "ignores_memory", "mapping"])
 def test_cut_sampler_reconstructs_joint_counts_without_shot_memory(options_style):
     pytest.importorskip("qiskit_addon_cutting")
@@ -1324,6 +1360,41 @@ def test_cutting_respects_measurements_in_nested_instruction_definitions(termina
     assert run_cutting_experiment(
         experiment, experiment.subexperiments, BasicSimulator(), shots=8, seed=0
     ) == pytest.approx(-1.0)
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_cutting_respects_renamed_measurement_in_instruction_definition(terminal):
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit.circuit import Instruction, Measure
+
+    measurement = Measure().to_mutable()
+    measurement.name = "hardware_readout"
+    readout_body = QuantumCircuit(1, 1)
+    readout_body.append(measurement, [0], [0])
+    readout = Instruction("wrapped_readout", 1, 1, [])
+    readout.definition = readout_body
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.append(readout, [0], [0])
+    if not terminal:
+        circuit.x(0)
+    circuit.measure(1, 1)
+
+    if not terminal:
+        with pytest.raises(ValueError, match="only terminal measurements"):
+            prepare_cutting_experiment(circuit, 1)
+        return
+
+    experiment = prepare_cutting_experiment(circuit, 1)
+
+    assert experiment.measured_qubits == [0, 1]
+    assert (
+        run_cutting_experiment(
+            experiment, experiment.subexperiments, BasicSimulator(), shots=8, seed=0
+        )
+        == -1.0
+    )
 
 
 @pytest.mark.parametrize(

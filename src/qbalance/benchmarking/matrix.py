@@ -123,7 +123,15 @@ def run_matrix(
     dataset_path = Path(dataset_dir)
     ds = load_dataset(dataset_path)
     check_dataset_output_file(ds, out_json)
+    # Keep the evaluated directory and initial output boundary even if the
+    # dataset path is a symlink that moves while resolving a backend.
+    source_root = dataset_path.resolve()
     source_identity = _directory_identity(dataset_path, DATASET_INDEX)
+    if source_identity is not None:
+        _verify_directory_identity(
+            source_root, DATASET_INDEX, source_identity, "Dataset"
+        )
+    initially_in_source = _inside_source(out_json.parent.resolve(), source_root)
     circuits = ds.load_circuits()
     n_records = len(ds.records)
     n_circuits = len(circuits)
@@ -137,9 +145,6 @@ def run_matrix(
     # A bad spec late in the list can otherwise waste earlier hardware runs.
     backend_entries = [(spec, resolve_backend(spec)) for spec in backend_specs]
     out_json.parent.mkdir(parents=True, exist_ok=True)
-    source_root = dataset_path.resolve()
-    # A replacement dataset may redirect a nested output through a symlink.
-    initially_in_source = _inside_source(out_json.parent.resolve(), source_root)
 
     # Strategy serialization is pure; compute once and reuse in inner loops.
     strategy_entries = tuple(
@@ -198,6 +203,12 @@ def run_matrix(
     )
     output_parent = out_json.parent.resolve()
     in_source = initially_in_source or _inside_source(output_parent, source_root)
+    if not in_source:
+        # A replacement may redirect the dataset path to the output directory.
+        current_root = dataset_path.resolve()
+        in_source = current_root != source_root and _inside_source(
+            output_parent, current_root
+        )
     destination = output_parent / out_json.name if in_source else out_json
     publication = _matrix_source_write_lock(source_root) if in_source else nullcontext()
     with publication:

@@ -25,6 +25,7 @@ from qiskit.circuit.library import (
     CSGate,
     CXGate,
     CZGate,
+    DiagonalGate,
     HamiltonianGate,
     HGate,
     RXGate,
@@ -33,9 +34,13 @@ from qiskit.circuit.library import (
     RZGate,
     RZZGate,
     SXGate,
+    UCRXGate,
+    UCRYGate,
+    UCRZGate,
     UGate,
     UnitaryGate,
     XGate,
+    XXMinusYYGate,
     YGate,
     ZGate,
     iSwapGate,
@@ -1918,7 +1923,8 @@ def test_hamiltonian_calibration_requires_a_matching_matrix_time_and_wire(
 @pytest.mark.skipif(
     not hasattr(Target, "gate_has_angle_bounds"), reason="Target has no angle bounds"
 )
-def test_hamiltonian_calibration_respects_a_bound_on_evolution_time():
+@pytest.mark.parametrize("level", [0, 3])
+def test_hamiltonian_calibration_respects_a_bound_on_evolution_time(level):
     target = Target(num_qubits=1)
     target.add_instruction(
         HamiltonianGate(XGate(), Parameter("time")),
@@ -1933,6 +1939,141 @@ def test_hamiltonian_calibration_respects_a_bound_on_evolution_time():
 
     assert estimate_circuit_error(backend, within) == pytest.approx(0.23)
     assert estimate_circuit_error(backend, outside) == pytest.approx(0.001)
+    spec = StrategySpec(optimization_level=level, layout_method="trivial")
+    compiled, metrics = pipeline.compile_one(within, backend, spec)
+    assert isinstance(compiled.data[0].operation, HamiltonianGate)
+    assert Operator.from_circuit(compiled).data == pytest.approx(
+        Operator(within).data, abs=1e-14
+    )
+    assert metrics["estimated_error"] == pytest.approx(0.23)
+    with pytest.raises(TranspilerError, match="unsupported 'hamiltonian'"):
+        pipeline.compile_one(outside, backend, spec)
+
+
+@pytest.mark.skipif(
+    not hasattr(Target, "gate_has_angle_bounds"), reason="Target has no angle bounds"
+)
+def test_bounded_hamiltonian_preserves_wrapping_other_gate_angles(monkeypatch):
+    from qiskit.circuit import Qubit
+    from qiskit.dagcircuit import DAGCircuit
+    from qiskit.transpiler import WrapAngleRegistry
+    from qiskit.transpiler.passes import WrapAngles
+
+    test_registry = WrapAngleRegistry()
+
+    def wrap_rz(angles, _qubits):
+        result = DAGCircuit()
+        result.add_qubits([Qubit()])
+        result.apply_operation_back(RZGate(angles[0] - tau), result.qubits)
+        result.global_phase = pi
+        return result
+
+    test_registry.add_wrapper("rz", wrap_rz)
+    initialize = WrapAngles.__init__
+
+    def with_registry(task, target, registry=None):
+        initialize(task, target, test_registry if registry is None else registry)
+
+    monkeypatch.setattr(WrapAngles, "__init__", with_registry)
+    target = Target(num_qubits=1)
+    target.add_instruction(
+        HamiltonianGate(XGate(), Parameter("time")),
+        {(0,): None},
+        angle_bounds=[None, (0.0, 0.5)],
+    )
+    target.add_instruction(
+        RZGate(Parameter("angle")), {(0,): None}, angle_bounds=[(-pi, pi)]
+    )
+    circuit = QuantumCircuit(1, global_phase=0.23)
+    circuit.append(HamiltonianGate(XGate(), 0.37, label="native evolution"), [0])
+    circuit.rz(tau + 0.25, 0)
+
+    compiled, _ = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(optimization_level=0, layout_method="trivial"),
+    )
+
+    native, rotation = [entry.operation for entry in compiled.data]
+    assert isinstance(native, HamiltonianGate)
+    assert native.label == "native evolution"
+    assert rotation.params == pytest.approx([0.25])
+    assert Operator.from_circuit(compiled).data == pytest.approx(
+        Operator(circuit).data, abs=1e-14
+    )
+
+
+@pytest.mark.parametrize(
+    ("factory", "parameters"),
+    [
+        pytest.param(DiagonalGate, [1, 1j, -1, -1j], id="diagonal"),
+        pytest.param(UCRXGate, [0.2, 0.43], id="ucrx"),
+        pytest.param(UCRYGate, [0.2, 0.43], id="ucry"),
+        pytest.param(UCRZGate, [0.2, 0.43], id="ucrz"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("level", "materialized"), [(0, False), (3, True)], ids=["fresh", "cached"]
+)
+def test_preset_preserves_a_native_gate_with_an_anonymous_definition(
+    factory, parameters, level, materialized
+):
+    registered = factory(parameters)
+    operation = factory(parameters)
+    operation.label = "native calibrated rotation"
+    if materialized:
+        assert registered.definition is not None
+        assert operation.definition is not None
+    target = Target(num_qubits=2)
+    target.add_instruction(registered, {(1, 0): InstructionProperties(error=0.23)})
+    backend = SimpleNamespace(target=target)
+    circuit = QuantumCircuit(2, global_phase=0.27)
+    circuit.append(operation, [1, 0])
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        backend,
+        StrategySpec(optimization_level=level, layout_method="trivial"),
+    )
+
+    (entry,) = compiled.data
+    assert type(entry.operation) is factory
+    assert entry.operation.label == operation.label
+    assert entry.qubits == tuple(reversed(compiled.qubits))
+    assert Operator.from_circuit(compiled).data == pytest.approx(
+        Operator(circuit).data, abs=1e-14
+    )
+    assert estimate_circuit_error(backend, circuit) == pytest.approx(0.23)
+    assert metrics["estimated_error"] == pytest.approx(0.23)
+
+
+def test_preset_does_not_dispatch_a_diagonal_gate_with_a_replaced_definition():
+    values = [1, 1j, -1, -1j]
+    target = Target(num_qubits=2)
+    target.add_instruction(
+        DiagonalGate(values), {(0, 1): InstructionProperties(error=0.23)}
+    )
+    target.add_instruction(XGate(), {(1,): InstructionProperties(error=0.04)})
+    backend = SimpleNamespace(target=target)
+    operation = DiagonalGate(values)
+    definition = QuantumCircuit(2)
+    definition.x(1)
+    operation.definition = definition
+    circuit = QuantumCircuit(2, global_phase=0.27)
+    circuit.append(operation, [0, 1])
+
+    compiled, metrics = pipeline.compile_one(
+        circuit, backend, StrategySpec(optimization_level=0, layout_method="trivial")
+    )
+
+    (entry,) = compiled.data
+    assert isinstance(entry.operation, XGate)
+    assert entry.qubits == (compiled.qubits[1],)
+    assert Operator.from_circuit(compiled).data == pytest.approx(
+        Operator(circuit).data, abs=1e-14
+    )
+    assert estimate_circuit_error(backend, circuit) == pytest.approx(0.01)
+    assert metrics["estimated_error"] == pytest.approx(0.04)
 
 
 @pytest.mark.parametrize("gate_type", [RXGate, RZGate])
@@ -3155,6 +3296,181 @@ def test_compile_checks_schedules_measured_in_seconds(monkeypatch, overlap):
     assert compiled._unit == "s"
     assert compiled.op_start_times == [0.0, duration if overlap else preset_start]
     assert compiled._duration == pytest.approx(2 * duration)
+
+
+def _install_seconds_scheduling_stage(monkeypatch, target, durations):
+    class SecondsPadding(PadDelay):
+        def get_duration(self, node, dag):
+            qubits = [dag.find_bit(bit).index for bit in node.qargs]
+            return durations.get(node.op, qubits, unit="s")
+
+    generate = pipeline._generate_pm
+
+    def scheduled(backend, spec, initial_layout=None, **kwargs):
+        preset = generate(backend, spec, initial_layout=initial_layout, **kwargs)
+        preset.scheduling = PassManager(
+            [ALAPScheduleAnalysis(durations=durations), SecondsPadding(target=target)]
+        )
+        return preset
+
+    monkeypatch.setattr(pipeline, "_generate_pm", scheduled)
+
+
+@pytest.mark.parametrize("ticks", [3, 4], ids=["off-grid", "already-aligned"])
+def test_compile_aligns_seconds_to_the_targets_hardware_grids(monkeypatch, ticks):
+    dt = 1e-9
+    pulse_duration = ticks * dt
+    target = Target(num_qubits=1, dt=dt, pulse_alignment=4, acquire_alignment=8)
+    pulse = InstructionProperties(duration=pulse_duration)
+    target.add_instruction(XGate(), {(0,): pulse})
+    target.add_instruction(ZGate(), {(0,): pulse})
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8 * dt)})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    durations = InstructionDurations(
+        [
+            ("x", (0,), pulse_duration, "s"),
+            ("z", (0,), pulse_duration, "s"),
+            ("measure", (0,), 8 * dt, "s"),
+        ]
+    )
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.z(0)
+    circuit.measure(0, 0)
+
+    _install_seconds_scheduling_stage(monkeypatch, target, durations)
+    if ticks == 4:
+
+        def unexpected_rebuild(*args, **kwargs):
+            pytest.fail("an aligned seconds-based schedule was rebuilt")
+
+        monkeypatch.setattr(pipeline, "build_timing_pass_manager", unexpected_rebuild)
+
+    compiled, _ = pipeline.compile_one(
+        circuit, _AlapScheduledBackend(target), StrategySpec(optimization_level=0)
+    )
+
+    starts = [
+        start
+        for entry, start in zip(compiled.data, compiled.op_start_times, strict=True)
+        if not isinstance(entry.operation, Delay)
+    ]
+    assert compiled._unit == "s"
+    assert starts == pytest.approx([0.0, 4 * dt, 8 * dt], rel=0, abs=1e-22)
+    assert compiled._duration == pytest.approx(16 * dt, rel=0, abs=1e-22)
+
+
+@pytest.mark.parametrize(
+    ("delay_ns", "use_target_table"),
+    [(0.5, False), (1, False), (0.5, True)],
+    ids=["fractional-delay", "aligned-delay", "target-table"],
+)
+def test_seconds_schedules_require_whole_hardware_ticks_for_ordinary_gates(
+    monkeypatch, delay_ns, use_target_table
+):
+    dt = 1e-9
+    durations = InstructionDurations(
+        [("x", (0,), 4 * dt, "s"), ("measure", (0,), 8 * dt, "s")]
+    )
+
+    class SecondsTarget(Target):
+        def durations(self):
+            return durations
+
+    target_type = SecondsTarget if use_target_table else Target
+    target = target_type(num_qubits=1, dt=dt)
+    target.add_instruction(XGate(), {(0,): InstructionProperties(duration=4 * dt)})
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8 * dt)})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    circuit = QuantumCircuit(1, 1)
+    circuit.delay(delay_ns, 0, unit="ns")
+    circuit.x(0)
+    circuit.measure(0, 0)
+
+    _install_seconds_scheduling_stage(monkeypatch, target, durations)
+    if delay_ns == 1:
+
+        def unexpected_rebuild(*args, **kwargs):
+            pytest.fail("a whole-tick seconds schedule was rebuilt")
+
+        monkeypatch.setattr(pipeline, "build_timing_pass_manager", unexpected_rebuild)
+
+    compiled, _ = pipeline.compile_one(
+        circuit, _AlapScheduledBackend(target), StrategySpec(optimization_level=0)
+    )
+
+    starts = [
+        start
+        for entry, start in zip(compiled.data, compiled.op_start_times, strict=True)
+        if not isinstance(entry.operation, Delay)
+    ]
+    assert compiled._unit == "s"
+    assert starts == pytest.approx([dt, 5 * dt], rel=0, abs=1e-22)
+    assert compiled._duration == pytest.approx(13 * dt, rel=0, abs=1e-22)
+
+
+@pytest.mark.parametrize(
+    ("z_ticks", "custom_lookup"),
+    [(4, False), (4.5, False), (8, True)],
+    ids=["whole-ticks", "fractional-native-pulse", "provider-duration-lookup"],
+)
+def test_dd_uses_the_device_clock_with_seconds_only_scheduler_durations(
+    monkeypatch, z_ticks, custom_lookup
+):
+    dt = 1e-9
+    target = Target(num_qubits=1, dt=dt, pulse_alignment=4, acquire_alignment=8)
+    target.add_instruction(XGate(), {(0,): InstructionProperties(duration=8 * dt)})
+    target.add_instruction(ZGate(), {(0,): InstructionProperties(duration=8 * dt)})
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8 * dt)})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+
+    class ProviderDurations(InstructionDurations):
+        def get(self, inst, qubits, unit="dt", parameters=None):
+            if getattr(inst, "name", inst) == "z" and unit == "s":
+                return z_ticks * dt
+            return super().get(inst, qubits, unit=unit, parameters=parameters)
+
+    duration_table = ProviderDurations if custom_lookup else InstructionDurations
+    durations = duration_table(
+        [
+            ("x", (0,), 4 * dt, "s"),
+            ("z", (0,), (4 if custom_lookup else z_ticks) * dt, "s"),
+            ("measure", (0,), 8 * dt, "s"),
+        ]
+    )
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.delay(64, 0, unit="ns")
+    circuit.z(0)
+    circuit.measure(0, 0)
+    _install_seconds_scheduling_stage(monkeypatch, target, durations)
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        _AlapScheduledBackend(target),
+        StrategySpec(optimization_level=0, dynamical_decoupling=True),
+    )
+
+    starts = {
+        entry.operation.name: start
+        for entry, start in zip(compiled.data, compiled.op_start_times, strict=True)
+        if entry.operation.name in {"z", "measure"}
+    }
+    if z_ticks == 4:
+        assert metrics["dd_applied"] is True
+        assert metrics["dd_sequence_applied"] == "XX"
+        assert compiled._unit == "dt"
+        assert compiled.count_ops()["x"] == 3
+        assert starts == {"z": 68, "measure": 72}
+        assert compiled._duration == 80
+    else:
+        assert metrics["dd_applied"] is False
+        assert compiled._unit == "s"
+        assert compiled.count_ops()["x"] == 1
+        assert starts == pytest.approx({"z": 68 * dt, "measure": 80 * dt}, abs=1e-22)
+        assert compiled._duration == pytest.approx(88 * dt, abs=1e-22)
+    assert durations.dt is None
+    assert BasicSimulator().run(compiled, shots=8).result().get_counts() == {"1": 8}
 
 
 def _target_for_classical_writes(num_qubits, alignment, measurement_duration):
@@ -5114,6 +5430,7 @@ def test_preset_dispatches_the_calibration_used_to_schedule_a_native_swap():
         RXXGate(0.53),
         RYYGate(0.43),
         RZZGate(0.33),
+        XXMinusYYGate(0.71, 0.43),
     ],
     ids=lambda gate: gate.name,
 )
@@ -5217,13 +5534,26 @@ def test_preset_orients_a_symmetric_alias_inside_a_placed_block():
     assert Operator(placed_body).data == pytest.approx(Operator(body).data, abs=1e-14)
 
 
-def test_preset_schedules_a_reversed_symmetric_gate_using_its_alias_calibration():
+@pytest.mark.parametrize(
+    ("gate", "registered"),
+    [
+        pytest.param(RZZGate(0.61), RZZGate(0.61), id="fixed-rzz"),
+        pytest.param(
+            XXMinusYYGate(0.71, 0.43, label="spin pulse"),
+            XXMinusYYGate(Parameter("theta"), Parameter("beta")),
+            id="parameterized-xx-minus-yy",
+        ),
+    ],
+)
+def test_preset_schedules_a_reversed_symmetric_gate_using_its_alias_calibration(
+    gate, registered
+):
     target = Target(num_qubits=2, dt=1e-9)
-    gate = RZZGate(0.61)
+    name = f"{gate.name}_pulse"
     target.add_instruction(
-        gate,
+        registered,
         {(0, 1): InstructionProperties(duration=53e-9, error=0.173)},
-        name="rzz_pulse",
+        name=name,
     )
     acquire = InstructionProperties(duration=16e-9, error=0)
     target.add_instruction(Measure(), {(0,): acquire, (1,): acquire})
@@ -5238,7 +5568,9 @@ def test_preset_schedules_a_reversed_symmetric_gate_using_its_alias_calibration(
     )
 
     pulse, *measurements = compiled.data
-    assert pulse.operation.name == "rzz_pulse"
+    assert pulse.operation.name == name
+    assert pulse.operation.params == gate.params
+    assert pulse.operation.label == gate.label
     assert pulse.qubits == tuple(compiled.qubits)
     assert [entry.operation.name for entry in measurements] == ["measure", "measure"]
     assert compiled.op_start_times == [0, 53, 53]
@@ -6347,6 +6679,132 @@ def test_automatic_layout_places_sparse_native_gates(gate_name, layout_method):
     assert Operator(without_final_measurements(compiled)).data == pytest.approx(
         Operator(ideal).data, abs=1e-14
     )
+
+
+@pytest.mark.parametrize("aliased", [False, True], ids=["canonical", "aliases"])
+@pytest.mark.parametrize("routing_method", ["sabre", "basic", "lookahead"])
+def test_automatic_layout_recovers_from_a_disconnected_idle_wire(
+    aliased, routing_method
+):
+    target = Target(num_qubits=3)
+    name = "isolated_cx" if aliased else "cx"
+    edge = (1, 2)
+    target.add_instruction(
+        CXGate(), {edge: InstructionProperties(error=0.12)}, name=name
+    )
+    circuit = QuantumCircuit(2, global_phase=0.37)
+    circuit.cx(0, 1, label="native pulse")
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(
+            optimization_level=0, routing_method=routing_method, seed_transpiler=5
+        ),
+    )
+
+    assert compiled.layout.final_index_layout() == list(edge)
+    (pulse,) = compiled.data
+    assert pulse.operation.name == name
+    assert pulse.operation.label == "native pulse"
+    assert tuple(compiled.find_bit(bit).index for bit in pulse.qubits) == edge
+    assert target.instruction_supported(operation_name=name, qargs=edge)
+    assert metrics["estimated_error"] == pytest.approx(0.12)
+    ideal = QuantumCircuit(3)
+    ideal.compose(circuit, qubits=[0, 1], inplace=True)
+    assert Operator.from_circuit(compiled).data == pytest.approx(
+        Operator(ideal).data, abs=1e-14
+    )
+
+
+def test_unrelated_type_error_does_not_reject_an_initial_layout():
+    with pytest.raises(TypeError) as exc_info:
+        raise TypeError("list indices must be integers or slices, not NoneType")
+
+    assert not pipeline._rejected_initial_layout(exc_info.value)
+
+
+@pytest.mark.parametrize("routing_method", ["sabre", "basic", "lookahead", "none"])
+def test_automatic_placement_recovers_before_a_non_native_gate_is_translated(
+    routing_method,
+):
+    target = Target(num_qubits=3)
+    h_properties = InstructionProperties(error=0)
+    target.add_instruction(HGate(), {(q,): h_properties for q in range(3)})
+    cx_properties = InstructionProperties(error=0.12)
+    target.add_instruction(CXGate(), {(1, 2): cx_properties, (2, 1): cx_properties})
+    circuit = QuantumCircuit(2, global_phase=0.37)
+    circuit.cz(0, 1)
+    backend = SimpleNamespace(target=target)
+    spec = StrategySpec(
+        optimization_level=0, routing_method=routing_method, seed_transpiler=5
+    )
+
+    compiled, metrics = pipeline.compile_one(circuit, backend, spec)
+
+    assert set(compiled.layout.final_index_layout()) == {1, 2}
+    assert compiled.count_ops() == {"h": 2, "cx": 1}
+    for entry in compiled.data:
+        qargs = tuple(compiled.find_bit(bit).index for bit in entry.qubits)
+        assert target.instruction_supported(
+            operation_name=entry.operation.name, qargs=qargs
+        )
+    ideal = QuantumCircuit(3)
+    ideal.compose(circuit, qubits=[0, 1], inplace=True)
+    assert Operator.from_circuit(compiled).data == pytest.approx(
+        Operator(ideal).data, abs=1e-14
+    )
+    assert metrics["layout_fallback"] == "sabre"
+    assert metrics["estimated_error"] == pytest.approx(0.12)
+    with pytest.raises(
+        TranspilerError, match="invalid layout|No routing method selected"
+    ):
+        pipeline.compile_one(
+            circuit, backend, spec.model_copy(update={"layout_method": "trivial"})
+        )
+
+
+@pytest.mark.parametrize("aliased", [False, True], ids=["canonical", "aliases"])
+@pytest.mark.parametrize(
+    "entangler", [iSwapGate(), CXGate()], ids=["symmetric", "directed"]
+)
+def test_automatic_layout_places_gates_with_opposite_registrations(aliased, entangler):
+    target = Target(num_qubits=3)
+    cz_name = "calibrated_cz" if aliased else "cz"
+    entangler_name = "calibrated_entangler" if aliased else entangler.name
+    target.add_instruction(
+        CZGate(), {(1, 2): InstructionProperties(error=0.12)}, name=cz_name
+    )
+    target.add_instruction(
+        entangler, {(2, 1): InstructionProperties(error=0.13)}, name=entangler_name
+    )
+    circuit = QuantumCircuit(2, global_phase=0.23)
+    circuit.cz(0, 1)
+    circuit.append(entangler, [0, 1])
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(optimization_level=0, routing_method="none", seed_transpiler=13),
+    )
+
+    layout = compiled.layout.final_index_layout()
+    assert set(layout) == {1, 2}
+    if isinstance(entangler, CXGate):
+        assert layout == [2, 1]
+    assert [
+        (
+            entry.operation.name,
+            tuple(compiled.find_bit(bit).index for bit in entry.qubits),
+        )
+        for entry in compiled.data
+    ] == [(cz_name, (1, 2)), (entangler_name, (2, 1))]
+    ideal = QuantumCircuit(3)
+    ideal.compose(circuit, qubits=[0, 1], inplace=True)
+    assert Operator.from_circuit(compiled).data == pytest.approx(
+        Operator(ideal).data, abs=1e-14
+    )
+    assert metrics["estimated_error"] == pytest.approx(1 - 0.88 * 0.87)
 
 
 @pytest.mark.parametrize("scheduled", [False, True])

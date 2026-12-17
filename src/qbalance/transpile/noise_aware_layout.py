@@ -1131,7 +1131,11 @@ def _sparse_layout(
 
 
 def _ordered_gate_requirements(
-    target: Any, circuit: Any, *, include_sparse_native: bool
+    target: Any,
+    circuit: Any,
+    *,
+    include_sparse_native: bool,
+    allow_symmetric_orientations: bool = False,
 ) -> tuple[dict[tuple[int, ...], set[frozenset[str]]], dict[tuple[int, int], set[str]]]:
     """Match each two-qubit operation to its eligible registration names."""
     from qiskit.circuit import Gate
@@ -1141,6 +1145,7 @@ def _ordered_gate_requirements(
         target_alias_name_is_safe,
         target_alias_source,
     )
+    from qbalance.transpile._target_symmetric import is_symmetric_target_registration
 
     registrations = _registered_gate_names(target)
     aliases = {
@@ -1193,9 +1198,20 @@ def _ordered_gate_requirements(
 
     edges: dict[tuple[int, int], set[str]] = {}
     names = {name for groups in required.values() for group in groups for name in group}
+    added_reverse = False
     for name in names:
-        for pair in target[name]:
+        properties = target[name]
+        symmetric = allow_symmetric_orientations and is_symmetric_target_registration(
+            name, target.operation_from_name(name)
+        )
+        for pair in properties:
             edges.setdefault(pair, set()).add(name)
+            if symmetric and pair[::-1] not in properties:
+                edges.setdefault(pair[::-1], set()).add(name)
+                added_reverse = True
+    if allow_symmetric_orientations and not added_reverse:
+        # The exact ordered search already tried this same placement graph.
+        return {}, {}
     return required, edges
 
 
@@ -1205,6 +1221,7 @@ def _sparse_ordered_layouts(
     *,
     allow_canonical_rx: bool,
     include_sparse_native: bool,
+    allow_symmetric_orientations: bool = False,
 ) -> Iterator[Any]:
     """Match ordered calibrated edges, then place the unconstrained wires."""
     target = _backend_target(backend)
@@ -1212,7 +1229,10 @@ def _sparse_ordered_layouts(
     if size is None or circuit.num_qubits > size:
         return
     required, edges = _ordered_gate_requirements(
-        target, circuit, include_sparse_native=include_sparse_native
+        target,
+        circuit,
+        include_sparse_native=include_sparse_native,
+        allow_symmetric_orientations=allow_symmetric_orientations,
     )
     if not required:
         return

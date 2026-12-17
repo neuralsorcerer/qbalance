@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 from copy import copy
 from dataclasses import asdict, dataclass, field, replace
@@ -106,6 +107,8 @@ def _directory_identity(path: Path, index_name: str) -> tuple[int, ...] | None:
         index.st_ino,
         index.st_size,
         index.st_mtime_ns,
+        # POSIX records changes even when an in-place sync preserves mtime.
+        index.st_ctime_ns if os.name == "posix" else 0,
     )
 
 
@@ -276,7 +279,7 @@ class CircuitDataset:
             OptionalDependencyError: If qiskit is not installed.
             ValueError: If a record has an unknown format, or its artifact is
                 missing, unreadable, or empty.  The message names the record.
-                Also raised when the loaded dataset's directory was replaced.
+                Also raised when the loaded dataset's directory or index changes.
         """
         self._verify_root()
         try:
@@ -670,6 +673,7 @@ def save_dataset(
         ValueError: If ``overwrite`` is not a boolean, ``metadata`` does not
             match ``circuits`` in length, or an entry is neither a dict nor
             ``None``, has a non-string key, or is not JSON-serializable.
+            Replacing the working directory or an ancestor raises this error.
         TypeError: If an entry in ``circuits`` is not a single circuit.
         OptionalDependencyError: If qiskit is not installed.
     """

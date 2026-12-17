@@ -157,6 +157,42 @@ def test_static_indexed_store_keeps_independent_readouts_mitigatable(nested):
     assert circuit == original
 
 
+@pytest.mark.parametrize("expression", ["bit", "indexed_bit", "register"])
+def test_double_negation_preserves_the_measured_output(expression):
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    from qbalance.utils import measurement_mitigation_layout
+
+    aer = pytest.importorskip("qiskit_aer")
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.measure([0, 1], [0, 1])
+    if expression == "register":
+        destination = circuit.cregs[0]
+        complement = expr.bit_not
+    else:
+        destination = (
+            expr.index(circuit.cregs[0], 0)
+            if expression == "indexed_bit"
+            else circuit.clbits[0]
+        )
+        complement = expr.logic_not
+    circuit.store(destination, complement(complement(destination)))
+
+    result = run_ensemble(
+        aer.AerSimulator(), [circuit], {}, shots=8, seed=0, zne_factors=(1, 3)
+    )
+
+    assert result.counts == {"01": 8}
+    assert result.parity_clbits is None
+    assert result.parity_error is None
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == -1.0
+    assert measurement_mitigation_layout(circuit) == ([0, 1], [0, 1])
+    assert result.zne_error is None
+    assert result.zne_probs == {"01": 1.0}
+
+
 def test_static_indexed_store_overwrites_only_the_addressed_measurement():
     from qiskit import QuantumCircuit
     from qiskit.circuit.classical import expr
@@ -1359,6 +1395,69 @@ def test_zero_trip_loop_cannot_measure_or_overwrite_readout_slots():
         run_counts(object(), unmeasured, shots=4)
 
 
+@pytest.mark.parametrize("branch", ["if_test", "while_loop"])
+def test_mthree_ignores_measurements_in_a_statically_inactive_branch(branch):
+    aer = pytest.importorskip("qiskit_aer")
+    pytest.importorskip("mthree")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    from qbalance.utils import measured_output_clbits, measurement_mitigation_layout
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    condition = expr.logic_and(circuit.clbits[0], False)
+    with getattr(circuit, branch)(condition):
+        circuit.measure(1, 1)
+
+    assert measured_output_clbits(circuit) == (0,)
+    assert measurement_mitigation_layout(circuit) == ([0], [0])
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1),
+        [circuit],
+        {},
+        shots=8,
+        seed=0,
+        mthree=True,
+    )
+    assert result.counts == {"01": 8}
+    assert result.mthree_error is None
+    assert result.mthree_probs == {"01": 1.0}
+
+
+@pytest.mark.parametrize("register", [False, True])
+@pytest.mark.parametrize("negated", [False, True])
+def test_readout_parity_resolves_a_direct_classical_self_comparison(register, negated):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    operand = circuit.cregs[0] if register else circuit.clbits[0]
+    compare = expr.not_equal if negated else expr.equal
+
+    def measure_or_store(measure):
+        if measure:
+            circuit.measure(1, 1)
+        else:
+            circuit.store(circuit.clbits[1], True)
+
+    with circuit.if_test(compare(operand, operand)) as otherwise:
+        measure_or_store(not negated)
+    with otherwise:
+        measure_or_store(negated)
+
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1), [circuit], {}, shots=8, seed=0
+    )
+    assert result.counts == {"01": 8}
+    assert result.parity_clbits is None
+    assert result.parity_error is None
+
+
 @pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
 def test_loop_jump_excludes_unreachable_measurement_from_parity_and_m3(jump):
     aer = pytest.importorskip("qiskit_aer")
@@ -1643,6 +1742,134 @@ def test_loop_after_measurement_only_blocks_mitigation_if_reachable(iterations):
         assert flips == {}
         assert result.zne_probs is None
         assert "all measurements are terminal" in result.zne_error
+
+
+@pytest.mark.parametrize("logical_op", ["and", "or"])
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_parity_uses_boolean_conditions_to_refine_stored_values(logical_op, ambiguous):
+    from itertools import product
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    aer = pytest.importorskip("qiskit_aer")
+    simulator = aer.AerSimulator()
+    for a, b in product((0, 1), repeat=2):
+        circuit = QuantumCircuit(3, 3)
+        for qubit, value in enumerate((a, b)):
+            if value:
+                circuit.x(qubit)
+            circuit.measure(qubit, qubit)
+        left, right, output = circuit.clbits
+        if logical_op == "and":
+            condition = expr.logic_not(expr.logic_and(left, right))
+            store = expr.logic_or(expr.logic_not(left), False)
+            take_readout = not (a and b)
+        else:
+            condition = expr.logic_or(left, right)
+            store = expr.logic_and(left, True)
+            take_readout = a or b
+        if ambiguous:
+            store = expr.logic_not(store)
+        with circuit.if_test(condition) as otherwise:
+            circuit.x(2)
+            circuit.measure(2, output)
+        with otherwise:
+            circuit.store(output, store)
+
+        result = run_ensemble(simulator, [circuit], {}, shots=8, seed=0)
+        expected = f"{int(take_readout or ambiguous)}{b}{a}"
+        assert result.counts == {expected: 8}
+        assert result.parity_clbits is None
+        if ambiguous:
+            assert "classical slots [2]" in result.parity_error
+        else:
+            assert result.parity_error is None
+
+
+@pytest.mark.parametrize("widen_after_truncation", [False, True])
+@pytest.mark.parametrize("store_high_bit", [False, True])
+def test_parity_refines_only_bits_retained_by_an_unsigned_cast(
+    widen_after_truncation, store_high_bit
+):
+    from itertools import product
+
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr, types
+
+    aer = pytest.importorskip("qiskit_aer")
+    simulator = aer.AerSimulator()
+    for low, high in product((0, 1), repeat=2):
+        circuit = QuantumCircuit(3, 3)
+        for qubit, value in enumerate((low, high)):
+            if value:
+                circuit.x(qubit)
+            circuit.measure(qubit, qubit)
+        low_slot, high_slot, output = circuit.clbits
+        selector = expr.cast(circuit.cregs[0], types.Uint(1))
+        if widen_after_truncation:
+            selector = expr.cast(selector, types.Uint(4))
+        with circuit.if_test(expr.equal(selector, 0)) as otherwise:
+            circuit.store(output, high_slot if store_high_bit else low_slot)
+        with otherwise:
+            circuit.x(2)
+            circuit.measure(2, output)
+
+        result = run_ensemble(simulator, [circuit], {}, shots=8, seed=0)
+        last_bit = low or (high if store_high_bit else 0)
+        assert result.counts == {f"{last_bit}{high}{low}": 8}
+        if store_high_bit:
+            assert "classical slots [2]" in result.parity_error
+        else:
+            assert result.parity_error is None
+            assert result.parity_clbits is None
+            assert parity_expectation_value(result.counts) == (-1.0 if high else 1.0)
+
+
+@pytest.mark.parametrize(("source_width", "high_bit"), [(2, 0), (2, 1), (1, 0)])
+def test_parity_tracks_individual_bits_of_a_register_store(source_width, high_bit):
+    from itertools import product
+
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr, types
+
+    aer = pytest.importorskip("qiskit_aer")
+    simulator = aer.AerSimulator()
+    for low, choice in product((0, 1), repeat=2):
+        qubits = QuantumRegister(3, "q")
+        source = ClassicalRegister(source_width, "source")
+        selector = ClassicalRegister(1, "selector")
+        output = ClassicalRegister(2, "output")
+        circuit = QuantumCircuit(qubits, source, selector, output)
+        for qubit, value in enumerate((low, choice)):
+            if value:
+                circuit.x(qubit)
+        circuit.measure(0, source[0])
+        circuit.measure(1, selector[0])
+        if high_bit:
+            circuit.store(source[1], True)
+        with circuit.if_test((selector[0], 1)) as otherwise:
+            circuit.x(2)
+            circuit.measure(2, output[1])
+        with otherwise:
+            value = expr.cast(source, types.Uint(2)) if source_width == 1 else source
+            circuit.store(output, value)
+
+        result = run_ensemble(simulator, [circuit], {}, shots=8, seed=0)
+        source_bits = f"{high_bit * 2 + low:0{source_width}b}"
+        expected = f"{choice or high_bit}{0 if choice else low} {choice} {source_bits}"
+        assert result.counts == {expected: 8}
+        output_slot = source_width + 2
+        if high_bit:
+            assert f"classical slots [{output_slot}]" in result.parity_error
+            assert result.parity_clbits is None
+        else:
+            assert result.parity_error is None
+            assert result.parity_clbits == (0, source_width, output_slot)
+            parity = parity_expectation_value(
+                result.counts, clbits=result.parity_clbits
+            )
+            assert parity == (-1.0 if low else 1.0)
 
 
 def test_optional_control_flow_store_preserves_possible_readout():

@@ -12,20 +12,20 @@ import warnings
 from collections.abc import Callable, Iterable, Mapping
 from functools import reduce
 from numbers import Integral
-from threading import Lock
 from typing import Any, Dict, Optional, Self
 
 import numpy as np
 from qiskit.circuit import ControlFlowOp, ForLoopOp, Parameter
 
+from qbalance._warnings import warning_filter_lock
 from qbalance.errors import OptionalDependencyError
 from qbalance.logging import get_logger
 from qbalance.utils import (
-    _LOOP_JUMPS,
     _classical_operands,
     _classical_store_operation,
     _contains_measurement,
     _is_inactive_control_flow,
+    _loop_jump_kind,
     _lower_literal_clbit_indices,
     _reachable_measurement_blocks,
     _readout_blocks,
@@ -37,7 +37,6 @@ from qbalance.utils import (
 )
 
 log = get_logger(__name__)
-_GENERIC_SIMULATOR_WARNING_LOCK = Lock()
 
 _AER_RUNNERS = {
     ("qiskit_aer.backends.aerbackend", "AerBackend"),
@@ -110,7 +109,9 @@ def _ensure_backend(backend: Any) -> Any:
         raise OptionalDependencyError(
             "Backend has no .run(); install qbalance[aer] to execute with AerSimulator"
         ) from e
-    return AerSimulator.from_backend(backend)
+    from qbalance.backends.aer import _aer_from_backend
+
+    return _aer_from_backend(backend, AerSimulator)
 
 
 def _is_stock_aer_simulator(backend: Any, *, include_qasm: bool = False) -> bool:
@@ -387,7 +388,7 @@ def _aer_classical_requirements(
     for operation, qubits, clbits in executable_instruction_parts(
         getattr(circuit, "data", None) or (), include_loop_jump=True
     ):
-        if operation.name in _LOOP_JUMPS:
+        if _loop_jump_kind(operation) is not None:
             # Keep the jump and drop any dead instructions that follow it.
             rewrite = True
             break
@@ -422,6 +423,7 @@ def _aer_classical_requirements(
             or _has_repeated_aer_loop_indices(operation)
             or _is_aer_uint_switch_expression(operation)
             or (nested and _aer_needs_initialize_expansion(operation))
+            or _aer_wide_literal_store(operation) is not None
             or _lower_aer_classical_operation(operation) is not operation
         )
         physical_clbits = tuple(clbit_map.get(bit, bit) for bit in clbits)
@@ -455,6 +457,26 @@ def _aer_needs_initialize_expansion(operation: Any) -> bool:
     )
 
 
+def _aer_wide_literal_store(operation: Any) -> tuple[Any, int] | None:
+    """Find register stores whose literals exceed Aer's native uint64 range."""
+    from qiskit.circuit import ClassicalRegister, Store
+    from qiskit.circuit.classical import expr, types
+
+    if type(operation) is Store:
+        target, value = operation.lvalue, operation.rvalue
+        if (
+            isinstance(target, expr.Var)
+            and isinstance(target.var, ClassicalRegister)
+            and isinstance(value, expr.Value)
+            and isinstance(value.type, types.Uint)
+            and isinstance(value.value, int)
+            and value.value >= 0
+            and 64 < value.value.bit_length() <= min(value.type.width, len(target.var))
+        ):
+            return target.var, value.value
+    return None
+
+
 def _lower_aer_out_of_range_condition(operation: Any) -> Any:
     """Prevent Aer from masking impossible legacy register comparisons."""
     condition = getattr(operation, "condition", None)
@@ -480,29 +502,117 @@ def _lower_aer_out_of_range_condition(operation: Any) -> Any:
     return operation
 
 
-def _lower_aer_bool_casts(expression: Any) -> Any:
-    """Express unsigned-integer truth as a comparison with zero for Aer."""
+def _reduce_aer_comparison_tree(
+    terms: list[Any], combine: Callable[[Any, Any], Any]
+) -> Any:
+    """Keep comparisons shallow because Aer visits their expressions recursively."""
+    while len(terms) > 1:
+        tail = terms[-1:] if len(terms) % 2 else []
+        terms = [
+            combine(left, right) for left, right in zip(terms[::2], terms[1::2])
+        ] + tail
+    return terms[0]
+
+
+def _lower_aer_wide_register_comparison(expression: Any) -> Any:
+    """Compare large registers without routing their bits through Aer Uint values."""
+    from qiskit.circuit import ClassicalRegister
+    from qiskit.circuit.classical import expr, types
+
+    op = expression.op
+    reverse_ordering = {
+        expr.Binary.Op.LESS: expr.Binary.Op.GREATER,
+        expr.Binary.Op.LESS_EQUAL: expr.Binary.Op.GREATER_EQUAL,
+        expr.Binary.Op.GREATER: expr.Binary.Op.LESS,
+        expr.Binary.Op.GREATER_EQUAL: expr.Binary.Op.LESS_EQUAL,
+    }
+    if (
+        op not in (expr.Binary.Op.EQUAL, expr.Binary.Op.NOT_EQUAL)
+        and op not in reverse_ordering
+    ):
+        return expression
+    register, literal = expression.left, expression.right
+    if isinstance(register, expr.Value):
+        register, literal = literal, register
+        op = reverse_ordering.get(op, op)
+    if not (
+        isinstance(register, expr.Var)
+        and isinstance(register.var, ClassicalRegister)
+        and len(register.var) > 64
+        and isinstance(literal, expr.Value)
+        and isinstance(literal.type, types.Uint)
+        and literal.type == register.type
+        and isinstance(literal.value, int)
+        and literal.value >= 0
+        and literal.value.bit_length() <= len(register.var)
+    ):
+        return expression
+
+    bits = register.var
+    negate = op in (
+        expr.Binary.Op.NOT_EQUAL,
+        expr.Binary.Op.GREATER,
+        expr.Binary.Op.GREATER_EQUAL,
+    )
+    boundary = literal.value + (
+        op in (expr.Binary.Op.LESS_EQUAL, expr.Binary.Op.GREATER)
+    )
+    if boundary.bit_length() > len(bits):
+        return expr.lift(not negate)
+    digits = f"{boundary:0{len(bits)}b}"[::-1]
+    matches = [
+        expr.lift(bit) if digit == "1" else expr.logic_not(bit)
+        for bit, digit in zip(bits, digits, strict=True)
+    ]
+    if op in reverse_ordering:
+        # In an ordered comparison the high bits decide unless they match.
+        # Compare with a strict upper bound and invert for the greater tests.
+        def combine(low: Any, high: Any) -> tuple[Any, Any]:
+            low_equal, low_less = low
+            high_equal, high_less = high
+            return (
+                expr.logic_and(high_equal, low_equal),
+                expr.logic_or(high_less, expr.logic_and(high_equal, low_less)),
+            )
+
+        _, result = _reduce_aer_comparison_tree(
+            [
+                (match, expr.logic_not(match) if digit == "1" else expr.lift(False))
+                for digit, match in zip(digits, matches, strict=True)
+            ],
+            combine,
+        )
+    else:
+        result = _reduce_aer_comparison_tree(matches, expr.logic_and)
+    return expr.logic_not(result) if negate else result
+
+
+def _lower_aer_classical_expressions(expression: Any) -> Any:
+    """Rewrite unsigned truth tests and wide comparisons for Aer."""
     from qiskit.circuit.classical import expr, types
 
     if isinstance(expression, (expr.Cast, expr.Unary)):
-        operand = _lower_aer_bool_casts(expression.operand)
+        operand = _lower_aer_classical_expressions(expression.operand)
         if isinstance(expression, expr.Cast):
             if isinstance(operand.type, types.Uint) and isinstance(
                 expression.type, types.Bool
             ):
-                return expr.not_equal(operand, expr.Value(0, operand.type))
+                return _lower_aer_wide_register_comparison(
+                    expr.not_equal(operand, expr.Value(0, operand.type))
+                )
             if operand is not expression.operand:
                 return expr.Cast(operand, expression.type, implicit=expression.implicit)
         elif operand is not expression.operand:
             return expr.Unary(expression.op, operand, expression.type)
     elif isinstance(expression, expr.Binary):
-        left = _lower_aer_bool_casts(expression.left)
-        right = _lower_aer_bool_casts(expression.right)
+        left = _lower_aer_classical_expressions(expression.left)
+        right = _lower_aer_classical_expressions(expression.right)
         if left is not expression.left or right is not expression.right:
-            return expr.Binary(expression.op, left, right, expression.type)
+            expression = expr.Binary(expression.op, left, right, expression.type)
+        return _lower_aer_wide_register_comparison(expression)
     elif isinstance(expression, expr.Index):
-        target = _lower_aer_bool_casts(expression.target)
-        index = _lower_aer_bool_casts(expression.index)
+        target = _lower_aer_classical_expressions(expression.target)
+        index = _lower_aer_classical_expressions(expression.index)
         if target is not expression.target or index is not expression.index:
             return expr.Index(target, index, expression.type)
     return expression
@@ -510,12 +620,20 @@ def _lower_aer_bool_casts(expression: Any) -> Any:
 
 def _lower_aer_classical_operation(operation: Any) -> Any:
     """Rewrite classical expressions for affected Aer versions."""
-    from qiskit.circuit import IfElseOp, Store, SwitchCaseOp, WhileLoopOp
+    from qiskit.circuit import (
+        ClassicalRegister,
+        IfElseOp,
+        Store,
+        SwitchCaseOp,
+        WhileLoopOp,
+    )
     from qiskit.circuit.classical import expr, types
     from qiskit.circuit.controlflow import CASE_DEFAULT
 
     def lower(expression: Any) -> Any:
-        return _lower_aer_bool_casts(_lower_literal_clbit_indices(expression))
+        return _lower_aer_classical_expressions(
+            _lower_literal_clbit_indices(expression)
+        )
 
     store = _classical_store_operation(operation)
     if store is not None:
@@ -542,6 +660,18 @@ def _lower_aer_classical_operation(operation: Any) -> Any:
                 target, operation.cases_specifier(), label=operation.label
             )
         target = operation.target
+        if (
+            isinstance(target, expr.Var)
+            and isinstance(target.var, ClassicalRegister)
+            and isinstance(target.type, types.Uint)
+            and target.type.width == len(target.var)
+            and target.type.width > 64
+        ):
+            # Aer's direct register dispatch compares every bit. Dispatch
+            # through an expression instead builds a uint64 comparison.
+            return SwitchCaseOp(
+                target.var, operation.cases_specifier(), label=operation.label
+            )
         if (
             isinstance(target, expr.Expr)
             and not isinstance(target, expr.Var)
@@ -586,7 +716,9 @@ def _lower_aer_uint_switch(
     from qiskit.circuit.classical import expr
     from qiskit.circuit.controlflow import CASE_DEFAULT, node_resources
 
-    selector = _lower_aer_bool_casts(_lower_literal_clbit_indices(operation.target))
+    selector = _lower_aer_classical_expressions(
+        _lower_literal_clbit_indices(operation.target)
+    )
     resources = node_resources(selector)
     extra = tuple(bit for bit in resources.clbits if bit not in clbits)
     clbits += extra
@@ -755,6 +887,14 @@ def _copy_aer_classical_circuit(
                 operation.definition.decompose(), qubits, clbits, inplace=True
             )
             continue
+        if (wide_store := _aer_wide_literal_store(operation)) is not None:
+            register, value = wide_store
+            digits = reversed(f"{value:0{len(register)}b}")
+            # A whole-register literal write can use equivalent Bool stores,
+            # including zeros that clear bits left over from earlier writes.
+            for bit, digit in zip(register, digits, strict=True):
+                prepared.store(bit, digit == "1")
+            continue
         store = _classical_store_operation(operation)
         if drop_vars and store is not None:
             target = store.lvalue
@@ -846,7 +986,7 @@ def _submit_backend_job(
             # GenericBackendV2 supports noiseless execution without Aer. Its
             # notice otherwise aborts submission when warnings are errors.
             # Serialize our warning contexts on Python with global filters.
-            with _GENERIC_SIMULATOR_WARNING_LOCK, warnings.catch_warnings():
+            with warning_filter_lock, warnings.catch_warnings():
                 warnings.filterwarnings(
                     "ignore",
                     message=r"(?-i:Aer not found using BasicSimulator and no noise)\Z",

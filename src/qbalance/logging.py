@@ -7,10 +7,21 @@
 from __future__ import annotations
 
 import logging
+import sys
 
 LOGGER_NAME = "qbalance"
 _LOG_FORMAT = "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
 _LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
+
+
+class _CurrentStderr:
+    """Use the current stderr when a record is written."""
+
+    def write(self, message: str) -> int:
+        return sys.stderr.write(message)
+
+    def flush(self) -> None:
+        sys.stderr.flush()
 
 
 class _FallbackHandler(logging.StreamHandler):
@@ -26,10 +37,17 @@ class _FallbackHandler(logging.StreamHandler):
     """
 
     def handle(self, record: logging.LogRecord) -> bool:
-        """Emit ``record`` unless the root logger has handlers of its own."""
-        if logging.root.handlers:
-            return False
+        """Emit ``record`` when its logging path has no application handler."""
+        logger: logging.Logger | None = logging.getLogger(record.name)
+        while logger is not None:
+            if any(handler is not self for handler in logger.handlers):
+                return False
+            logger = logger.parent if logger.propagate else None
         return bool(super().handle(record))
+
+
+_FALLBACK_HANDLER = _FallbackHandler(_CurrentStderr())
+_FALLBACK_HANDLER.setFormatter(logging.Formatter(_LOG_FORMAT, datefmt=_LOG_DATEFMT))
 
 
 def _configure_package_logger() -> None:
@@ -55,15 +73,9 @@ def _configure_package_logger() -> None:
         None.
     """
     package_logger = logging.getLogger(LOGGER_NAME)
-    if package_logger.handlers:
-        return
-    if logging.root.handlers:
-        # The application owns logging output; do not compete with it.
-        return
-
-    handler = _FallbackHandler()
-    handler.setFormatter(logging.Formatter(_LOG_FORMAT, datefmt=_LOG_DATEFMT))
-    package_logger.addHandler(handler)
+    if not package_logger.handlers and not logging.root.handlers:
+        # Logger.addHandler deduplicates the shared handler under its lock.
+        package_logger.addHandler(_FALLBACK_HANDLER)
 
 
 def get_logger(name: str = LOGGER_NAME) -> logging.Logger:

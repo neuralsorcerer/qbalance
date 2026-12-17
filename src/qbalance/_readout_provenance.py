@@ -16,8 +16,6 @@ from qiskit.circuit import ClassicalRegister, Clbit, ControlFlowOp, Measure
 from qiskit.circuit.classical import expr, types
 from qiskit.circuit.controlflow import (
     CASE_DEFAULT,
-    BreakLoopOp,
-    ContinueLoopOp,
     ForLoopOp,
     IfElseOp,
     SwitchCaseOp,
@@ -26,7 +24,9 @@ from qiskit.circuit.controlflow import (
 
 from qbalance.utils import (
     _classical_store_operation,
+    _indexset_length,
     _is_identity_store,
+    _loop_jump_kind,
     _measurement_blocks_cover_paths,
     _stored_clbits,
     bit_index,
@@ -41,6 +41,7 @@ _ZEROS = _ZERO | _MEASURED_ZERO
 _ONES = _ONE | _MEASURED_ONE
 _MEASURED = _MEASURED_ZERO | _MEASURED_ONE
 _COMPARISONS = frozenset({expr.Binary.Op.EQUAL, expr.Binary.Op.NOT_EQUAL})
+_LOGICAL = frozenset({expr.Binary.Op.LOGIC_AND, expr.Binary.Op.LOGIC_OR})
 
 _State = dict[Any, int]
 _Paths = dict[str, _State]
@@ -83,6 +84,30 @@ def _indexed_bit(node: Any, state: _State) -> Any | None:
     return None
 
 
+def _register_value_bits(value: Any) -> tuple[Clbit, ...] | None:
+    """Find the little-endian register bits still visible through Uint casts."""
+    if isinstance(value, ClassicalRegister):
+        return tuple(value)
+    if (
+        isinstance(value, expr.Var)
+        and isinstance(value.var, ClassicalRegister)
+        and isinstance(value.type, types.Uint)
+        and value.type.width == len(value.var)
+    ):
+        return tuple(value.var)
+    if (
+        isinstance(value, expr.Cast)
+        and isinstance(value.type, types.Uint)
+        and isinstance(value.operand.type, types.Uint)
+    ):
+        bits = _register_value_bits(value.operand)
+        if bits is not None:
+            # Narrowing drops high bits. Widening introduces known zero bits,
+            # so it cannot recover bits discarded by a previous cast.
+            return bits[: value.type.width]
+    return None
+
+
 def _known_value(value: Any, state: _State) -> int | None:
     """Evaluate direct reads and simple deterministic expressions when known."""
     if isinstance(value, expr.Var):
@@ -102,9 +127,10 @@ def _known_value(value: Any, state: _State) -> int | None:
         return None
     if isinstance(value, Clbit):
         return _known_bit(value, state)
-    if isinstance(value, ClassicalRegister):
+    register_bits = _register_value_bits(value)
+    if register_bits is not None:
         result = 0
-        for index, bit in enumerate(value):
+        for index, bit in enumerate(register_bits):
             known = _known_bit(bit, state)
             if known is None:
                 return None
@@ -128,10 +154,28 @@ def _known_value(value: Any, state: _State) -> int | None:
         operand = _known_value(value.operand, state)
         return int(not operand) if operand is not None else None
     if isinstance(value, expr.Binary) and value.op in _COMPARISONS:
+        operand = value.left
+        equality = value.op == expr.Binary.Op.EQUAL
+        if (
+            isinstance(operand, expr.Var)
+            and isinstance(operand.var, (Clbit, ClassicalRegister))
+            and isinstance(operand.type, (types.Bool, types.Uint))
+            and isinstance(value.right, expr.Var)
+            and operand == value.right
+        ):
+            return int(equality)
         left = _known_value(value.left, state)
         right = _known_value(value.right, state)
         if left is not None and right is not None:
-            return int((left == right) == (value.op == expr.Binary.Op.EQUAL))
+            return int((left == right) == equality)
+    if isinstance(value, expr.Binary) and value.op in _LOGICAL:
+        left = _known_value(value.left, state)
+        right = _known_value(value.right, state)
+        decisive = int(value.op == expr.Binary.Op.LOGIC_OR)
+        if decisive in (left, right):
+            return decisive
+        if left is not None and right is not None:
+            return 1 - decisive
     return None
 
 
@@ -152,16 +196,16 @@ def _one_bit_slot(value: Any, state: _State) -> Any | None:
 
 
 def _register_value_paths(
-    register: ClassicalRegister, expected: int, state: _State
+    register_bits: tuple[Clbit, ...], expected: int, state: _State
 ) -> tuple[_State | None, _State | None]:
     """Refine matching and unequal paths using the register's bit order."""
     expected = int(expected)
-    if expected < 0 or expected.bit_length() > len(register):
+    if expected < 0 or expected.bit_length() > len(register_bits):
         return None, state
 
     matching: _State = {}
     differing: _State = {}
-    for index, bit in enumerate(register):
+    for index, bit in enumerate(register_bits):
         possible = state.get(bit)
         if possible is None:
             return state, state
@@ -205,7 +249,22 @@ def _value_paths(
             equal, unequal = _value_paths(operand, reference, state)
             requires_equal = (value.op == expr.Binary.Op.EQUAL) == bool(expected)
             return (equal, unequal) if requires_equal else (unequal, equal)
+    if isinstance(value, expr.Binary) and value.op in _LOGICAL:
+        if expected not in (0, 1):
+            return None, state
+        # OR is true if either operand is true, and AND is false if either
+        # is false. The other result requires both operands to agree.
+        decisive = int(value.op == expr.Binary.Op.LOGIC_OR)
+        matching, remaining = _value_paths(value.left, decisive, state)
+        other = None
+        if remaining is not None:
+            right_match, other = _value_paths(value.right, decisive, remaining)
+            matching = _join(matching, right_match)
+        return (matching, other) if expected == decisive else (other, matching)
 
+    register_bits = _register_value_bits(value)
+    if register_bits is not None:
+        return _register_value_paths(register_bits, expected, state)
     if isinstance(value, expr.Cast) and isinstance(value.operand.type, types.Uint):
         if isinstance(value.type, types.Bool):
             if expected not in (0, 1):
@@ -217,16 +276,6 @@ def _value_paths(
             and value.type.width >= value.operand.type.width
         ):
             return _value_paths(value.operand, expected, state)
-    if isinstance(value, ClassicalRegister):
-        return _register_value_paths(value, expected, state)
-    if (
-        isinstance(value, expr.Var)
-        and isinstance(value.var, ClassicalRegister)
-        and isinstance(value.type, types.Uint)
-        and value.type.width == len(value.var)
-    ):
-        return _register_value_paths(value.var, expected, state)
-
     bit = _one_bit_slot(value, state)
     if bit is None:
         return state, state
@@ -261,20 +310,30 @@ def _after_store(operation: Any, state: _State) -> _State:
     if _is_identity_store(operation):
         return state
     target = operation.lvalue
-    value = _known_value(operation.rvalue, state)
     indexed_bit = _indexed_bit(target, state)
     known_index = indexed_bit is not None
     strong_write = isinstance(target, expr.Var) or known_index
     bits = (indexed_bit,) if known_index else tuple(_stored_clbits(operation))
+    source_bits = _register_value_bits(operation.rvalue) if strong_write else None
+    value = _known_value(operation.rvalue, state) if source_bits is None else None
     if isinstance(target, expr.Var) and isinstance(target.var, ClassicalRegister):
         # Registers are little-endian. Use the lvalue's order, independent of
         # the order in which the same bits appear in the enclosing circuit.
         bits = tuple(target.var)
     stored = {}
     for index, bit in enumerate(bits):
-        possible = _ZERO | _ONE
-        if value is not None:
+        if source_bits is not None:
+            # A register copy can determine some output bits even if other
+            # source bits are unknown. Widening writes zero above the source.
+            bit_value = (
+                _known_bit(source_bits[index], state) if index < len(source_bits) else 0
+            )
+        elif value is not None:
             bit_value = (value >> index) & 1 if strong_write else value
+        else:
+            bit_value = None
+        possible = _ZERO | _ONE
+        if bit_value is not None:
             possible = _ONE if bit_value else _ZERO
         if bit in state:
             stored[bit] = possible if strong_write else state[bit] | possible
@@ -285,8 +344,8 @@ def _paths(data: Iterable[Any], state: _State) -> _Paths:
     exits: _Paths = {}
     for entry in data:
         operation, _, cargs = instruction_parts(entry)
-        if isinstance(operation, (BreakLoopOp, ContinueLoopOp)):
-            _merge_exits(exits, {operation.name: state})
+        if (jump := _loop_jump_kind(operation)) is not None:
+            _merge_exits(exits, {jump: state})
             return exits
         if isinstance(operation, Measure):
             state = state | dict.fromkeys(cargs, _MEASURED)
@@ -391,7 +450,11 @@ def _branch_paths(
 def _loop_paths(
     operation: Any, block: Any, cargs: tuple[Any, ...], state: _State
 ) -> _State | None:
-    remaining = len(operation.params[0]) if isinstance(operation, ForLoopOp) else None
+    remaining = (
+        _indexset_length(operation.params[0])
+        if isinstance(operation, ForLoopOp)
+        else None
+    )
     if remaining == 0:
         return state
     exits: _State | None = None
@@ -442,6 +505,17 @@ def _loop_paths(
         later_entries = state = widened
 
 
+def _output_bit_state(circuit: Any) -> _State:
+    return _paths(circuit.data, dict.fromkeys(circuit.clbits, _ZERO)).get(
+        "fallthrough", {}
+    )
+
+
+def _possible_classical_one_bits(circuit: Any) -> set[Any]:
+    """Identify output bits that may hold a classical one instead of a readout."""
+    return {bit for bit, state in _output_bit_state(circuit).items() if state & _ONE}
+
+
 def measurement_parity_slots(
     circuit: Any,
 ) -> tuple[tuple[int, ...] | None, tuple[int, ...]]:
@@ -454,9 +528,7 @@ def measurement_parity_slots(
     """
     if not hasattr(circuit, "clbits") or not hasattr(circuit, "data"):
         return None, ()
-    state = _paths(circuit.data, dict.fromkeys(circuit.clbits, _ZERO)).get(
-        "fallthrough", {}
-    )
+    state = _output_bit_state(circuit)
     measured: list[int] = []
     conflicts: list[int] = []
     for bit, possible in state.items():

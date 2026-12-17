@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
-from qbalance.errors import OptionalDependencyError
+from qbalance.errors import OptionalDependencyError, QBalanceError
 from qbalance.execution.runner import (
     _complete_readout_counts,
     _register_separators,
@@ -62,9 +62,20 @@ class _CalibrationSimulator:
             if self._target is not None:
                 from qbalance.transpile.suppression import translate_twirled_instances
 
-                circuits = translate_twirled_instances(
-                    circuits, self._target, transform="M3 calibration"
-                )
+                try:
+                    circuits = translate_twirled_instances(
+                        circuits, self._target, transform="M3 calibration"
+                    )
+                except QBalanceError:
+                    # Aer can run the verified X replacement even when its
+                    # declared native basis cannot synthesize X. Restrict
+                    # this fallback to the preparation and readout circuits
+                    # that M3 generates.
+                    original = run_input if batch else [run_input]
+                    if self._x_replacement is None or not _is_mthree_calibration_batch(
+                        original
+                    ):
+                        raise
             if self._x_replacement is not None:
                 circuits = [
                     _replace_calibration_x(circuit, self._x_replacement)
@@ -151,6 +162,19 @@ def _replace_calibration_x(circuit: Any, replacement: Any) -> Any:
     return prepared
 
 
+def _is_mthree_calibration_batch(circuits: Sequence[Any]) -> bool:
+    """Check for the standard instructions used to generate M3 calibration."""
+    from qiskit.circuit import Barrier, Measure, Reset
+    from qiskit.circuit.library import XGate
+
+    allowed = (Barrier, Measure, Reset, XGate)
+    return all(
+        entry.operation.base_class in allowed and entry.operation.label is None
+        for circuit in circuits
+        for entry in circuit.data
+    )
+
+
 def _local_calibration_system(backend: Any, seed: Optional[int]) -> Any:
     """Seed locally and check calibration prep on the simulator's physical wires."""
     from qiskit.circuit.library import XGate
@@ -193,9 +217,16 @@ def _calibration_system(backend: Any, seed: Optional[int] = None) -> Any:
     Any other local simulator (``aer:`` specs, ``fake:ibm`` snapshots) is
     calibrated on itself, with every calibration job run under ``seed`` (see
     :class:`_CalibrationSimulator`).  Either way a given ``seed`` makes the
-    calibration -- and the mitigated result -- reproducible.  A hardware
-    backend is returned unchanged: its calibration must come from the device.
+    calibration -- and the mitigated result -- reproducible. Backends without
+    a run method use the same Aer fallback as execution. A runnable hardware
+    backend calibrates on the device.
     """
+    from qiskit.providers import BackendV2
+
+    if isinstance(backend, BackendV2) and not callable(getattr(backend, "run", None)):
+        from qbalance.execution.runner import _ensure_backend
+
+        backend = _ensure_backend(backend)
     if callable(getattr(backend, "configuration", None)):
         if _is_local_simulator(backend):
             return _local_calibration_system(backend, seed)
@@ -212,7 +243,9 @@ def _calibration_system(backend: Any, seed: Optional[int] = None) -> Any:
         # Without Aer, GenericBackendV2 runs noiselessly and there is no
         # readout channel to calibrate; let mthree report the problem.
         return backend
-    simulator = AerSimulator.from_backend(backend)
+    from qbalance.backends.aer import _aer_from_backend
+
+    simulator = _aer_from_backend(backend, AerSimulator)
     if isinstance(getattr(backend, "_sim", None), AerSimulator):
         # A readout-only model can omit X from its own basis. Keep the native
         # backend basis so the calibration's X preparation still executes.
@@ -225,11 +258,15 @@ def _calibration_system(backend: Any, seed: Optional[int] = None) -> Any:
 
 
 def _validated_readout_counts(counts: Mapping[str, int]) -> Dict[str, int]:
-    """Restore the count keys and convert frequencies to Python integers."""
-    return {
-        key: validate_integral("counts value", count, non_negative=True)
-        for key, count in _complete_readout_counts(counts).items()
-    }
+    """Restore full readout keys and retain the observed outcomes."""
+    observed = {}
+    for key, count in _complete_readout_counts(counts).items():
+        count = validate_integral("counts value", count, non_negative=True)
+        if count:
+            # M3 chooses the correction basis from the keys. An explicit
+            # zero bin represents the same observations as an omitted bin.
+            observed[key] = count
+    return observed
 
 
 def _without_separators(counts: Mapping[str, int]) -> Dict[str, int]:
@@ -318,7 +355,8 @@ def apply_mthree_mitigation(
     ``GenericBackendV2``, which mthree cannot calibrate, on
     ``AerSimulator.from_backend(backend)``), the counts are corrected, and
     the result is projected onto the nearest probability distribution.
-    Pass counts exactly as measured, before any untwirling.
+    Pass counts exactly as measured, before any untwirling. The correction
+    basis includes only outcomes with positive counts.
 
     Args:
         backend: Backend the counts were measured on.
@@ -344,9 +382,10 @@ def apply_mthree_mitigation(
 
     Raises:
         OptionalDependencyError: If mthree is not installed.
-        ValueError: If a count is not a non-negative integer, or if ``clbits``
-            names a bit outside the count keys, repeats a bit, or leaves out
-            a bit whose value varies between outcomes.
+        ValueError: If a count is not a non-negative integer, there are
+            no observed shots, or ``clbits`` names a bit outside the count
+            keys, repeats a bit, or leaves out a bit whose value varies
+            between outcomes.
         Exception: Whatever mthree raises when it cannot calibrate the
             backend (``GenericBackendV2`` without qiskit-aer, for one).
     """
@@ -358,6 +397,8 @@ def apply_mthree_mitigation(
         ) from e
 
     complete_counts = _validated_readout_counts(raw_counts)
+    if not complete_counts:
+        raise ValueError("raw_counts must contain at least one shot")
     layout = _KeyLayout(complete_counts, clbits)
     projected = layout.project(complete_counts)
     mit = mthree.M3Mitigation(_calibration_system(backend))
@@ -393,6 +434,7 @@ def mitigate_twirled_counts(
     instance is therefore corrected on its raw counts, untwirled with its own
     flip map, and weighted by its shot share; the combined quasi-distribution
     is projected onto the nearest probability distribution once, at the end.
+    Each correction basis includes only outcomes with positive counts.
 
     Args:
         backend: Backend the instances ran on.

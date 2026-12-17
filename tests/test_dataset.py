@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import sys
 import types
 from decimal import Decimal, localcontext
@@ -173,6 +174,67 @@ def test_save_dataset_overwrite_replaces_file_target(
     assert dataset.records[0].artifact == "fresh.qpy"
 
 
+@pytest.mark.parametrize("relative", [True, False], ids=["cwd", "ancestor"])
+def test_save_dataset_preserves_active_working_directory(
+    tmp_path, monkeypatch, relative
+):
+    from qiskit import QuantumCircuit
+
+    root = tmp_path / "dataset"
+    save_dataset(root, [QuantumCircuit(1, name="before")])
+    working = root if relative else root / "nested"
+    working.mkdir(exist_ok=True)
+
+    with monkeypatch.context() as patch:
+        patch.chdir(working)
+        with pytest.raises(ValueError, match="contains the current working directory"):
+            save_dataset(
+                Path(".") if relative else root,
+                [QuantumCircuit(1, name="after")],
+                overwrite=True,
+            )
+        assert Path.cwd().samefile(working)
+
+    assert load_dataset(root).names() == ["before"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX symlink replacement")
+def test_save_dataset_can_replace_symlink_to_working_directory(tmp_path, monkeypatch):
+    from qiskit import QuantumCircuit
+
+    root = tmp_path / "dataset"
+    save_dataset(root, [QuantumCircuit(1, name="before")])
+    link = tmp_path / "link"
+    link.symlink_to(root, target_is_directory=True)
+
+    with monkeypatch.context() as patch:
+        patch.chdir(root)
+        save_dataset(link, [QuantumCircuit(1, name="after")], overwrite=True)
+        assert Path.cwd().samefile(root)
+
+    assert load_dataset(root).names() == ["before"]
+    assert load_dataset(link).names() == ["after"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX directory removal")
+def test_save_dataset_can_replace_unrelated_absolute_path_from_removed_cwd(
+    tmp_path, monkeypatch
+):
+    from qiskit import QuantumCircuit
+
+    root = tmp_path / "dataset"
+    save_dataset(root, [QuantumCircuit(1, name="before")])
+    working = tmp_path / "working"
+    working.mkdir()
+
+    with monkeypatch.context() as patch:
+        patch.chdir(working)
+        working.rmdir()
+        save_dataset(root, [QuantumCircuit(1, name="after")], overwrite=True)
+
+    assert load_dataset(root).names() == ["after"]
+
+
 def test_save_dataset_preserves_existing_dataset_when_new_write_fails(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -269,6 +331,44 @@ def test_dataset_view_rejects_a_replaced_root(tmp_path, monkeypatch, view):
     fresh = load_dataset(root)
     assert fresh.records[0].metadata == {"revision": "new"}
     assert fresh.load_circuits()[0] == updated
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX change timestamps")
+def test_dataset_view_rejects_in_place_index_update_with_preserved_mtime(tmp_path):
+    from qiskit import QuantumCircuit, qpy
+
+    root = tmp_path / "dataset"
+    circuit = QuantumCircuit(1, name="sample")
+    circuit.x(0)
+    save_dataset(root, [circuit], [{"revision": "old"}])
+    index = root / DATASET_INDEX
+    payload = json.loads(index.read_bytes())
+    record = payload["records"][0]
+    record.pop("artifact_sha256")
+    index.write_text(json.dumps(payload), encoding="utf-8")
+    previous = load_dataset(root)
+    original_stat = index.stat()
+
+    updated = QuantumCircuit(1, name="sample")
+    updated.h(0)
+    with (root / record["artifact"]).open("wb") as handle:
+        qpy.dump(updated, handle)
+    record["metadata"]["revision"] = "new"
+    index.write_text(json.dumps(payload), encoding="utf-8")
+    os.utime(index, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+    current_stat = index.stat()
+    assert os.path.samestat(original_stat, current_stat)
+    assert current_stat.st_size == original_stat.st_size
+    assert current_stat.st_mtime_ns == original_stat.st_mtime_ns
+    if current_stat.st_ctime_ns == original_stat.st_ctime_ns:
+        pytest.skip("filesystem change timestamp did not advance")
+
+    with pytest.raises(ValueError, match="Dataset directory.*changed"):
+        previous.load_circuits()
+
+    fresh = load_dataset(root)
+    assert fresh.records[0].metadata == {"revision": "new"}
+    assert fresh.load_circuits() == [updated]
 
 
 def test_dataset_load_detects_replacement_between_circuits(tmp_path, monkeypatch):
