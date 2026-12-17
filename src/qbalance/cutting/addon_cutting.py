@@ -48,37 +48,69 @@ from qbalance.utils import (
 log = get_logger(__name__)
 
 
-def _with_cuttable_gate_matrices(circuit: Any) -> Any:
-    """Supply matrices for defined two-qubit gates the finder cannot read."""
+def _prepare_cut_search_gates(circuit: Any) -> tuple[Any, dict[int, Any]]:
+    """Supply matrices or keep two-qubit gates intact during the search."""
     from qiskit import QuantumCircuit
-    from qiskit.circuit import Gate
+    from qiskit.circuit import Gate, Instruction
     from qiskit.circuit.exceptions import CircuitError
     from qiskit.circuit.library import UnitaryGate
     from qiskit.quantum_info import Operator
 
     if not isinstance(circuit, QuantumCircuit):
-        return circuit
+        return circuit, {}
     normalized = circuit
+    originals = {}
     for index, entry in enumerate(circuit.data):
         gate = entry.operation
-        if (
-            not isinstance(gate, Gate)
-            or gate.num_qubits != 2
-            or gate.is_parameterized()
-        ):
+        if not isinstance(gate, Gate) or gate.num_qubits != 2:
             continue
-        try:
-            gate.to_matrix()
-        except CircuitError:
-            if gate.definition is None:
+
+        replacement = None
+        if not gate.is_parameterized():
+            try:
+                gate.to_matrix()
+            except CircuitError:
+                if gate.definition is not None:
+                    # Qiskit can compute a matrix from a definition the
+                    # cut finder's direct matrix lookup cannot use.
+                    replacement = UnitaryGate(
+                        Operator(gate).data, label=gate.label or gate.name
+                    )
+            else:
                 continue
-            # Qiskit can construct this matrix from the gate definition, but
-            # the cut finder only calls the gate's own to_matrix method.
-            matrix = UnitaryGate(Operator(gate).data, label=gate.label or gate.name)
-            if normalized is circuit:
-                normalized = circuit.copy()
-            normalized.data[index] = entry.replace(operation=matrix)
-    return normalized
+
+        # The add-on searches around ordinary two-qubit instructions with
+        # no decomposition, keeping their endpoints together at the gate.
+        if replacement is None:
+            replacement = Instruction(gate.name, 2, 0, [])
+        if normalized is circuit:
+            normalized = circuit.copy()
+        normalized.data[index] = entry.replace(operation=replacement)
+        originals[index] = gate
+    return normalized, originals
+
+
+def _restore_cut_search_gates(circuit: Any, originals: Mapping[int, Any]) -> Any:
+    """Put back uncut gates modeled differently during the search."""
+    if not originals:
+        return circuit
+
+    from qiskit_addon_cutting.instructions import CutWire
+    from qiskit_addon_cutting.qpd import TwoQubitQPDGate
+
+    restored = circuit.copy_empty_like()
+    source_index = 0
+    for entry in circuit.data:
+        # The add-on replaces gate cuts in place and inserts wire cuts.
+        if not isinstance(entry.operation, CutWire):
+            original = originals.get(source_index)
+            if original is not None and not isinstance(
+                entry.operation, TwoQubitQPDGate
+            ):
+                entry = entry.replace(operation=original)
+            source_index += 1
+        restored.append(entry, copy=False)
+    return restored
 
 
 def find_cuts_best_effort(
@@ -160,12 +192,13 @@ def find_cuts_best_effort(
     from qiskit.transpiler import PassManager
 
     def search(working: Any) -> tuple[Any, dict[str, Any]]:
+        normalized, originals = _prepare_cut_search_gates(working)
         cut_circuit, meta = find_cuts(
-            _with_cuttable_gate_matrices(working),
+            normalized,
             optimization=optimization,
             constraints=constraints,
         )
-        return cut_circuit, dict(meta)
+        return _restore_cut_search_gates(cut_circuit, originals), dict(meta)
 
     if isinstance(circuit, QuantumCircuit):
         if circuit.num_clbits or circuit.cregs:
@@ -174,13 +207,8 @@ def find_cuts_best_effort(
             )
         circuit, _ = _expose_defined_operations(circuit, _has_explicit_cuts)
         circuit = PassManager(_cutting_name_pass()).run(circuit)
-        markers = _cut_marker_types(circuit)
-        if markers:
-            planned, metadata = _complete_existing_cuts(
-                circuit, markers, subcircuit_qubits, search
-            )
-        else:
-            planned, metadata = search(circuit)
+        circuit = _split_cut_finder_loops(circuit, subcircuit_qubits)
+        planned, metadata = _plan_cuts(circuit, subcircuit_qubits, search)
         separated = _split_partition_barriers(planned)
         if separated is not planned:
             metadata["cuts"] = [
@@ -370,11 +398,101 @@ def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
     )
 
 
+def _split_static_cut_loop(
+    loop: Any,
+    indices: list[int],
+    width_limit: int,
+    *,
+    ignore_scheduling: bool = True,
+) -> list[tuple[Any, list[int]]] | None:
+    """Separate a static loop when each independent gate component fits."""
+    from qiskit.circuit import Barrier, Delay, ForLoopOp, Gate
+    from qiskit.converters import circuit_to_dag, dag_to_circuit
+
+    indexset, parameter, body = loop.params
+    if body.num_clbits or body.num_vars or body.num_stretches:
+        return None
+
+    topology = body.copy_empty_like()
+    for entry in body.data:
+        operation = entry.operation
+        if isinstance(operation, (Barrier, Delay)):
+            if not ignore_scheduling:
+                return None
+            continue
+        if isinstance(operation, Gate):
+            if not entry.qubits and not ignore_scheduling:
+                return None
+            topology.append(entry, copy=False)
+            continue
+        if not isinstance(operation, ForLoopOp):
+            return None
+        inner_wires = [bit_index(body, qubit) for qubit in entry.qubits]
+        inner = _split_static_cut_loop(
+            operation, inner_wires, width_limit, ignore_scheduling=ignore_scheduling
+        )
+        if inner is None:
+            return None
+        for loop_part, wires in inner:
+            topology.append(loop_part, wires, copy=False)
+
+    graph = circuit_to_dag(topology)
+    components = [
+        part
+        for part in graph.separable_circuits(remove_idle_qubits=True)
+        if part.num_qubits()
+    ]
+    if any(component.num_qubits() > width_limit for component in components):
+        return None
+    if not components and not ignore_scheduling and body.global_phase:
+        return None
+
+    split = []
+    for index, component in enumerate(components):
+        block = dag_to_circuit(component, copy_operations=False)
+        if index == 0:
+            block.global_phase = body.global_phase
+        wires = [indices[bit_index(body, qubit)] for qubit in block.qubits]
+        binder = parameter if parameter in block.parameters else None
+        split.append((ForLoopOp(indexset, binder, block, label=loop.label), wires))
+    return split
+
+
+def _split_cut_finder_loops(circuit: Any, width_limit: int) -> Any:
+    """Expose static loop components without moving any scheduling directives."""
+    from qiskit.circuit import ForLoopOp
+
+    replacements = {}
+    for index, entry in enumerate(circuit.data):
+        if (
+            not isinstance(entry.operation, ForLoopOp)
+            or len(entry.qubits) <= width_limit
+        ):
+            continue
+        wires = [bit_index(circuit, qubit) for qubit in entry.qubits]
+        split = _split_static_cut_loop(
+            entry.operation, wires, width_limit, ignore_scheduling=False
+        )
+        if split is not None:
+            replacements[index] = split
+    if not replacements:
+        return circuit
+
+    separated = circuit.copy_empty_like()
+    for index, entry in enumerate(circuit.data):
+        if index not in replacements:
+            separated.append(entry, copy=False)
+            continue
+        for operation, wires in replacements[index]:
+            separated.append(operation, wires, copy=False)
+    return separated
+
+
 def _cut_operations(
     circuit: Any, wires: Sequence[int], width_limit: int, name_normalizer: Any
 ) -> Iterable[tuple[Any, list[int]]]:
     """Expose quantum operations from instructions too wide to keep intact."""
-    from qiskit.circuit import Gate
+    from qiskit.circuit import ForLoopOp, Gate
     from qiskit_addon_cutting.qpd import TwoQubitQPDGate
 
     for inst, qargs, _ in map(instruction_parts, circuit.data):
@@ -384,6 +502,11 @@ def _cut_operations(
         # Keep gates cuttable and preserve existing markers until the add-on
         # can assign matching IDs to their partitioned halves.
         if len(indices) > width_limit and not isinstance(inst, (Gate, TwoQubitQPDGate)):
+            if isinstance(inst, ForLoopOp):
+                split = _split_static_cut_loop(inst, indices, width_limit)
+                if split is not None:
+                    yield from split
+                    continue
             definition = inst.definition
             if definition is not None:
                 if definition.num_clbits or definition.num_vars:
@@ -658,44 +781,61 @@ def _split_partition_barriers(circuit: Any) -> Any:
 def _search_around_markers(
     topology: Any,
     markers: Mapping[int, str],
+    fitting_wires: set[Any],
     search: Callable[[Any], tuple[Any, dict[str, Any]]],
 ) -> tuple[Any, dict[int, str], dict[str, Any]]:
-    """Search for additional cuts in a topology with existing wire cuts expanded."""
+    """Search outside fitting components and preserve existing cut boundaries."""
     from qiskit.circuit import Barrier
 
-    saved_markers = {}
+    preserved: dict[int, str | None] = dict(
+        zip(_cut_marker_types(topology), markers.values(), strict=True)
+    )
+    preserved.update(
+        (index, None)
+        for index, entry in enumerate(topology.data)
+        if index not in preserved
+        and len(entry.qubits) > 1
+        and not isinstance(entry.operation, Barrier)
+        and fitting_wires.issuperset(entry.qubits)
+    )
+
+    retained = {}
     working = topology
-    if markers:
-        working = topology.copy()
+    if preserved:
+        working = topology.copy_empty_like()
         labels = {
             entry.operation.label
             for entry in topology.data
             if isinstance(entry.operation, Barrier)
         }
-        for index, kind in zip(
-            _cut_marker_types(topology), markers.values(), strict=True
-        ):
-            entry = topology.data[index]
+        for index, entry in enumerate(topology.data):
+            if index not in preserved:
+                working.append(entry, copy=False)
+                continue
             # The add-on ignores barriers in its connectivity search and
-            # preserves them in the output. Keep both operand segments and
-            # the marker's position relative to neighboring gates.
+            # preserves them in the output. Keep operand segments and the
+            # instruction's position relative to neighboring gates.
             label = f"qbalance-cut-{index}"
             while label in labels:
                 label += "_"
-            saved_markers[label] = (entry.operation, kind)
-            working.data[index] = entry.replace(operation=Barrier(2, label=label))
+            retained[label] = (entry.operation, preserved[index])
+            working.append(Barrier(len(entry.qubits), label=label), entry.qubits)
 
     cut_circuit, metadata = search(working)
     kinds = _cut_marker_types(cut_circuit)
-    if saved_markers:
+    if retained:
+        restored = cut_circuit.copy_empty_like()
         for index, entry in enumerate(cut_circuit.data):
             operation = entry.operation
-            if isinstance(operation, Barrier) and operation.label in saved_markers:
-                original, kind = saved_markers.pop(operation.label)
-                kinds[index] = kind
-                cut_circuit.data[index] = entry.replace(operation=original)
-        if saved_markers:
-            raise QBalanceError("The cut finder omitted an existing cut boundary.")
+            if isinstance(operation, Barrier) and operation.label in retained:
+                original, kind = retained.pop(operation.label)
+                if kind is not None:
+                    kinds[index] = kind
+                entry = entry.replace(operation=original)
+            restored.append(entry, copy=False)
+        if retained:
+            raise QBalanceError("The cut finder omitted a retained instruction.")
+        cut_circuit = restored
     return cut_circuit, kinds, metadata
 
 
@@ -739,18 +879,27 @@ def _sampling_overhead(bases: Iterable[Any]) -> float:
     return overhead
 
 
-def _complete_existing_cuts(
+def _plan_cuts(
     circuit: Any,
-    markers: dict[int, str],
     width_limit: int,
     search: Callable[[Any], tuple[Any, dict[str, Any]]],
 ) -> tuple[Any, dict[str, Any]]:
-    """Plan on wire segments and report the cost of all marked cuts."""
+    """Plan on wire segments and report the cost of all cuts."""
     from qiskit_addon_cutting.qpd import TwoQubitQPDGate
 
+    markers = _cut_marker_types(circuit)
     topology = _expand_cut_wires(circuit)
-    if _has_oversized_component(topology, width_limit):
-        planned, kinds, metadata = _search_around_markers(topology, markers, search)
+    components = _cut_components(topology)
+    if any(component.num_qubits() > width_limit for component in components):
+        fitting_wires = {
+            wire
+            for component in components
+            if component.num_qubits() <= width_limit
+            for wire in component.qubits
+        }
+        planned, kinds, metadata = _search_around_markers(
+            topology, markers, fitting_wires, search
+        )
         result = _restore_original_wires(circuit, topology, planned, markers)
         topology = _expand_cut_wires(planned)
     else:
@@ -1071,6 +1220,40 @@ def _ordered_sampler_circuit(circuit: Any) -> Any:
     return ordered
 
 
+def _has_free_cut_parameters(circuit: Any, bound: frozenset[Any]) -> bool:
+    """Find free parameters even when Qiskit counts nested loop binders."""
+    from qiskit.circuit import BoxOp, ForLoopOp, IfElseOp, SwitchCaseOp, WhileLoopOp
+
+    if set(circuit.parameters) <= bound:
+        return False
+    remaining = circuit.copy_empty_like()
+    for entry in circuit.data:
+        operation = entry.operation
+        if isinstance(operation, ForLoopOp):
+            _, binder, body = operation.params
+            body_bound = bound if binder is None else bound | {binder}
+            if not _has_free_cut_parameters(body, body_bound):
+                continue
+        elif type(operation) in (IfElseOp, WhileLoopOp, SwitchCaseOp, BoxOp) and all(
+            not _has_free_cut_parameters(block, bound) for block in operation.blocks
+        ):
+            continue
+        remaining.append(entry, copy=False)
+    return not set(remaining.parameters) <= bound
+
+
+def _cut_sampler_input(circuit: Any, shots: int) -> Any:
+    """Account for older Qiskit counting a static loop binder as a free parameter."""
+    if not circuit.num_parameters or _has_free_cut_parameters(circuit, frozenset()):
+        return circuit
+
+    from qiskit.primitives.containers.sampler_pub import SamplerPub
+
+    # All parameters belong to their loop bodies. Submit the original circuit
+    # without assigning values to its Qiskit-managed loop variables.
+    return SamplerPub(circuit, shots=shots, validate=False)
+
+
 def _reconstruction_readouts(circuit: Any) -> dict[str, tuple[bool, ...]]:
     """Identify which slots of each reconstruction register receive a measurement."""
     registers = [
@@ -1350,7 +1533,9 @@ def run_cutting_experiment(
     results = {}
     for lab, circuits in prepared.items():
         sampler = BackendSamplerV2(backend=sampler_backend, options=options)
-        results[lab] = sampler.run(circuits).result()
+        results[lab] = sampler.run(
+            [_cut_sampler_input(circuit, shots) for circuit in circuits]
+        ).result()
     parity = _reconstruct_z_parity(experiment, results)
     if parity is not None:
         return parity

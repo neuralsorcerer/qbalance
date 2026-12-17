@@ -377,6 +377,41 @@ def test_candidate_selection_resolves_equal_rounded_scores(
     assert ranked_fast["original_index"] == 1
 
 
+def test_workload_export_preserves_the_objective_for_scaled_large_depth(
+    measured_workload, monkeypatch, tmp_path
+):
+    count = 10**325
+    depths = {0: 3 * count, 1: 2 * count, 3: count}
+
+    def compile_circuit(circuit, backend, spec, **options):
+        return [circuit], {"depth": depths[spec.optimization_level]}
+
+    monkeypatch.setattr(workload, "_compile_cached", compile_circuit)
+    slow = StrategySpec(optimization_level=0)
+    fast = StrategySpec(optimization_level=3)
+    result = measured_workload.adjust(
+        objective={"depth": 1e-100},
+        strategies=[slow, fast],
+        allow_regression=False,
+    )
+
+    assert result.selections["trial"].spec == fast
+    ranking = result.candidate_rankings()["trial"]
+    assert [row["original_index"] for row in ranking] == [1, 0]
+    assert [row["selection_score"] for row in ranking] == pytest.approx([1e225, 3e225])
+    diagnostics = result.selection_diagnostics()["trial"]
+    assert diagnostics["comparable_objective_terms"] == ["depth"]
+    assert diagnostics["objective_delta"] == pytest.approx(-1e225)
+    assert diagnostics["objective_improved"] is True
+
+    output = tmp_path / "balanced"
+    result.save(output)
+    reloaded = workload.load_balanced_workload(output)
+    assert reloaded.selections["trial"].metrics["depth"] == count
+    assert reloaded.candidate_rankings()["trial"] == ranking
+    assert reloaded.selection_diagnostics()["trial"] == diagnostics
+
+
 def test_historical_score_ties_keep_their_recorded_order():
     first = StrategySpec(optimization_level=0)
     second = StrategySpec(optimization_level=3)

@@ -118,6 +118,22 @@ def test_native_temporal_scalar_arrays_are_rejected_before_numeric_conversion(dt
         distribution.weighted_cdf([0, 1], values)
 
 
+@pytest.mark.parametrize("storage", ["float32", "object", "mixed"])
+def test_signaling_nan_is_rejected_without_cast_warnings(storage):
+    values = np.array([0x7F800001, 0x3F800000], dtype=np.uint32).view(np.float32)
+    if storage == "object":
+        values = np.fromiter([values[0], 1.0], dtype=object)
+    elif storage == "mixed":
+        values = [values[0], 1.0]
+
+    with np.errstate(invalid="warn"):
+        with pytest.raises(ValueError, match="Input samples"):
+            distribution.weighted_cdf(values)
+        with pytest.raises(ValueError, match="Weights"):
+            emd_1d([0, 1], [0], w1=values)
+        assert np.geterr()["invalid"] == "warn"
+
+
 @pytest.mark.parametrize("dtype", [np.longdouble, object])
 def test_wider_nonzero_inputs_cannot_silently_become_zero(dtype):
     too_small = np.finfo(np.longdouble).smallest_subnormal
@@ -417,6 +433,26 @@ def test_weighted_distances_preserve_the_order_of_nearby_cdf_gaps(distance, powe
 
     assert expected[0] > expected[1]
     assert measured == expected
+
+
+@pytest.mark.parametrize(("distance", "power"), [(ks_1d, 1), (emd_1d, 1), (cvm_1d, 2)])
+def test_unweighted_distances_preserve_the_order_of_nearby_cdf_gaps(distance, power):
+    expected = []
+    measured = []
+    for first_zero, first_total, second_zero, second_total in (
+        (12726, 27283, 10834, 23621),
+        (5399, 27281, 5191, 27304),
+    ):
+        gap = Fraction(first_zero, first_total) - Fraction(second_zero, second_total)
+        expected.append(float(gap**power))
+        first = np.repeat([0.0, 1.0], [first_zero, first_total - first_zero])
+        second = np.repeat([0.0, 1.0], [second_zero, second_total - second_zero])
+        with np.errstate(all="raise"):
+            measured.append(distance(first, second))
+
+    assert expected[0] > expected[1]
+    assert measured[0] > measured[1]
+    assert measured == pytest.approx(expected, rel=2e-16, abs=0.0)
 
 
 def test_weighted_distances_align_subnormal_intervals_between_extreme_endpoints():

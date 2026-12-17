@@ -884,7 +884,7 @@ def _counts_to_expval_z(
     return (even - odd) / ((even + odd) or 1)
 
 
-def _parity_weight(weight: Any) -> float | Fraction | None:
+def _parity_weight(weight: Any) -> int | float | Fraction | None:
     """Read a finite weight without narrowing supported high-precision scalars."""
     if (
         isinstance(weight, np.ndarray)
@@ -892,7 +892,7 @@ def _parity_weight(weight: Any) -> float | Fraction | None:
         and not np.ma.is_masked(weight)
     ):
         scalar = weight[()]
-        if isinstance(scalar, (Decimal, Fraction, np.longdouble)):
+        if isinstance(scalar, (Integral, Decimal, Fraction, np.longdouble)):
             weight = scalar
     if isinstance(weight, Integral) and not isinstance(weight, np.timedelta64):
         return int(weight)
@@ -956,36 +956,35 @@ def parity_expectation_value(
         weights.append(value)
         signed_weights.append(value if parity == 0 else -value)
 
-    total: float | Fraction
-    signed: float | Fraction
     if not requires_exact_sum:
         try:
-            total = fsum(weights)
-            signed = fsum(signed_weights)
-            # Rounding the sums separately can erase a rare parity class
-            # before their ratio has been evaluated.
-            requires_exact_sum = len(nonzero_parities) > 1 and abs(signed) == total
+            total_float = fsum(weights)
+            signed_float = fsum(signed_weights)
         except OverflowError:
             # The ratio can be finite even when either sum overflows.
-            requires_exact_sum = True
-    if requires_exact_sum:
-        total = sum(
-            (Fraction(*value.as_integer_ratio()) for value in weights), Fraction()
-        )
-        signed = sum(
-            (Fraction(*value.as_integer_ratio()) for value in signed_weights),
-            Fraction(),
-        )
-    if not total > 0.0:
+            pass
+        else:
+            if total_float <= 0.0:
+                raise ValueError("distribution must carry a positive total weight")
+            expectation = signed_float / total_float
+            # Rounding the sums separately can erase a rare parity class
+            # or push a representable ratio over the floating-point limit.
+            at_boundary = len(nonzero_parities) > 1 and abs(signed_float) == total_float
+            if isfinite(expectation) and not at_boundary:
+                return expectation
+
+    total = sum(
+        (Fraction(*weight.as_integer_ratio()) for weight in weights), Fraction()
+    )
+    if total <= 0:
         raise ValueError("distribution must carry a positive total weight")
+    signed = sum(
+        (Fraction(*weight.as_integer_ratio()) for weight in signed_weights), Fraction()
+    )
     try:
-        expectation = float(signed / total)
-    except OverflowError:
-        pass
-    else:
-        if isfinite(expectation):
-            return expectation
-    raise ValueError("parity expectation exceeds floating-point range")
+        return float(signed / total)
+    except OverflowError as exc:
+        raise ValueError("parity expectation exceeds floating-point range") from exc
 
 
 def _pooled_scale_counts(samples: Sequence[Mapping[str, int]]) -> Mapping[str, int]:

@@ -11,6 +11,7 @@ import types
 from decimal import Decimal
 from fractions import Fraction
 from math import ulp
+from sys import float_info
 
 import pytest
 
@@ -1126,6 +1127,34 @@ def test_mitigate_twirled_counts_preserves_mass_after_quasi_cancellation(
     assert probs["1"] == 1.0
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_mitigate_twirled_counts_cancels_with_exact_shot_shares(monkeypatch, reverse):
+    _install_fake_mthree(monkeypatch, [])
+    rare = 1e-18
+    instances = [
+        (1, {"0": 0.75, "1": 0.25}),
+        (3, {"0": -0.25, "1": 1.25}),
+        (13, {"0": rare, "1": 1.0}),
+    ]
+    expected = float(Fraction(rare) * 13 / 17)
+    if reverse:
+        instances.reverse()
+    corrections = iter(correction for _, correction in instances)
+    monkeypatch.setattr(
+        sys.modules["mthree"].M3Mitigation,
+        "apply_correction",
+        lambda *_: next(corrections),
+    )
+    probs = mthree_mod.mitigate_twirled_counts(
+        object(),
+        [{"0": shots} for shots, _ in instances],
+        [{}, {}, {}],
+        measured_qubits=[0],
+    )
+
+    assert probs == {"0": expected, "1": 1.0}
+
+
 def test_mitigate_twirled_counts_recovers_asymmetric_readout():
     """End to end: twirled instances with 20% 1->0 readout error, true 50/50."""
     pytest.importorskip("mthree")
@@ -1201,6 +1230,51 @@ def test_mthree_handles_counts_from_several_classical_registers():
     assert mthree_mod._with_separators("101", "10 1") == "10 1"
     assert mthree_mod._with_separators("101", None) == "101"
     assert mthree_mod._without_separators({"10 1": 2, "101": 1}) == {"101": 3}
+
+
+@pytest.mark.parametrize("clbits", [None, [0]])
+@pytest.mark.parametrize(
+    ("dtype", "frequency"), [("int8", 100), ("int64", 2**62), ("uint64", 2**63 + 1)]
+)
+def test_mthree_projects_numpy_integer_counts_without_overflow(
+    monkeypatch, clbits, dtype, frequency
+):
+    import numpy as np
+
+    calls: list = []
+    _install_fake_mthree(monkeypatch, calls)
+    mitigation = sys.modules["mthree"].M3Mitigation
+    solve = mitigation.apply_correction
+
+    class CorrectedCounts(dict):
+        def nearest_probability_distribution(self):
+            return self
+
+    def solve_then_project(self, counts, qubits):
+        return CorrectedCounts(solve(self, counts, qubits))
+
+    monkeypatch.setattr(mitigation, "apply_correction", solve_then_project)
+    count = np.dtype(dtype).type
+    raw = {"1 0": count(frequency), "10": count(frequency), "1 1": count(1)}
+    qubits = [0, 1] if clbits is None else [0]
+    with np.errstate(over="warn"):
+        single = mthree_mod.apply_mthree_mitigation(
+            object(), raw, qubits, clbits=clbits
+        )
+        ensemble = mthree_mod.mitigate_twirled_counts(
+            object(), [raw], [{}], qubits, clbits=clbits
+        )
+
+    common_key, rare_key = ("10", "11") if clbits is None else ("0", "1")
+    expected_counts = {common_key: 2 * frequency, rare_key: 1}
+    projected = [call[1] for call in calls if call[0] == "correct"]
+    assert projected == [expected_counts, expected_counts]
+    assert all(type(value) is int for counts in projected for value in counts.values())
+    expected_probs = {
+        "1 0": (2 * frequency) / (2 * frequency + 1),
+        "1 1": 1 / (2 * frequency + 1),
+    }
+    assert single == ensemble == expected_probs
 
 
 def test_mthree_skips_classical_bits_no_measurement_writes():
@@ -1347,6 +1421,15 @@ def test_parity_expectation_preserves_large_integer_weights(weights, expected):
     assert zne.parity_expectation_value(weights) == expected
 
 
+@pytest.mark.parametrize("dtype", ["int64", "uint64", "object"])
+def test_parity_preserves_boxed_large_integer_weights(dtype):
+    import numpy as np
+
+    even, odd = 2**53 + 1, 2**53
+    weights = {"0": np.array(even, dtype=dtype), "1": np.array(odd, dtype=dtype)}
+    assert zne.parity_expectation_value(weights) == (even - odd) / (even + odd)
+
+
 @pytest.mark.parametrize(
     ("weights", "expected"),
     [
@@ -1390,6 +1473,21 @@ def test_parity_rejects_an_unrepresentable_normalized_quasiprobability(large):
         ValueError, match="parity expectation exceeds floating-point range"
     ):
         zne.parity_expectation_value(weights)
+
+
+def test_parity_uses_exact_sums_when_rounded_weights_overflow_the_ratio():
+    largest = float_info.max
+    adjustment = 3 * ulp(largest) / 16
+    weights = {
+        "000": largest / 2,
+        "001": -largest / 2,
+        "011": -adjustment,
+        "010": adjustment,
+        "101": 1.0 - 2**-53,
+        "110": 2**-55,
+    }
+
+    assert zne.parity_expectation_value(weights) == largest
 
 
 @pytest.mark.parametrize(("rare", "common", "sign"), [("1", "0", 1), ("0", "1", -1)])

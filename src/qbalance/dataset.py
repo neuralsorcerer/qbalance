@@ -39,6 +39,7 @@ from qbalance.logging import get_logger
 from qbalance.utils import (
     _circuit_schedule,
     _grant_directory_owner_access,
+    _unique_json_object,
     dump_json,
     linked_path_targets,
     load_json,
@@ -71,7 +72,8 @@ def _load_qasm_snapshot(payload: bytes, path: Path) -> Any:
     from qiskit import qasm2
 
     options = {
-        "include_path": (*qasm2.LEGACY_INCLUDE_PATH, path.parent),
+        # Qiskit expands a leading tilde in include paths. Keep this parent literal.
+        "include_path": (*qasm2.LEGACY_INCLUDE_PATH, path.absolute().parent),
         "custom_instructions": qasm2.LEGACY_CUSTOM_INSTRUCTIONS,
         "custom_classical": qasm2.LEGACY_CUSTOM_CLASSICAL,
     }
@@ -315,7 +317,8 @@ class CircuitDataset:
                     else:
                         loaded = load_qpy(qpy, BytesIO(payload))
                 elif payload is None:
-                    loaded = [QuantumCircuit.from_qasm_file(str(path))]
+                    # Read the same literal path that the index validated.
+                    loaded = [QuantumCircuit.from_qasm_file(str(path.absolute()))]
                 else:
                     loaded = [_load_qasm_snapshot(payload, path)]
                 if loaded and rec.schedule is not None:
@@ -619,10 +622,13 @@ def _normalize_metadata_entry(index: int, metadata: Any) -> Dict[str, Any]:
             f"metadata entry at index {index} must be JSON-serializable."
         ) from exc
     try:
-        normalized = json.loads(json.dumps(metadata, allow_nan=False, sort_keys=True))
+        normalized = json.loads(
+            json.dumps(metadata, allow_nan=False, sort_keys=True),
+            object_pairs_hook=_unique_json_object,
+        )
     except (TypeError, ValueError, RecursionError) as exc:
         raise ValueError(
-            f"metadata entry at index {index} must be JSON-serializable."
+            f"metadata entry at index {index} must be JSON-serializable. {exc}"
         ) from exc
 
     if not isinstance(normalized, dict):  # Defensive: root was checked above.

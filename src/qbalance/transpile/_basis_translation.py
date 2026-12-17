@@ -12,13 +12,13 @@ from typing import Any
 from qiskit import QuantumCircuit
 from qiskit.circuit import ControlFlowOp, EquivalenceLibrary, ForLoopOp, Gate, Parameter
 from qiskit.circuit.equivalence_library import SessionEquivalenceLibrary
-from qiskit.circuit.library import SwapGate, UGate
+from qiskit.circuit.library import HamiltonianGate, SwapGate, UGate
 from qiskit.converters import circuit_to_dag
 from qiskit.dagcircuit import DAGCircuit
 from qiskit.passmanager import BaseController
 from qiskit.transpiler import Target
 from qiskit.transpiler.exceptions import TranspilerError
-from qiskit.transpiler.passes import BasisTranslator
+from qiskit.transpiler.passes import BasisTranslator, GatesInBasis
 from qiskit.transpiler.preset_passmanagers import generate_translation_passmanager
 
 from qbalance.transpile._synthesis_switch import _basis_with_switch_labels
@@ -408,6 +408,44 @@ def _basis_with_nested_swap_repair(
         return translated
 
     return translate
+
+
+def _check_hamiltonian_basis(task: GatesInBasis) -> Callable[[DAGCircuit], Any]:
+    run: Callable[[DAGCircuit], Any] = task.run
+    target = task._target
+    if (
+        target is None
+        or "hamiltonian" not in target.operation_names
+        or not isinstance(target.operation_from_name("hamiltonian"), HamiltonianGate)
+    ):
+        return run
+    basis = CheckTargetAliasBasis(target)
+
+    @wraps(run)
+    def check(dag: DAGCircuit) -> Any:
+        if not dag.count_ops(recurse=True).get("hamiltonian"):
+            return run(dag)
+        # The stock parameter checker compares the Hamiltonian array as
+        # a scalar. Check the actual gate and its physical wires instead.
+        task.property_set["all_gates_in_basis"] = basis._in_basis(
+            dag, tuple(range(dag.num_qubits()))
+        )
+        return None
+
+    return check
+
+
+def preserve_hamiltonian_basis(preset: Any) -> None:
+    """Keep matrix-valued gates out of Qiskit's scalar basis check."""
+    if (stage := preset.optimization) is None:
+        return
+    tasks = [stage.to_flow_controller()]
+    while tasks:
+        task = tasks.pop()
+        if type(task) is GatesInBasis and "run" not in vars(task):
+            task.run = _check_hamiltonian_basis(task)
+        elif isinstance(task, BaseController):
+            tasks.extend(getattr(task, "tasks", ()))
 
 
 def preserve_sparse_bounded_u_basis(preset: Any) -> None:

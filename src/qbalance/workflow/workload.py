@@ -148,6 +148,9 @@ class BalancedWorkload:
     _evaluated_artifacts: dict[str, _EvaluatedArtifact] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+    _evaluated_records: dict[str, DatasetCircuitRecord] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     def summary(self) -> str:
         """Return a plain-text comparison of the baseline and the selection.
@@ -435,8 +438,10 @@ class BalancedWorkload:
             NotADirectoryError: If ``out_dir`` exists but is not a directory.
             ValueError: If ``overwrite`` is not a boolean or overwriting would
                 delete this workload's own dataset. Also raised when a copied
-                artifact does not match its recorded digest or QASM includes
-                cannot be resolved.
+                artifact does not match its recorded digest, an evaluated
+                record's format or schedule has changed, QASM includes cannot
+                be resolved, the dataset has invalid or duplicate names, or
+                results have missing or unknown circuit names.
         """
         overwrite = validate_flag("overwrite", overwrite)
         out_dir = Path(out_dir)
@@ -467,77 +472,12 @@ class BalancedWorkload:
 
     def _write_to(self, out_dir: Path) -> None:
         """Write the workload's files into the empty directory ``out_dir``."""
-        self.dataset._verify_root()
-        # Copy this workload's artifacts, plus selection metadata
-        dataset_out = out_dir / "dataset"
-        dataset_out.mkdir(parents=True, exist_ok=True)
-        dataset_mode = _grant_directory_owner_access(dataset_out)
-        copied_records = _unique_export_records(self.dataset.records)
-        reserved_artifacts = {
-            normalize("NFC", record.artifact.casefold()) for record in copied_records
-        }
-        for index, (original, copied) in enumerate(
-            zip(self.dataset.records, copied_records, strict=True)
-        ):
-            source = self.dataset.root / original.artifact
-            destination = dataset_out / copied.artifact
-            try:
-                shutil.copy2(source, destination)
-            except OSError:
-                self.dataset._verify_root()
-                raise
-            if copied.format in ("qpy", "qasm"):
-                # Verify the actual copy in case the source changed after the
-                # index was loaded or while the artifact was being copied.
-                copied_mode = _grant_staged_file_read(destination)
-                try:
-                    with destination.open("rb") as handle:
-                        payload = handle.read() if copied.format == "qasm" else None
-                        digest = (
-                            stable_hash_bytes(payload)
-                            if payload is not None
-                            else hashlib.file_digest(handle, "sha256").hexdigest()
-                        )
-                finally:
-                    if copied_mode is not None:
-                        destination.chmod(copied_mode, follow_symlinks=False)
-                try:
-                    copied._verify_artifact_digest(digest)
-                    evaluated = self._evaluated_artifacts.get(original.name)
-                    if evaluated is not None and digest != evaluated.sha256:
-                        raise ValueError(
-                            f"{copied.format.upper()} file changed after evaluation"
-                        )
-                    if payload is not None and _has_custom_qasm_includes(payload):
-                        copied_records[index] = _export_qasm_with_includes(
-                            copied,
-                            source,
-                            destination,
-                            payload,
-                            reserved_artifacts,
-                            (
-                                evaluated.include_circuit
-                                if evaluated is not None
-                                else None
-                            ),
-                        )
-                    elif not copied._has_artifact_digest():
-                        copied_records[index] = replace(copied, artifact_sha256=digest)
-                except ValueError as exc:
-                    self.dataset._verify_root()
-                    raise ValueError(f"Record {copied.name!r}: {exc}") from exc
-        self.dataset._verify_root()
-        # Write an index for exactly these records.  Copying the source index
-        # instead breaks every workload built on a split(): that index still
-        # lists the other half's records, whose artifacts are not copied, so
-        # load_balanced_workload rejects its own output.
-        dataset_index = strict_json_value(_index_payload(copied_records))
-        dump_json(dataset_out / DATASET_INDEX, dataset_index)
-
-        # Save results
+        dataset = copy.copy(self.dataset)
+        dataset._verify_root()
+        dataset.records = copy.deepcopy(dataset.records)
         results = {
             "backend_spec": self.backend_spec,
-            "dataset_index_sha256": _index_digest(dataset_index),
+            "dataset_index_sha256": None,
             "objective": dict(self.objective.weights),
             "selections": {
                 name: {"spec": s.spec.model_dump(), "metrics": s.metrics}
@@ -552,38 +492,115 @@ class BalancedWorkload:
                 for name, strategies in self.evaluation_history.items()
             },
         }
-        # An infeasible candidate scores +inf in memory; written as null, so
-        # results.json stays strict JSON (strategy_failed still marks it).
-        # JSON stringifies object keys. Catch collisions such as 0 and "0"
-        # before a public artifact can silently lose a measurement correction.
-        payload = json.loads(
-            json.dumps(strict_json_value(results), allow_nan=False),
-            object_pairs_hook=_unique_json_object,
+        # Freeze the results before copying files. This also replaces non-finite
+        # metrics with null and rejects collisions when JSON stringifies keys.
+        payload = _export_json_snapshot(results)
+        _validate_workload_circuit_names(
+            _unique_workload_names(dataset.records),
+            payload["selections"],
+            payload["baseline_metrics"],
+            payload["evaluation_history"],
         )
-        # Every exported report describes the metrics a reload will see,
-        # including any extended floats narrowed by JSON serialization.
+        # Every report uses the same values a reload sees, including any
+        # extended floats narrowed by JSON serialization.
         saved = copy.copy(self)
+        saved.dataset = dataset
+        saved.backend_spec = payload["backend_spec"]
         saved.objective = Objective(payload["objective"])
         saved.baseline_metrics = {
             name: restore_measurement_flip_maps(metrics)
             for name, metrics in payload["baseline_metrics"].items()
         }
         saved.selections = {
-            name: Strategy(
-                strategy.spec,
-                restore_measurement_flip_maps(payload["selections"][name]["metrics"]),
-            )
-            for name, strategy in self.selections.items()
+            name: _strategy_from_result_entry(entry, f"selection for {name!r}")
+            for name, entry in payload["selections"].items()
         }
-        saved.evaluation_history = {
-            name: [
-                Strategy(strategy.spec, restore_measurement_flip_maps(entry["metrics"]))
-                for strategy, entry in zip(
-                    history, payload["evaluation_history"][name], strict=True
-                )
-            ]
-            for name, history in self.evaluation_history.items()
+        saved.evaluation_history = _load_evaluation_history(payload)
+
+        # Copy this workload's artifacts, plus selection metadata
+        dataset_out = out_dir / "dataset"
+        dataset_out.mkdir(parents=True, exist_ok=True)
+        dataset_mode = _grant_directory_owner_access(dataset_out)
+        copied_records = _unique_export_records(dataset.records)
+        reserved_artifacts = {
+            normalize("NFC", record.artifact.casefold()) for record in copied_records
         }
+        for index, (original, copied) in enumerate(
+            zip(dataset.records, copied_records, strict=True)
+        ):
+            evaluated_record = self._evaluated_records.get(original.name)
+            if evaluated_record is not None:
+                if copied.format != evaluated_record.format:
+                    raise ValueError(
+                        f"Record {copied.name!r}: artifact format changed after evaluation"
+                    )
+                if copied.schedule != evaluated_record.schedule:
+                    raise ValueError(
+                        f"Record {copied.name!r}: schedule changed after evaluation"
+                    )
+            source = dataset.root / original.artifact
+            destination = dataset_out / copied.artifact
+            try:
+                shutil.copy2(source, destination)
+            except OSError:
+                dataset._verify_root()
+                raise
+            if copied.format in ("qpy", "qasm"):
+                # Verify the actual copy in case the source changed after the
+                # index was loaded or while the artifact was being copied.
+                copied_mode = _grant_staged_file_read(destination)
+                try:
+                    with destination.open("rb") as handle:
+                        qasm_payload = (
+                            handle.read() if copied.format == "qasm" else None
+                        )
+                        digest = (
+                            stable_hash_bytes(qasm_payload)
+                            if qasm_payload is not None
+                            else hashlib.file_digest(handle, "sha256").hexdigest()
+                        )
+                finally:
+                    if copied_mode is not None:
+                        destination.chmod(copied_mode, follow_symlinks=False)
+                try:
+                    copied._verify_artifact_digest(digest)
+                    if evaluated_record is not None:
+                        evaluated_record._verify_artifact_digest(digest)
+                    evaluated = self._evaluated_artifacts.get(original.name)
+                    if evaluated is not None and digest != evaluated.sha256:
+                        raise ValueError(
+                            f"{copied.format.upper()} file changed after evaluation"
+                        )
+                    if qasm_payload is not None and _has_custom_qasm_includes(
+                        qasm_payload
+                    ):
+                        copied_records[index] = _export_qasm_with_includes(
+                            copied,
+                            source,
+                            destination,
+                            qasm_payload,
+                            reserved_artifacts,
+                            (
+                                evaluated.include_circuit
+                                if evaluated is not None
+                                else None
+                            ),
+                        )
+                    elif not copied._has_artifact_digest():
+                        copied_records[index] = replace(copied, artifact_sha256=digest)
+                except ValueError as exc:
+                    dataset._verify_root()
+                    raise ValueError(f"Record {copied.name!r}: {exc}") from exc
+        dataset._verify_root()
+        # Write an index for exactly these records.  Copying the source index
+        # instead breaks every workload built on a split(): that index still
+        # lists the other half's records, whose artifacts are not copied, so
+        # load_balanced_workload rejects its own output.
+        # Hash the decoded index. JSON can merge or reorder Unicode keys
+        # when it decodes surrogate pairs, even within record metadata.
+        dataset_index = _export_json_snapshot(_index_payload(copied_records))
+        dump_json(dataset_out / DATASET_INDEX, dataset_index)
+        payload["dataset_index_sha256"] = _index_digest(dataset_index)
         payload["selection_diagnostics"] = saved.selection_diagnostics()
         payload["candidate_rankings"] = strict_json_value(saved.candidate_rankings())
         (out_dir / "results.json").write_bytes(
@@ -783,6 +800,75 @@ def _format_name_set(names: Iterable[str]) -> str:
     return ", ".join(sorted(names))
 
 
+def _export_json_snapshot(value: dict[str, Any]) -> dict[str, Any]:
+    """Return the exact JSON object a reader will see, rejecting key collisions."""
+    return cast(
+        dict[str, Any],
+        json.loads(
+            json.dumps(strict_json_value(value), allow_nan=False),
+            object_pairs_hook=_unique_json_object,
+        ),
+    )
+
+
+def _unique_workload_names(records: Iterable[DatasetCircuitRecord]) -> set[str]:
+    """Ensure every input circuit can have its own result keyed by record name."""
+    names: set[str] = set()
+    for index, record in enumerate(records):
+        name = record.name
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"Record at index {index} has invalid name.")
+        if name in names:
+            raise ValueError(
+                f"Record at index {index} has duplicate circuit name: {name!r}."
+            )
+        names.add(name)
+    # Result object keys and index values share the JSON decoder's spelling.
+    # Validating names as keys also detects collisions introduced by decoding.
+    return set(_export_json_snapshot(dict.fromkeys(names)))
+
+
+def _validate_workload_circuit_names(
+    dataset_names: set[str],
+    selections: Mapping[str, Any],
+    baseline_metrics: Mapping[str, Any],
+    evaluation_history: Mapping[str, Any],
+) -> None:
+    """Require complete selections and dataset references that can be reloaded."""
+    selection_names = set(selections)
+    if unknown := selection_names - dataset_names:
+        raise ValueError(
+            "Balanced workload selections reference circuits not present in dataset: "
+            + _format_name_set(unknown)
+        )
+    if missing := dataset_names - selection_names:
+        raise ValueError(
+            "Balanced workload selections are missing dataset circuits: "
+            + _format_name_set(missing)
+        )
+    for label, records in (
+        ("baseline metrics reference", baseline_metrics),
+        ("evaluation history references", evaluation_history),
+    ):
+        if unknown := set(records) - dataset_names:
+            raise ValueError(
+                f"Balanced workload {label} circuits not present in dataset: "
+                + _format_name_set(unknown)
+            )
+
+
+def _evaluated_record_snapshot(
+    dataset: CircuitDataset,
+) -> dict[str, DatasetCircuitRecord]:
+    """Keep the evaluated record's artifact identity and timing separate from edits."""
+    return {
+        record.name: replace(
+            record, metadata={}, schedule=copy.deepcopy(record.schedule)
+        )
+        for record in dataset.records
+    }
+
+
 def _strategy_from_result_entry(entry: Any, field: str) -> Strategy:
     """Parse a saved Strategy payload containing spec and optional metrics."""
     entry_obj = _require_json_object(entry, field)
@@ -804,9 +890,7 @@ def _strategy_from_result_entry(entry: Any, field: str) -> Strategy:
     return Strategy(spec=spec, metrics=metrics)
 
 
-def _load_evaluation_history(
-    payload: Mapping[str, Any], dataset_names: set[str]
-) -> Dict[str, List[Strategy]]:
+def _load_evaluation_history(payload: Mapping[str, Any]) -> Dict[str, List[Strategy]]:
     """Load optional saved candidate evaluations, preserving legacy compatibility."""
     history_payload = payload.get("evaluation_history", {})
     if history_payload is None:
@@ -830,12 +914,6 @@ def _load_evaluation_history(
             for idx, entry in enumerate(entries)
         ]
 
-    unknown_history = set(evaluation_history) - dataset_names
-    if unknown_history:
-        raise ValueError(
-            "Balanced workload evaluation history references circuits not present in dataset: "
-            + _format_name_set(unknown_history)
-        )
     return evaluation_history
 
 
@@ -910,20 +988,6 @@ def load_balanced_workload(out_dir: Path | str) -> BalancedWorkload:
             )
         selections[name] = _strategy_from_result_entry(entry, f"selection for {name!r}")
 
-    selection_names = set(selections)
-    unknown_selections = selection_names - dataset_names
-    if unknown_selections:
-        raise ValueError(
-            "Balanced workload selections reference circuits not present in dataset: "
-            + _format_name_set(unknown_selections)
-        )
-    missing_selections = dataset_names - selection_names
-    if missing_selections:
-        raise ValueError(
-            "Balanced workload selections are missing dataset circuits: "
-            + _format_name_set(missing_selections)
-        )
-
     baseline_payload = payload.get("baseline_metrics", {})
     if baseline_payload is None:
         baseline_payload = {}
@@ -936,16 +1000,12 @@ def load_balanced_workload(out_dir: Path | str) -> BalancedWorkload:
             _require_json_object(metrics, f"baseline metrics for {name!r}")
         )
 
-    unknown_baselines = set(baseline_metrics) - dataset_names
-    if unknown_baselines:
-        raise ValueError(
-            "Balanced workload baseline metrics reference circuits not present in dataset: "
-            + _format_name_set(unknown_baselines)
-        )
+    evaluation_history = _load_evaluation_history(payload)
+    _validate_workload_circuit_names(
+        dataset_names, selections, baseline_metrics, evaluation_history
+    )
 
-    evaluation_history = _load_evaluation_history(payload, dataset_names)
-
-    return BalancedWorkload(
+    workload = BalancedWorkload(
         dataset=dataset,
         backend_spec=backend_spec,
         selections=selections,
@@ -953,6 +1013,8 @@ def load_balanced_workload(out_dir: Path | str) -> BalancedWorkload:
         objective=objective,
         evaluation_history=evaluation_history,
     )
+    workload._evaluated_records = _evaluated_record_snapshot(dataset)
+    return workload
 
 
 @dataclass
@@ -1061,7 +1123,8 @@ class Workload:
             ValueError: If the workload has no target, or an argument is
                 invalid (``search`` not ``"grid"``/``"bandit"``, a count that is
                 not a positive integer, a negative seed or warmup, a
-                non-boolean ``allow_regression``, or no candidates).
+                non-boolean ``allow_regression``, or no candidates), or the
+                dataset has invalid or duplicate circuit names.
             QBalanceError: If the backend spec cannot be resolved, or no
                 candidate of some circuit is feasible.
         """
@@ -1099,6 +1162,12 @@ class Workload:
             raise ValueError(
                 "objective must be an Objective, a metric-to-weight mapping, or None"
             )
+        # Keep this evaluation's ordered records, including the artifact
+        # digests and schedule sidecars, independent of later source edits.
+        dataset = copy.copy(self.dataset)
+        dataset.records = copy.deepcopy(self.dataset.records)
+        _unique_workload_names(dataset.records)
+
         backend = resolve_backend(self.backend_spec)
         # Calibrations change under an unchanged name and spec (daily, on
         # hardware), and layouts and error estimates derive from them.
@@ -1106,11 +1175,7 @@ class Workload:
         plugins = _transpiler_plugin_fingerprint()
         backend_key = (
             None
-            if (
-                calibration == "unknown"
-                or plugins is None
-                or not _uses_standard_equivalences()
-            )
+            if calibration == "unknown" or plugins is None
             else f"{self.backend_spec}|cal={calibration}|plugins={plugins}"
         )
         rng = np.random.default_rng(seed)
@@ -1137,16 +1202,13 @@ class Workload:
         baseline_metrics: Dict[str, Dict[str, Any]] = {}
         evaluation_history: Dict[str, List[Strategy]] = {}
 
-        # Keep this evaluation's ordered records, including the artifact
-        # digests and schedule sidecars, independent of later source edits.
-        dataset = copy.copy(self.dataset)
-        dataset.records = copy.deepcopy(self.dataset.records)
         circuits, evaluated_artifacts = dataset._load_for_evaluation()
         if len(circuits) != len(dataset.records):
             raise RuntimeError(
                 "Dataset load_circuits() returned a circuit count that does not match "
                 "the number of dataset records"
             )
+        evaluated_records = _evaluated_record_snapshot(dataset)
 
         # Baseline (single default spec), evaluated through the same pipeline
         # as every candidate: with execute=True it runs too, so the regression
@@ -1274,6 +1336,7 @@ class Workload:
             evaluation_history=evaluation_history,
         )
         balanced._evaluated_artifacts = evaluated_artifacts
+        balanced._evaluated_records = evaluated_records
         return balanced
 
 
@@ -1837,7 +1900,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 
 # Bump when compilation output, cache keys, or artifact transport changes.
-_COMPILE_CACHE_VERSION = 76
+_COMPILE_CACHE_VERSION = 77
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:
@@ -2079,7 +2142,10 @@ def _calibration_fingerprint(backend: Any) -> str:
 
 
 def _transpiler_plugin_fingerprint() -> str | None:
-    """Identify Qiskit compiler plugins and the effective SABRE trial counts."""
+    """Identify Qiskit compiler plugins, settings, and equivalence rules."""
+    equivalences = _standard_equivalences_fingerprint()
+    if equivalences is None:
+        return None
     plugins: list[tuple[str, str, str, str, str]] = []
     providers: dict[Distribution, tuple[str, str]] = {}
     try:
@@ -2111,15 +2177,20 @@ def _transpiler_plugin_fingerprint() -> str | None:
         return None
     # Keep discovery order for plugins registered under the same name.
     return stable_hash_str(
-        repr((sabre_trials, sorted(plugins, key=lambda plugin: plugin[:2])))
+        repr(
+            (equivalences, sabre_trials, sorted(plugins, key=lambda plugin: plugin[:2]))
+        )
     )
 
 
-def _uses_standard_equivalences() -> bool:
-    """Check whether translations use Qiskit's versioned equivalence rules."""
-    # Applications can add or replace definitions without changing the
-    # circuit, backend or installed versions in the cache key.
+_last_equivalence_fingerprint: tuple[Any, tuple[Any, ...], str] | None = None
+
+
+def _standard_equivalences_fingerprint() -> str | None:
+    """Identify the translation rules when the session matches the standard library."""
+    global _last_equivalence_fingerprint
     try:
+        from qiskit.circuit import Parameter
         from qiskit.circuit.equivalence_library import (
             SessionEquivalenceLibrary,
             StandardEquivalenceLibrary,
@@ -2127,14 +2198,67 @@ def _uses_standard_equivalences() -> bool:
 
         session = SessionEquivalenceLibrary.graph
         standard = StandardEquivalenceLibrary.graph
-        return bool(
-            session.num_nodes() == standard.num_nodes()
-            and session.num_edges() == standard.num_edges()
-            and session.nodes() == standard.nodes()
-            and session.weighted_edge_list() == standard.weighted_edge_list()
+        nodes = session.nodes()
+        edges = session.weighted_edge_list()
+        if not (nodes == standard.nodes() and edges == standard.weighted_edge_list()):
+            return None
+
+        # Applications can change the two libraries together. Qiskit assigns
+        # a new rule index on each registration. Rules without dependencies
+        # have no graph edge carrying that index, so bypass the cache for them.
+        edge_order = tuple(
+            (source, destination, edge.index, edge.num_gates)
+            for source, destination, edge in edges
         )
-    except (AttributeError, ImportError, TypeError, ValueError):
-        return False
+        if len({entry[2] for entry in edge_order}) != sum(
+            len(node.equivs) for node in nodes
+        ):
+            return None
+        revision = (
+            tuple((node.key.name, node.key.num_qubits) for node in nodes),
+            edge_order,
+        )
+        cached = _last_equivalence_fingerprint
+        if (
+            cached is not None
+            and cached[0] is SessionEquivalenceLibrary
+            and cached[1] == revision
+        ):
+            return cached[2]
+
+        circuits = []
+        bindings = []
+        for node in nodes:
+            rules = []
+            for equivalence in node.equivs:
+                circuit = equivalence.circuit.copy(name="equivalence")
+                if not cache_safe_circuit(circuit):
+                    return None
+                # Packaged rule parameters get fresh UUIDs in every process.
+                circuit.assign_parameters(
+                    {
+                        parameter: Parameter(
+                            f"qbalance_equivalence_{position}",
+                            uuid=uuid5(NAMESPACE_OID, str(position)),
+                        )
+                        for position, parameter in enumerate(circuit.parameters)
+                    },
+                    inplace=True,
+                )
+                circuits.append(circuit)
+                rules.append(tuple(param.name for param in equivalence.params))
+            bindings.append(tuple(rules))
+        fingerprint = stable_hash_str(
+            repr((revision, bindings, fingerprint_circuit(circuits)))
+        )
+        _last_equivalence_fingerprint = (
+            SessionEquivalenceLibrary,
+            revision,
+            fingerprint,
+        )
+        return fingerprint
+    except Exception:
+        return None
 
 
 def _qiskit_version() -> str:

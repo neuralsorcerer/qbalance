@@ -4,26 +4,71 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Exact transport for sparse observable Pauli evolution operators."""
+"""QPY compatibility for Pauli evolution gates."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import cache
 from struct import Struct
 from typing import Any
 
 import numpy as np
 
-_INVALID = "Invalid QBalance QPY sparse evolution record"
+_INVALID = "Invalid QBalance QPY Pauli evolution record"
 _SPARSE_FIELDS = Struct("!IQQQQ")
 _WIDTHS = (8, 2, 4, 8)
 _DTYPES = (np.complex128, np.uint16, np.uint32, np.uint64)
+_BIT_GENERATORS = {
+    kind.__name__: kind
+    for kind in (
+        np.random.MT19937,
+        np.random.PCG64,
+        np.random.PCG64DXSM,
+        np.random.Philox,
+        np.random.SFC64,
+    )
+}
+DriftGenerators = dict[int, tuple[dict[str, Any], np.random.Generator]]
 
 
-def needs_sparse_evolution_transport(operation: Any) -> bool:
+@cache
+def _lie_trotter_writer_type() -> type[Any]:
+    from qiskit.synthesis.evolution import LieTrotter as QiskitLieTrotter
+
+    # QPY records the class name and settings, then instantiates the named
+    # Qiskit class. Include the option missing from the native settings.
+    class LieTrotter(QiskitLieTrotter):
+        @property
+        def settings(self) -> dict[str, Any]:
+            return {**super().settings, "preserve_order": self.preserve_order}
+
+    return LieTrotter
+
+
+def pauli_evolution_for_native_qpy(operation: Any) -> Any:
+    from qiskit.synthesis.evolution import LieTrotter
+
+    synthesis = operation.synthesis
+    if type(synthesis) is not LieTrotter or synthesis.preserve_order:
+        return operation
+    settings = synthesis.settings
+    if settings.get("preserve_order") is False:
+        return operation
+    operation = operation.copy()
+    operation.synthesis = _lie_trotter_writer_type()(
+        **{**settings, "preserve_order": False}
+    )
+    return operation
+
+
+def needs_pauli_evolution_transport(operation: Any) -> bool:
     from qiskit import qpy
     from qiskit.quantum_info import SparseObservable
+    from qiskit.synthesis.evolution import QDrift
 
+    if type(operation.synthesis) is QDrift:
+        return True
     if qpy.QPY_VERSION >= 17:
         return False
     operators = operation.operator
@@ -32,14 +77,69 @@ def needs_sparse_evolution_transport(operation: Any) -> bool:
     return any(isinstance(operator, SparseObservable) for operator in operators)
 
 
-def encode_sparse_evolution(operation: Any, record: dict[str, Any]) -> list[Any]:
+def _json_rng_state(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _json_rng_state(item) for key, item in value.items()}
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.integer):
+        return int(value)
+    return value
+
+
+def _restore_drift_generator(
+    record: dict[str, Any], generators: DriftGenerators
+) -> np.random.Generator:
+    index = record.get("rng_id")
+    state = record.get("rng_state")
+    if type(index) is not int or index < 0 or not isinstance(state, dict):
+        raise ValueError(_INVALID)
+    if index in generators:
+        saved_state, generator = generators[index]
+        if state != saved_state:
+            raise ValueError(_INVALID)
+        return generator
+
+    name = state.get("bit_generator")
+    kind = _BIT_GENERATORS.get(name) if isinstance(name, str) else None
+    if kind is None:
+        raise ValueError(_INVALID)
+    bit_generator = kind(0)
+    try:
+        bit_generator.state = state
+    except (OverflowError, KeyError, TypeError, ValueError) as error:
+        raise ValueError(_INVALID) from error
+    generator = np.random.Generator(bit_generator)
+    generators[index] = state, generator
+    return generator
+
+
+def encode_pauli_evolution(
+    operation: Any, record: dict[str, Any], register_rng: Callable[[Any], int]
+) -> list[Any]:
     from qiskit.quantum_info import SparseObservable
     from qiskit.synthesis import evolution
 
-    synthesis = type(operation.synthesis)
+    strategy = operation.synthesis
+    synthesis = type(strategy)
     if getattr(evolution, synthesis.__name__, None) is not synthesis:
-        raise ValueError("QPY sparse evolution requires a Qiskit synthesis strategy")
-    record.update(synthesis=synthesis.__name__, settings=operation.synthesis.settings)
+        raise ValueError("QPY Pauli evolution requires a Qiskit synthesis strategy")
+    settings = dict(strategy.settings)
+    if synthesis is evolution.LieTrotter and not strategy.preserve_order:
+        settings["preserve_order"] = False
+    if synthesis is evolution.QDrift:
+        # ProductFormula includes a generic order argument that QDrift's
+        # constructor does not accept. Save the live generator state too.
+        settings.pop("order", None)
+        bit_generator = strategy.rng.bit_generator
+        kind = type(bit_generator)
+        if kind is not _BIT_GENERATORS.get(kind.__name__):
+            raise ValueError("QPY QDrift transport requires a NumPy bit generator")
+        record.update(
+            rng_id=register_rng(bit_generator),
+            rng_state=_json_rng_state(bit_generator.state),
+        )
+    record.update(synthesis=synthesis.__name__, settings=settings)
 
     params = [operation.time]
     operators = operation.operator
@@ -65,8 +165,11 @@ def encode_sparse_evolution(operation: Any, record: dict[str, Any]) -> list[Any]
     return params
 
 
-def decode_sparse_evolution(
-    constructor: type[Any], params: Sequence[Any], record: dict[str, Any]
+def decode_pauli_evolution(
+    constructor: type[Any],
+    params: Sequence[Any],
+    record: dict[str, Any],
+    generators: DriftGenerators,
 ) -> Any:
     from qiskit.quantum_info import SparseObservable, SparsePauliOp
     from qiskit.synthesis import evolution
@@ -123,6 +226,11 @@ def decode_sparse_evolution(
         index += 4
     if index != len(params):
         raise ValueError(_INVALID)
+    if synthesis is evolution.QDrift:
+        settings = dict(settings)
+        settings.pop("order", None)
+        if "rng_id" in record or "rng_state" in record:
+            settings["seed"] = _restore_drift_generator(record, generators)
     return constructor(
         decoded if grouped else decoded[0],
         time=params[0],

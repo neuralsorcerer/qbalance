@@ -10,11 +10,13 @@ import inspect
 import re
 import warnings
 from collections.abc import Callable, Iterable, Mapping
+from functools import reduce
 from numbers import Integral
 from threading import Lock
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Self
 
 import numpy as np
+from qiskit.circuit import ControlFlowOp, ForLoopOp, Parameter
 
 from qbalance.errors import OptionalDependencyError
 from qbalance.logging import get_logger
@@ -29,6 +31,7 @@ from qbalance.utils import (
     _readout_blocks,
     _replace_control_flow_blocks,
     _static_indexed_clbit,
+    _statically_reachable_blocks,
     executable_instruction_parts,
     validate_integral,
 )
@@ -51,6 +54,36 @@ _COUNT_DIGITS = re.compile(r"[01]+|0[bB][01]+|0[xX][0-9a-fA-F]+")
 # The odd 64-bit golden-ratio increment spaces nearby stream indices far
 # apart while visiting every seed in Aer's signed 64-bit interval.
 _SIMULATOR_SEED_STRIDE = 0x9E3779B97F4A7C15
+
+
+class _AerLoopIndex(int):
+    """Expose an ordinal to Aer's jump labels and the original value to Qiskit."""
+
+    ordinal: int
+
+    def __new__(cls, value: int, ordinal: int) -> Self:
+        index = super().__new__(cls, value)
+        index.ordinal = ordinal
+        return index
+
+    def __format__(self, specification: str) -> str:
+        return super().__format__(specification) if specification else str(self.ordinal)
+
+    def __reduce__(self) -> tuple[type[Self], tuple[int, int]]:
+        return type(self), (int(self), self.ordinal)
+
+
+class _AerRepeatedForLoop(ForLoopOp):
+    """Keep Aer's submission-only iteration labels across Qiskit circuit copies."""
+
+    # Qiskit's packed ForLoopOp stores bare integer indices. Keep the
+    # Python operation so copies also keep the per-iteration labels.
+    _control_flow_type = None
+
+    def replace_blocks(self, blocks: Iterable[Any]) -> Self:
+        (body,) = blocks
+        indices, binder, _ = self.params
+        return type(self)(indices, binder, body, label=self.label)
 
 
 def _offset_simulator_seed(seed: int, offset: int) -> int:
@@ -112,7 +145,7 @@ def _prepare_aer_pulse_aliases(backend: Any, circuits: Iterable[Any]) -> list[An
         return prepared
 
     from qiskit import QuantumCircuit
-    from qiskit.circuit import CircuitInstruction, ControlFlowOp, ControlledGate
+    from qiskit.circuit import CircuitInstruction, ControlledGate
     from qiskit.circuit.library import (
         CXGate,
         CYGate,
@@ -285,7 +318,7 @@ def _prepare_aer_pulse_aliases(backend: Any, circuits: Iterable[Any]) -> list[An
 
 
 def _prepare_aer_classical_circuits(backend: Any, circuits: Iterable[Any]) -> list[Any]:
-    """Prepare classical declarations for the affected versions of Aer."""
+    """Prepare control-flow circuits for affected versions of Aer."""
     prepared = list(circuits)
     if not any(
         (cls.__module__, cls.__name__) in _AER_RUNNERS for cls in type(backend).__mro__
@@ -317,16 +350,31 @@ def _prepare_aer_circuits(backend: Any, circuits: Iterable[Any]) -> list[Any]:
     return _prepare_aer_pulse_aliases(backend, prepared)
 
 
+def _has_symbolic_global_phase(circuit: Any) -> bool:
+    return bool(getattr(getattr(circuit, "global_phase", None), "parameters", ()))
+
+
 def _aer_classical_requirements(
     circuit: Any, clbit_map: Mapping[Any, Any] | None = None
 ) -> tuple[bool, bool, bool]:
     """Find unsupported declarations, unsafe reads, and instructions to rewrite."""
+    nested = clbit_map is not None
+    rewrite = nested and _has_symbolic_global_phase(circuit)
     has_vars = getattr(circuit, "num_vars", 0) > 0
     has_control_flow = getattr(circuit, "has_control_flow_op", None)
-    if not has_vars and callable(has_control_flow) and not has_control_flow():
+    if (
+        not rewrite
+        and not has_vars
+        and callable(has_control_flow)
+        and not has_control_flow()
+    ):
         count_ops = getattr(circuit, "count_ops", None)
-        if callable(count_ops) and {"store", "aer_store"}.isdisjoint(count_ops()):
-            return False, False, False
+        if callable(count_ops):
+            names = count_ops()
+            if {"store", "aer_store"}.isdisjoint(names) and (
+                not nested or "initialize" not in names
+            ):
+                return False, False, False
 
     from qiskit.circuit.classical import expr, types
     from qiskit.circuit.controlflow import node_resources
@@ -336,7 +384,6 @@ def _aer_classical_requirements(
     has_bool = has_vars and any(
         isinstance(var.type, types.Bool) for var in circuit.iter_vars()
     )
-    rewrite = False
     for operation, qubits, clbits in executable_instruction_parts(
         getattr(circuit, "data", None) or (), include_loop_jump=True
     ):
@@ -344,6 +391,9 @@ def _aer_classical_requirements(
             # Keep the jump and drop any dead instructions that follow it.
             rewrite = True
             break
+        lowered = _lower_aer_out_of_range_condition(operation)
+        rewrite = rewrite or lowered is not operation
+        operation = lowered
         if _is_inactive_control_flow(operation):
             rewrite = True
             continue
@@ -368,6 +418,10 @@ def _aer_classical_requirements(
             rewrite
             or (literal_condition is not None and len(blocks) < len(operation.blocks))
             or _classical_control_needs_anchor(operation, qubits, blocks)
+            or _has_unused_aer_loop_binder(operation)
+            or _has_repeated_aer_loop_indices(operation)
+            or _is_aer_uint_switch_expression(operation)
+            or (nested and _aer_needs_initialize_expansion(operation))
             or _lower_aer_classical_operation(operation) is not operation
         )
         physical_clbits = tuple(clbit_map.get(bit, bit) for bit in clbits)
@@ -390,6 +444,40 @@ def _classical_control_needs_anchor(
     return (
         not qubits and bool(blocks) and name in {"if_else", "switch_case", "while_loop"}
     )
+
+
+def _aer_needs_initialize_expansion(operation: Any) -> bool:
+    """Match the initializer forms Aer expands before native assembly."""
+    from qiskit.circuit.library import Initialize
+
+    return isinstance(operation, Initialize) and (
+        len(operation.params) == 1 or not isinstance(operation.params[0], complex)
+    )
+
+
+def _lower_aer_out_of_range_condition(operation: Any) -> Any:
+    """Prevent Aer from masking impossible legacy register comparisons."""
+    condition = getattr(operation, "condition", None)
+    if not isinstance(condition, tuple):
+        return operation
+
+    from qiskit.circuit import ClassicalRegister, IfElseOp, WhileLoopOp
+    from qiskit.circuit.classical import expr
+
+    if not isinstance(operation, (IfElseOp, WhileLoopOp)):
+        return operation
+    register, expected = condition
+    if (
+        isinstance(register, ClassicalRegister)
+        and isinstance(expected, Integral)
+        and (expected < 0 or int(expected).bit_length() > len(register))
+    ):
+        # A classical register is unsigned. Its value cannot equal this
+        # literal, even if the low bits match Aer's masked operand.
+        if isinstance(operation, IfElseOp):
+            return IfElseOp(expr.lift(False), *operation.blocks, label=operation.label)
+        return WhileLoopOp(expr.lift(False), operation.blocks[0], label=operation.label)
+    return operation
 
 
 def _lower_aer_bool_casts(expression: Any) -> Any:
@@ -476,7 +564,173 @@ def _lower_aer_classical_operation(operation: Any) -> Any:
     return operation
 
 
-def _copy_aer_classical_circuit(circuit: Any, *, drop_vars: bool) -> Any:
+def _is_aer_uint_switch_expression(operation: Any) -> bool:
+    """Detect unsigned switch selectors that Aer cannot compare directly."""
+    from qiskit.circuit import SwitchCaseOp
+    from qiskit.circuit.classical import expr, types
+
+    return (
+        isinstance(operation, SwitchCaseOp)
+        and isinstance(operation.target, expr.Expr)
+        and not isinstance(operation.target, expr.Var)
+        and isinstance(operation.target.type, types.Uint)
+    )
+
+
+def _lower_aer_uint_switch(
+    operation: Any, qubits: tuple[Any, ...], clbits: tuple[Any, ...]
+) -> tuple[Any, tuple[Any, ...]]:
+    """Run computed switch selectors as mutually exclusive Aer conditions."""
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Clbit, IfElseOp
+    from qiskit.circuit.classical import expr
+    from qiskit.circuit.controlflow import CASE_DEFAULT, node_resources
+
+    selector = _lower_aer_bool_casts(_lower_literal_clbit_indices(operation.target))
+    resources = node_resources(selector)
+    extra = tuple(bit for bit in resources.clbits if bit not in clbits)
+    clbits += extra
+    fallback = None
+    cases = tuple(operation.cases_specifier())
+    for index, (labels, block) in reversed(tuple(enumerate(cases))):
+        if extra:
+            # An explicitly constructed switch can omit selector bits from
+            # its case wires. Only the new conditional wrappers read them.
+            block = block.copy()
+            block.add_bits([Clbit() for _ in extra])
+        if CASE_DEFAULT in labels:
+            if index:
+                fallback = block
+                continue
+            condition = expr.lift(True)
+        else:
+            condition = reduce(
+                expr.logic_or,
+                (
+                    expr.equal(selector, expr.Value(label, selector.type))
+                    for label in labels
+                ),
+                expr.lift(False),
+            )
+        branch = IfElseOp(condition, block, fallback)
+        if index == 0:
+            branch.label = operation.label
+            return branch, clbits
+        # Put later cases inside the false arm. An earlier case can update
+        # the selector, so independent conditional instructions are unsafe.
+        fallback = QuantumCircuit(
+            list(qubits),
+            list(clbits),
+            *resources.cregs,
+            captures=(*branch.iter_captured_vars(), *branch.iter_captured_stretches()),
+        )
+        fallback.append(branch, qubits, clbits, copy=False)
+    raise AssertionError("SwitchCaseOp must have at least one case")
+
+
+def _has_repeated_aer_loop_indices(operation: Any) -> bool:
+    """Detect loops for which Aer generates duplicate jump destinations."""
+    if not isinstance(operation, ForLoopOp):
+        return False
+    indices = operation.params[0]
+    return not isinstance(indices, range) and len(indices) != len(set(indices))
+
+
+def _uses_loop_parameter(circuit: Any, binder: Parameter) -> bool:
+    """Find uses of a parameter that the current loop can bind."""
+    if binder not in circuit.parameters:
+        return False
+    if binder in getattr(circuit.global_phase, "parameters", ()):
+        return True
+    for entry in circuit.data:
+        operation = entry.operation
+        if _is_inactive_control_flow(operation):
+            continue
+        if isinstance(operation, ForLoopOp) and operation.params[1] == binder:
+            # A nested loop owns its binder. Older Qiskit includes that
+            # declaration in the containing circuit's parameter view.
+            continue
+        if isinstance(operation, ControlFlowOp):
+            if any(_uses_loop_parameter(block, binder) for block in operation.blocks):
+                return True
+        elif any(
+            binder in getattr(parameter, "parameters", ())
+            for parameter in getattr(operation, "params", ())
+        ):
+            return True
+    return False
+
+
+def _has_unused_aer_loop_binder(operation: Any) -> bool:
+    """Detect loop parameters that Aer cannot bind in the remaining body."""
+    if not isinstance(operation, ForLoopOp):
+        return False
+    _, binder, body = operation.params
+    return isinstance(binder, Parameter) and not _uses_loop_parameter(body, binder)
+
+
+def _can_break_current_loop(body: Any) -> bool:
+    """Check for a reachable break of this loop, excluding nested loop exits."""
+    from qiskit.circuit import BreakLoopOp, WhileLoopOp
+
+    for operation, _, _ in executable_instruction_parts(
+        body.data, include_loop_jump=True, resolve_literals=True
+    ):
+        if isinstance(operation, BreakLoopOp):
+            return True
+        if isinstance(operation, ControlFlowOp) and not isinstance(
+            operation, (ForLoopOp, WhileLoopOp)
+        ):
+            blocks, _ = _statically_reachable_blocks(operation)
+            if any(_can_break_current_loop(block) for block in blocks):
+                return True
+    return False
+
+
+def _lower_aer_for_loop(operation: Any) -> Iterable[Any]:
+    """Prepare Aer's static loop binders and per-iteration labels."""
+    if not isinstance(operation, ForLoopOp):
+        yield operation
+        return
+
+    indices, binder, body = operation.params
+    repeated = _has_repeated_aer_loop_indices(operation)
+    if _has_unused_aer_loop_binder(operation) or (binder is None and repeated):
+        # Aer tries to bind an explicitly declared but unused parameter.
+        # Ordinals preserve the iteration count and the original break scope.
+        if repeated:
+            indices = range(len(indices))
+        yield ForLoopOp(indices, None, body, label=operation.label)
+        return
+    if not repeated or not isinstance(binder, Parameter):
+        yield operation
+        return
+    if _can_break_current_loop(body):
+        # Aer 0.16–0.18 formats each value to name its continue label,
+        # then binds that value to the parameter. Give the two uses separate
+        # representations so a break still exits the entire loop.
+        labelled = tuple(
+            _AerLoopIndex(value, ordinal) for ordinal, value in enumerate(indices)
+        )
+        yield _AerRepeatedForLoop(labelled, binder, body, label=operation.label)
+        return
+
+    start = 0
+    seen: set[int] = set()
+    for position, value in enumerate(indices):
+        if value in seen:
+            yield ForLoopOp(
+                indices[start:position], binder, body, label=operation.label
+            )
+            start = position
+            seen.clear()
+        seen.add(value)
+    yield ForLoopOp(indices[start:], binder, body, label=operation.label)
+
+
+def _copy_aer_classical_circuit(
+    circuit: Any, *, drop_vars: bool, nested: bool = False
+) -> Any:
     """Copy a circuit with compatible classical storage and branch wiring for Aer."""
     from qiskit.circuit import Qubit
     from qiskit.circuit.classical import expr
@@ -484,10 +738,22 @@ def _copy_aer_classical_circuit(circuit: Any, *, drop_vars: bool) -> Any:
     # Aer allocates Bool declarations using a type width that Bool lacks.
     # Since no standalone values are read, their writes can also be omitted.
     prepared = circuit.copy_empty_like(vars_mode="drop" if drop_vars else "alike")
+    if nested and _has_symbolic_global_phase(circuit):
+        # Aer flattens the block's instructions and discards its global phase.
+        # Remove that phase before checking which loop parameters it can bind.
+        prepared.global_phase = 0
     for operation, qubits, clbits in executable_instruction_parts(
         circuit.data, include_loop_jump=True
     ):
+        operation = _lower_aer_out_of_range_condition(operation)
         if _is_inactive_control_flow(operation):
+            continue
+        if nested and _aer_needs_initialize_expansion(operation):
+            # Aer expands these encodings at the root, then flattens control
+            # flow. Expand the same definition here before that step.
+            prepared.compose(
+                operation.definition.decompose(), qubits, clbits, inplace=True
+            )
             continue
         store = _classical_store_operation(operation)
         if drop_vars and store is not None:
@@ -501,16 +767,18 @@ def _copy_aer_classical_circuit(circuit: Any, *, drop_vars: bool) -> Any:
             selected = None
             if operation.name == "if_else" and literal_condition is not None:
                 selected = 0 if literal_condition else 1
-            copies = [
-                # Aer assembles both arms. Preserve their common wires but
-                # remove instructions and declarations from a dead arm.
-                (
-                    block.copy_empty_like(vars_mode="drop")
-                    if selected is not None and index != selected
-                    else _copy_aer_classical_circuit(block, drop_vars=drop_vars)
-                )
-                for index, block in enumerate(blocks)
-            ]
+            copies = []
+            for index, block in enumerate(blocks):
+                if selected is not None and index != selected:
+                    # Keep the shared wires, and remove the dead arm's
+                    # instructions, declarations, and unobservable phase.
+                    child = block.copy_empty_like(vars_mode="drop")
+                    child.global_phase = 0
+                else:
+                    child = _copy_aer_classical_circuit(
+                        block, drop_vars=drop_vars, nested=True
+                    )
+                copies.append(child)
             if not qubits and (
                 _classical_control_needs_anchor(operation, qubits, blocks)
                 or any(block.num_qubits for block in copies)
@@ -527,7 +795,11 @@ def _copy_aer_classical_circuit(circuit: Any, *, drop_vars: bool) -> Any:
             label = operation.label
             operation = operation.replace_blocks(copies)
             operation.label = label
-        prepared.append(_lower_aer_classical_operation(operation), qubits, clbits)
+        if _is_aer_uint_switch_expression(operation):
+            operation, clbits = _lower_aer_uint_switch(operation, qubits, clbits)
+        operation = _lower_aer_classical_operation(operation)
+        for lowered in _lower_aer_for_loop(operation):
+            prepared.append(lowered, qubits, clbits)
     return prepared
 
 
@@ -622,7 +894,7 @@ def _aer_job_backend(job: Any, run: Callable[..., Any]) -> Any:
 def _can_trim_aer_circuit(circuit: Any) -> bool:
     """Check that no instruction depends on the width of its enclosing circuit."""
     from qiskit import QuantumCircuit
-    from qiskit.circuit import ControlFlowOp
+    from qiskit.circuit import Store
     from qiskit.circuit.library import GlobalPhaseGate
 
     if (
@@ -633,6 +905,9 @@ def _can_trim_aer_circuit(circuit: Any) -> bool:
         return False
     for entry in circuit.data:
         operation = entry.operation
+        if type(operation) is Store:
+            # Stores address classical resources, which the trim preserves.
+            continue
         if (
             operation.name.startswith(("save_", "set_"))
             or operation.name in ("snapshot", "store", "aer_store")
@@ -687,19 +962,35 @@ def _trim_unused_aer_suffix(circuit: Any) -> Any:
 def _backend_job_result(
     job: Any, run: Callable[..., Any], run_input: Any, options: Dict[str, Any]
 ) -> Any:
-    """Retry a native Aer control-flow load failure without wire truncation."""
+    """Recover Aer control flow from truncation and idle-wire memory failures."""
     result = job.result()
     if getattr(result, "success", None) is not False:
         return result
 
     from qiskit.result import Result
 
-    if (
-        not isinstance(result, Result)
-        or result.results != []
-        or not isinstance(result.status, str)
-        or result.status not in _AER_TRUNCATION_ERRORS
-    ):
+    if not isinstance(result, Result):
+        return result
+
+    circuits = run_input if isinstance(run_input, (list, tuple)) else (run_input,)
+    truncation_failure = (
+        result.results == []
+        and isinstance(result.status, str)
+        and result.status in _AER_TRUNCATION_ERRORS
+    )
+    memory_failure = (
+        bool(result.results)
+        and len(result.results) == len(circuits)
+        and all(
+            entry.success is False
+            and entry.shots == 0
+            and not entry.data.to_dict()
+            and isinstance(status := getattr(entry, "status", None), str)
+            and status.startswith("ERROR: Insufficient memory to run circuit ")
+            for entry in result.results
+        )
+    )
+    if not (truncation_failure or memory_failure):
         return result
 
     simulator = _aer_job_backend(job, run)
@@ -712,9 +1003,7 @@ def _backend_job_result(
         return result
 
     from qiskit import QuantumCircuit
-    from qiskit.circuit import ControlFlowOp
 
-    circuits = run_input if isinstance(run_input, (list, tuple)) else (run_input,)
     if not any(
         isinstance(circuit, QuantumCircuit)
         and any(isinstance(entry.operation, ControlFlowOp) for entry in circuit.data)
@@ -722,8 +1011,9 @@ def _backend_job_result(
     ):
         return result
 
-    # Aer retains control-flow markers after dropping their unreachable wires.
-    # This status means circuit loading failed before any experiment executed.
+    # Aer can retain control-flow markers after dropping their unused wires,
+    # or allocate those wires when it cannot truncate. Neither failure has
+    # produced shots, so a retry can reuse the original simulator seeds.
     retry_input = run_input
     from qiskit_aer.noise import NoiseModel
 
@@ -743,16 +1033,21 @@ def _backend_job_result(
         # Disabling truncation uses the full declared width, so omit any
         # provably unused trailing wires without changing physical indices.
         trimmed = [_trim_unused_aer_suffix(circuit) for circuit in circuits]
-        if any(
+        changes = tuple(
             original is not prepared
             for original, prepared in zip(circuits, trimmed, strict=True)
-        ):
+        )
+        if memory_failure and not all(changes):
+            return result
+        if any(changes):
             if isinstance(run_input, list):
                 retry_input = trimmed
             elif isinstance(run_input, tuple):
                 retry_input = tuple(trimmed)
             else:
                 retry_input = trimmed[0]
+    if memory_failure and retry_input is run_input:
+        return result
     try:
         retry = simulator.run(
             retry_input, **{**options, "enable_truncation": False}

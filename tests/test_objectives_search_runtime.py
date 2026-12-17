@@ -536,6 +536,27 @@ def test_objective_copies_input_weights_at_init():
     assert obj.score({"depth": 3}) == 6.0
 
 
+@pytest.mark.parametrize("boxed", [False, True])
+def test_objective_skips_invalid_array_weights_after_pickle_round_trip(boxed):
+    import pickle
+
+    array = np.array([2.0])
+    weight = array
+    if boxed:
+        weight = np.empty((), dtype=object)
+        weight[()] = array
+    objective = Objective({"depth": 1.0, "two_qubit_ops": weight})
+    metrics = {"depth": 4, "two_qubit_ops": 7}
+    assert objective.score(metrics) == 4.0
+
+    array.resize((), refcheck=False)
+    restored = pickle.loads(pickle.dumps(objective))
+
+    assert np.isnan(objective.weights["two_qubit_ops"])
+    assert np.isnan(restored.weights["two_qubit_ops"])
+    assert restored.score(metrics) == objective.score(metrics) == 4.0
+
+
 def test_objective_ignores_overflowing_weight_values():
 
     huge = 10**400
@@ -548,6 +569,25 @@ def test_objective_ignores_overflowing_metric_values():
     huge = 10**400
     obj = Objective({"depth": 2.0, "huge_metric": 1.0})
     assert obj.score({"depth": 3, "huge_metric": huge}) == 6.0
+
+
+def test_objective_scales_integer_count_before_checking_for_overflow():
+    objective = Objective({"depth": 2.0**-100})
+
+    assert objective.score({"depth": 2**1100}) == 2.0**1000
+
+
+@pytest.mark.parametrize("make_integer", [int, np.int64, np.asarray])
+def test_objective_keeps_integer_detail_until_after_cancellation(make_integer):
+    objective = Objective({"depth": 1.0, "reference_depth": -1.0})
+    reference = 2**53
+
+    assert (
+        objective.score(
+            {"depth": make_integer(reference + 1), "reference_depth": reference}
+        )
+        == 1.0
+    )
 
 
 def test_objective_skips_non_finite_product_terms():
@@ -840,6 +880,26 @@ def test_bandit_keeps_first_candidate_when_all_features_match():
     candidates = [StrategySpec(seed_transpiler=seed) for seed in (7, 3)]
     searcher = BanditSearcher()
     assert searcher.propose(candidates, rng=np.random.default_rng(0)) == candidates[0]
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_bandit_preserves_unobserved_draw_with_a_maximum_shared_intercept(seed):
+    limits = np.finfo(float)
+    low = StrategySpec(optimization_level=0)
+    high = StrategySpec(optimization_level=1)
+    searcher = BanditSearcher(alpha=limits.max, sigma2=limits.smallest_subnormal)
+    searcher.observe(low, limits.max)
+
+    # The observation updates only the intercept, which is common to both
+    # candidates. The untouched slope still follows its prior distribution.
+    z = np.random.default_rng(seed).standard_normal(len(_featurize(low)))
+    slope = z[1] / np.sqrt(limits.max)
+    assert slope != 0
+    expected = high if slope < 0 else low
+    with np.errstate(all="raise"):
+        for candidates in ((low, high), (high, low)):
+            rng = np.random.default_rng(seed)
+            assert searcher.propose(candidates, rng=rng) is expected
 
 
 def test_bandit_proposal_ranks_close_candidates_independently_of_pool_order():

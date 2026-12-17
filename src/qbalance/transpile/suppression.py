@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from importlib import import_module
-from math import isclose, isfinite, lcm, pi
+from math import isclose, isfinite, pi
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 import numpy as np
@@ -598,7 +598,9 @@ def _aligned_pulse_duration(length: float, dt: float, alignment: int) -> bool:
     )
 
 
-def _target_dd_qubits(target: Any, pulses: List[Any]) -> list[int] | None:
+def _target_dd_qubits(
+    target: Any, pulses: List[Any], durations: Any = None
+) -> list[int] | None:
     """Find physical qubits with delay support and timing for every DD pulse."""
     supports = getattr(target, "instruction_supported", None)
     num_qubits = getattr(target, "num_qubits", None)
@@ -608,7 +610,8 @@ def _target_dd_qubits(target: Any, pulses: List[Any]) -> list[int] | None:
 
     from qiskit.transpiler.exceptions import TranspilerError
 
-    durations = get_durations()
+    if durations is None:
+        durations = get_durations()
     dt = durations.dt
     alignment = getattr(target, "pulse_alignment", 1)
     if dt is None or not isfinite(dt) or dt <= 0 or alignment <= 0:
@@ -637,7 +640,10 @@ def _target_dd_qubits(target: Any, pulses: List[Any]) -> list[int] | None:
 
 
 def _compatible_dd_sequence(
-    dd_seq: List[Any], supported_ops: set[str], target: Any = None
+    dd_seq: List[Any],
+    supported_ops: set[str],
+    target: Any = None,
+    durations: Any = None,
 ) -> List[Any]:
     """Return a DD sequence that can be represented by the target basis."""
     if not supported_ops:
@@ -650,7 +656,7 @@ def _compatible_dd_sequence(
         names = {_gate_name(gate) for gate in gates}
         if not names <= supported_ops:
             return False
-        timed_qubits = _target_dd_qubits(target, gates)
+        timed_qubits = _target_dd_qubits(target, gates, durations)
         if timed_qubits is not None:
             return bool(timed_qubits)
         if not callable(instruction_supported) or num_qubits is None:
@@ -695,7 +701,9 @@ _DD_SEQUENCE_LABELS = {
 }
 
 
-def resolve_dd_sequence(backend: Any, sequence: str = "XY4") -> List[Any]:
+def resolve_dd_sequence(
+    backend: Any, sequence: str = "XY4", *, durations: Any = None
+) -> List[Any]:
     """Return the DD gates ``build_dd_pass_manager`` pads idle time with.
 
     The requested sequence is replaced by a fully supported echo when the
@@ -705,7 +713,7 @@ def resolve_dd_sequence(backend: Any, sequence: str = "XY4") -> List[Any]:
     target = getattr(backend, "target", None)
     if target is None:
         return _compatible_dd_sequence(dd_seq, _backend_basis_gates(backend))
-    return _compatible_dd_sequence(dd_seq, _operation_names(target), target)
+    return _compatible_dd_sequence(dd_seq, _operation_names(target), target, durations)
 
 
 def dd_sequence_label(gates: List[Any]) -> str:
@@ -722,59 +730,49 @@ def _make_pass(factory: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return factory(*args)
 
 
-def _append_timing_alignment(pass_manager: Any, target: Any) -> None:
-    """Align scheduled operations, checking acquisition times separately."""
+def _append_timing_alignment(
+    pass_manager: Any, target: Any, durations: Any = None
+) -> None:
+    """Align each scheduled operation using the grid for its instruction type."""
     pulse_alignment = getattr(target, "pulse_alignment", 1)
     acquire_alignment = getattr(target, "acquire_alignment", 1)
     if pulse_alignment == acquire_alignment == 1:
         return
 
-    from qiskit.passmanager import ConditionalController
-    from qiskit.transpiler.passes import ConstrainedReschedule
-
     from qbalance.transpile._dd_padding import RepairScheduledOverlaps
 
-    pass_manager.append(ConstrainedReschedule(target=target))
-    if pulse_alignment != acquire_alignment:
-
-        def misaligned_acquisition(properties: Any) -> bool:
-            return any(
-                node.name in {"measure", "reset"} and start % acquire_alignment
-                for node, start in properties["node_start_time"].items()
-            )
-
-        # Some Qiskit versions use pulse alignment for acquisition operations.
-        # Use a grid satisfying both constraints only when acquisition stays off-grid.
-        common_alignment = lcm(pulse_alignment, acquire_alignment)
-        strict = ConstrainedReschedule(
-            acquire_alignment=common_alignment,
-            pulse_alignment=common_alignment,
-            target=target,
-        )
-        strict.acquire_align = strict.pulse_align = common_alignment
-        pass_manager.append(
-            ConditionalController(strict, condition=misaligned_acquisition)
-        )
-
-    pass_manager.append(RepairScheduledOverlaps(target))
+    # Qiskit's rescheduler can move gates onto the acquisition grid before
+    # the dependency repair sees their original, valid pulse start times.
+    pass_manager.append(RepairScheduledOverlaps(target, durations))
 
 
-def build_timing_pass_manager(target: Any) -> Any:
+def build_timing_pass_manager(target: Any, *, durations: Any = None) -> Any:
     """Rebuild a physical circuit's schedule after twirling changes it."""
     from qiskit.transpiler import PassManager
     from qiskit.transpiler.passes import ALAPScheduleAnalysis, PadDelay
 
-    from qbalance.transpile._dd_padding import preserve_padding_clbits
+    from qbalance.transpile._dd_padding import (
+        pad_with_durations,
+        preserve_padding_clbits,
+    )
 
     aliases, restore = _target_alias_passes(target, calibrate=True)
-    manager = PassManager([*aliases, ALAPScheduleAnalysis(target=target)])
-    _append_timing_alignment(manager, target)
-    manager.append([PadDelay(target=target), *restore])
+    scheduler = ALAPScheduleAnalysis(
+        durations=durations, target=target if durations is None else None
+    )
+    pad = PadDelay(target=target)
+    if durations is not None:
+        pad_with_durations(pad, durations)
+    manager = PassManager([*aliases, scheduler])
+    _append_timing_alignment(manager, target, durations)
+    manager.append([pad, *restore])
     preserve_padding_clbits(manager)
     return manager
 
 
-def build_dd_pass_manager(backend: Any, sequence: str = "XY4") -> Any:
+def build_dd_pass_manager(
+    backend: Any, sequence: str = "XY4", *, durations: Any = None
+) -> Any:
     """Build the pass manager that pads a compiled circuit's idle time with DD.
 
     It unrolls unsupported gates on three or more qubits, translates to the
@@ -808,7 +806,7 @@ def build_dd_pass_manager(backend: Any, sequence: str = "XY4") -> Any:
             "qiskit is required for dynamical decoupling"
         ) from e
 
-    dd_seq = resolve_dd_sequence(backend, sequence)
+    dd_seq = resolve_dd_sequence(backend, sequence, durations=durations)
 
     # Qiskit recommends scheduling first, then padding idle intervals with the
     # requested DD sequence.  Modern Qiskit scheduler/padding passes accept a
@@ -832,8 +830,7 @@ def build_dd_pass_manager(backend: Any, sequence: str = "XY4") -> Any:
         )
     else:
         basis = sorted(_operation_names(target))
-        schedule_pass = _make_pass(ALAPScheduleAnalysis, target, target=target)
-        qubits = _target_dd_qubits(target, dd_seq)
+        qubits = _target_dd_qubits(target, dd_seq, durations)
         if qubits == []:
             raise QBalanceError("No target qubit can schedule the DD sequence")
         padding_options = {} if qubits is None else {"qubits": qubits}
@@ -842,14 +839,28 @@ def build_dd_pass_manager(backend: Any, sequence: str = "XY4") -> Any:
             from qbalance.transpile._dd_padding import PadAlignedDynamicalDecoupling
 
             pad = PadAlignedDynamicalDecoupling
-        dd_pass = _make_pass(
-            pad,
-            target,
-            dd_seq,
-            target=target,
-            dd_sequence=dd_seq,
-            **padding_options,
-        )
+        if durations is None:
+            schedule_pass = _make_pass(ALAPScheduleAnalysis, target, target=target)
+            dd_pass = _make_pass(
+                pad,
+                target,
+                dd_seq,
+                target=target,
+                dd_sequence=dd_seq,
+                **padding_options,
+            )
+        else:
+            from qbalance.transpile._dd_padding import pad_with_durations
+
+            schedule_pass = ALAPScheduleAnalysis(durations=durations)
+            dd_pass = pad(
+                durations=durations,
+                dd_sequence=dd_seq,
+                pulse_alignment=target.pulse_alignment,
+                **padding_options,
+            )
+            dd_pass.target = target
+            pad_with_durations(dd_pass, durations)
 
     aliases, restore = _target_alias_passes(target)
     pm = PassManager()
@@ -863,7 +874,7 @@ def build_dd_pass_manager(backend: Any, sequence: str = "XY4") -> Any:
         pm.append(timed)
     pm.append(schedule_pass)
     if target is not None:
-        _append_timing_alignment(pm, target)
+        _append_timing_alignment(pm, target, durations)
     pm.append(dd_pass)
     if restore:
         pm.append(restore)

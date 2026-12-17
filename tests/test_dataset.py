@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import sys
@@ -358,6 +359,50 @@ def test_save_dataset_copies_metadata_entries(
     expected = {"i": 1, "nested": {"value": "original"}}
     assert dataset.records[0].metadata == expected
     assert load_dataset(tmp_path / "dataset").records[0].metadata == expected
+
+
+def test_save_dataset_keeps_previous_output_when_metadata_keys_alias_in_json(tmp_path):
+    from qiskit import QuantumCircuit
+
+    root = tmp_path / "dataset"
+    circuit = QuantumCircuit(1, name="sample")
+    previous = {"tag": "original"}
+    save_dataset(root, [circuit], [previous])
+    metadata = {"nested": {"\ud83d\ude00": "surrogate pair", "\U0001f600": "scalar"}}
+
+    with pytest.raises(ValueError, match="metadata entry at index 0.*Duplicate key"):
+        save_dataset(root, [circuit], [metadata], overwrite=True)
+
+    assert load_dataset(root).records[0].metadata == previous
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["circuit", "definition"])
+@pytest.mark.parametrize(
+    "keys", [(1, "1"), ("\ud83d\ude00", "\U0001f600")], ids=["number", "unicode"]
+)
+def test_save_dataset_refuses_duplicate_qpy_metadata_keys(tmp_path, nested, keys):
+    from qiskit import QuantumCircuit
+
+    root = tmp_path / "dataset"
+    circuit = QuantumCircuit(1, name="sample")
+    circuit.x(0)
+    previous = save_dataset(root, [circuit])
+    metadata = {"wire_info": {keys[0]: "first", keys[1]: "second"}}
+    if nested:
+        body = QuantumCircuit(1, name="body")
+        body.x(0)
+        gate = body.to_gate()
+        gate.definition.metadata = metadata
+        circuit.append(gate, [0])
+    else:
+        circuit.metadata = metadata
+
+    with pytest.raises(ValueError, match="Duplicate key.*QPY circuit metadata"):
+        save_dataset(root, [circuit], overwrite=True)
+
+    (restored,) = previous.load_circuits()
+    assert restored.count_ops() == {"x": 1}
+    assert restored.metadata == {}
 
 
 def test_save_dataset_uses_fallback_name_and_empty_metadata(
@@ -1006,6 +1051,47 @@ def test_load_circuits_names_the_record_behind_an_unreadable_artifact(tmp_path):
 
     artifact.write_bytes(healthy)
     assert len(load_dataset(tmp_path / "ds").load_circuits()) == 3
+
+
+@pytest.mark.parametrize("with_digest", [False, True])
+def test_qasm_load_uses_literal_dataset_path(tmp_path, monkeypatch, with_digest):
+    from qiskit.circuit.library import XGate
+    from qiskit.quantum_info import Operator
+
+    root = tmp_path / "~"
+    root.mkdir()
+    expanded = tmp_path / "expanded"
+    expanded.mkdir()
+    monkeypatch.chdir(tmp_path)
+    original_expanduser = Path.expanduser
+
+    def isolated_expanduser(path):
+        if path.parts[:1] == ("~",):
+            return expanded.joinpath(*path.parts[1:])
+        return original_expanduser(path)
+
+    monkeypatch.setattr(Path, "expanduser", isolated_expanduser)
+
+    program = (
+        b'OPENQASM 2.0;\ninclude "qelib1.inc";\ninclude "preparation.inc";\n'
+        b"qreg q[1];\nprepare q[0];\n"
+    )
+    (root / "circuit.qasm").write_bytes(program)
+    (root / "preparation.inc").write_text("gate prepare a { x a; }", encoding="utf-8")
+    (expanded / "circuit.qasm").write_bytes(program.replace(b"prepare q[0]", b"z q[0]"))
+    (expanded / "preparation.inc").write_text(
+        "gate prepare a { z a; }", encoding="utf-8"
+    )
+    record = {"name": "test", "artifact": "circuit.qasm", "format": "qasm"}
+    if with_digest:
+        record["artifact_sha256"] = hashlib.sha256(program).hexdigest()
+    (root / DATASET_INDEX).write_text(
+        json.dumps({"records": [record]}), encoding="utf-8"
+    )
+
+    (circuit,) = load_dataset(Path("~")).load_circuits()
+
+    assert Operator(circuit) == Operator(XGate())
 
 
 def test_load_circuits_still_rejects_an_unknown_format(tmp_path):

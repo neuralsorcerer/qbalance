@@ -25,6 +25,7 @@ from qiskit.circuit.library import (
     CSGate,
     CXGate,
     CZGate,
+    HamiltonianGate,
     HGate,
     RXGate,
     RXXGate,
@@ -39,13 +40,24 @@ from qiskit.circuit.library import (
     ZGate,
     iSwapGate,
 )
-from qiskit.providers import BackendV2, Options
+from qiskit.providers import BackendV2, Options, QubitProperties
 from qiskit.providers.basic_provider import BasicSimulator
 from qiskit.providers.fake_provider import GenericBackendV2
 from qiskit.quantum_info import Operator, Statevector
-from qiskit.transpiler import CouplingMap, InstructionProperties, PassManager, Target
+from qiskit.transpiler import (
+    CouplingMap,
+    InstructionDurations,
+    InstructionProperties,
+    PassManager,
+    Target,
+)
 from qiskit.transpiler.exceptions import TranspilerError
-from qiskit.transpiler.passes import ALAPScheduleAnalysis, PadDelay, SetIOLatency
+from qiskit.transpiler.passes import (
+    ALAPScheduleAnalysis,
+    ASAPScheduleAnalysis,
+    PadDelay,
+    SetIOLatency,
+)
 
 from qbalance.backends import aer, fake
 from qbalance.errors import QBalanceError
@@ -1719,6 +1731,65 @@ def test_global_target_calibration_prices_every_qubit():
     )
 
 
+def test_compiled_error_prices_a_custom_gate_named_measure_as_a_gate():
+    definition = QuantumCircuit(1, name="measure")
+    definition.x(0)
+    gate = definition.to_gate()
+    target = Target(num_qubits=1)
+    target.add_instruction(gate, {(0,): None})
+    backend = SimpleNamespace(target=target)
+    circuit = QuantumCircuit(1)
+    circuit.append(gate, [0])
+
+    compiled, metrics = pipeline.compile_one(
+        circuit, backend, StrategySpec(optimization_level=0)
+    )
+
+    assert Operator.from_circuit(compiled).equiv(Operator(definition))
+    assert estimate_circuit_error(backend, circuit) == pytest.approx(0.001)
+    assert metrics["estimated_error"] == pytest.approx(0.001)
+
+
+def test_readout_requires_a_measure_registration_with_measurement_semantics():
+    definition = QuantumCircuit(1, name="measure")
+    definition.x(0)
+    target = Target(num_qubits=1)
+    target.add_instruction(
+        definition.to_gate(), {(0,): InstructionProperties(error=0.33)}
+    )
+    backend = SimpleNamespace(target=target)
+    circuit = QuantumCircuit(1, 1)
+    circuit.measure(0, 0)
+
+    assert estimate_circuit_error(backend, circuit) == pytest.approx(0.02)
+    assert noise_aware_initial_layout(backend, circuit) is None
+
+
+@pytest.mark.parametrize("name", ["measure", "reset"])
+def test_noise_aware_layout_places_nonmeasurement_gates_by_their_implementation(name):
+    definition = QuantumCircuit(1, name=name)
+    definition.x(0)
+    target = Target(
+        num_qubits=2,
+        qubit_properties=[QubitProperties(t1=40e-6), QubitProperties(t1=80e-6)],
+    )
+    target.add_instruction(XGate(), {(0,): None, (1,): None})
+    target.add_instruction(Measure() if name == "measure" else Reset(), {(0,): None})
+    circuit = QuantumCircuit(1)
+    circuit.append(definition.to_gate(), [0])
+
+    compiled, _ = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(optimization_level=0, layout_method=pipeline.NOISE_AWARE_LAYOUT),
+    )
+
+    assert compiled.layout.final_index_layout() == [1]
+    (entry,) = compiled.data
+    assert isinstance(entry.operation, XGate)
+    assert entry.qubits == (compiled.qubits[1],)
+
+
 def test_estimated_error_uses_calibration_for_native_wide_gates():
     target = Target(num_qubits=3)
     target.add_instruction(CCXGate(), {(0, 1, 2): InstructionProperties(error=0.4)})
@@ -1789,6 +1860,79 @@ def test_estimated_error_matches_the_exact_fixed_unitary_matrix(
     assert estimate_circuit_error(
         SimpleNamespace(target=target), circuit
     ) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "registered_time", [0.37, Parameter("time")], ids=["fixed", "parameterized"]
+)
+@pytest.mark.parametrize("level", [0, 3])
+def test_native_hamiltonian_compiles_and_uses_its_calibration(registered_time, level):
+    target = Target(num_qubits=2)
+    target.add_instruction(
+        HamiltonianGate(XGate(), registered_time),
+        {(1,): InstructionProperties(error=0.23)},
+    )
+    backend = SimpleNamespace(target=target)
+    circuit = QuantumCircuit(2, global_phase=0.27)
+    operation = HamiltonianGate(XGate(), 0.37, label="native evolution")
+    circuit.append(operation, [1])
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        backend,
+        StrategySpec(optimization_level=level, layout_method="trivial"),
+    )
+
+    (entry,) = compiled.data
+    assert isinstance(entry.operation, HamiltonianGate)
+    assert entry.operation.label == operation.label
+    assert entry.qubits == (compiled.qubits[1],)
+    assert Operator.from_circuit(compiled).data == pytest.approx(
+        Operator(circuit).data, abs=1e-14
+    )
+    assert estimate_circuit_error(backend, circuit) == pytest.approx(0.23)
+    assert metrics["estimated_error"] == pytest.approx(0.23)
+
+
+@pytest.mark.parametrize(
+    ("generator", "time", "wire"),
+    [(ZGate(), 0.37, 1), (XGate(), 0.41, 1), (XGate(), 0.37, 0)],
+    ids=["matrix", "time", "wire"],
+)
+def test_hamiltonian_calibration_requires_a_matching_matrix_time_and_wire(
+    generator, time, wire
+):
+    target = Target(num_qubits=2)
+    target.add_instruction(
+        HamiltonianGate(XGate(), 0.37),
+        {(1,): InstructionProperties(error=0.23)},
+    )
+    circuit = QuantumCircuit(2)
+    circuit.append(HamiltonianGate(generator, time), [wire])
+
+    assert estimate_circuit_error(SimpleNamespace(target=target), circuit) == (
+        pytest.approx(0.001)
+    )
+
+
+@pytest.mark.skipif(
+    not hasattr(Target, "gate_has_angle_bounds"), reason="Target has no angle bounds"
+)
+def test_hamiltonian_calibration_respects_a_bound_on_evolution_time():
+    target = Target(num_qubits=1)
+    target.add_instruction(
+        HamiltonianGate(XGate(), Parameter("time")),
+        {(0,): InstructionProperties(error=0.23)},
+        angle_bounds=[None, (0.0, 0.5)],
+    )
+    backend = SimpleNamespace(target=target)
+    within = QuantumCircuit(1)
+    within.append(HamiltonianGate(XGate(), 0.37), [0])
+    outside = QuantumCircuit(1)
+    outside.append(HamiltonianGate(XGate(), 0.7), [0])
+
+    assert estimate_circuit_error(backend, within) == pytest.approx(0.23)
+    assert estimate_circuit_error(backend, outside) == pytest.approx(0.001)
 
 
 @pytest.mark.parametrize("gate_type", [RXGate, RZGate])
@@ -2646,6 +2790,249 @@ class _AlapScheduledBackend(BackendV2):
         return "alap"
 
 
+class _BackendWithDurationOverride(_AlapScheduledBackend):
+    def __init__(self, target, x_duration):
+        super().__init__(target)
+        rows = [("measure", (0,), 8, "dt")]
+        if x_duration is not None:
+            rows.append(("x", None, x_duration, "dt"))
+        self._override = InstructionDurations(rows, dt=1e-9)
+
+    @property
+    def instruction_durations(self):
+        return self._override
+
+
+class _ProviderALAPScheduleAnalysis(ALAPScheduleAnalysis):
+    pass
+
+
+class _ProviderASAPScheduleAnalysis(ASAPScheduleAnalysis):
+    pass
+
+
+def _install_backend_duration_scheduler(
+    monkeypatch, *, use_override, override_scheduler=ALAPScheduleAnalysis
+):
+    from qiskit.passmanager import ConditionalController
+    from qiskit.transpiler.preset_passmanagers.builtin_plugins import (
+        AlapSchedulingPassManager,
+    )
+
+    def scheduling(plugin, config, optimization_level=None):
+        target_schedule = ASAPScheduleAnalysis(target=config.target)
+        override_schedule = override_scheduler(config.instruction_durations)
+        return PassManager(
+            [
+                ConditionalController(
+                    target_schedule, condition=lambda _: not use_override
+                ),
+                ConditionalController(
+                    override_schedule, condition=lambda _: use_override
+                ),
+                (
+                    PadDelay(durations=config.instruction_durations)
+                    if use_override
+                    else PadDelay(target=config.target)
+                ),
+            ]
+        )
+
+    monkeypatch.setattr(AlapSchedulingPassManager, "pass_manager", scheduling)
+
+
+@pytest.mark.parametrize(
+    ("use_override", "override_scheduler"),
+    [
+        (False, ALAPScheduleAnalysis),
+        (True, ALAPScheduleAnalysis),
+        (True, _ProviderALAPScheduleAnalysis),
+        (True, _ProviderASAPScheduleAnalysis),
+    ],
+    ids=["target", "override", "provider-alap", "provider-asap"],
+)
+@pytest.mark.parametrize("target_ticks, override_ticks", [(12, 4), (4, 12)])
+def test_compile_preserves_the_duration_table_selected_by_the_scheduler(
+    monkeypatch, use_override, override_scheduler, target_ticks, override_ticks
+):
+    target = Target(num_qubits=1, dt=1e-9)
+    target.add_instruction(
+        XGate(), {(0,): InstructionProperties(duration=target_ticks * 1e-9)}
+    )
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8e-9)})
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    _install_backend_duration_scheduler(
+        monkeypatch, use_override=use_override, override_scheduler=override_scheduler
+    )
+
+    compiled, _ = pipeline.compile_one(
+        circuit,
+        _BackendWithDurationOverride(target, override_ticks),
+        StrategySpec(optimization_level=0),
+    )
+
+    x_duration = override_ticks if use_override else target_ticks
+    assert compiled.op_start_times == [0, x_duration]
+    assert compiled._duration == x_duration + 8
+    assert target.durations().get("x", 0) == target_ticks
+
+
+@pytest.mark.parametrize(
+    ("measurement_twirl", "dd"),
+    [(False, False), (True, False), (False, True), (True, True)],
+    ids=["repair", "twirl", "dd", "twirl-and-dd"],
+)
+def test_rebuilt_schedules_use_the_preset_scheduler_duration_table(
+    monkeypatch, measurement_twirl, dd
+):
+    target = Target(num_qubits=1, dt=1e-9, pulse_alignment=4, acquire_alignment=8)
+    target.add_instruction(XGate(), {(0,): InstructionProperties(duration=12e-9)})
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8e-9)})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.delay(64, 0)
+    circuit.measure(0, 0)
+    _install_backend_duration_scheduler(
+        monkeypatch, use_override=True, override_scheduler=_ProviderALAPScheduleAnalysis
+    )
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        _BackendWithDurationOverride(target, 4),
+        StrategySpec(
+            optimization_level=0,
+            measurement_twirling=measurement_twirl,
+            dynamical_decoupling=dd,
+            dd_sequence="XX",
+            seed_suppression=0,
+        ),
+    )
+
+    available = 0
+    for entry, start in zip(compiled.data, compiled.op_start_times, strict=True):
+        operation = entry.operation
+        assert start == available
+        if isinstance(operation, XGate):
+            assert start % 4 == 0
+            available += 4
+        elif isinstance(operation, Delay):
+            available += operation.duration
+        else:
+            assert isinstance(operation, Measure)
+            assert start == 72
+            available += 8
+    assert available == compiled._duration == 80
+    assert metrics["dd_applied"] is dd
+    assert compiled.count_ops()["x"] == 1 + int(measurement_twirl) + 2 * int(dd)
+    assert target.durations().get("x", 0) == 12
+    counts = BasicSimulator().run(compiled, shots=8).result().get_counts()
+    assert apply_measurement_untwirl_counts(
+        counts, metrics["measurement_flip_map"]
+    ) == {"1": 8}
+
+
+def test_scheduler_preserves_target_durations_for_newly_inserted_pulses(monkeypatch):
+    target = Target(num_qubits=1, dt=1e-9)
+    target.add_instruction(XGate(), {(0,): InstructionProperties(duration=12e-9)})
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=16e-9)})
+    circuit = QuantumCircuit(1, 1)
+    circuit.measure(0, 0)
+    _install_backend_duration_scheduler(monkeypatch, use_override=True)
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        _BackendWithDurationOverride(target, None),
+        StrategySpec(
+            optimization_level=0, measurement_twirling=True, seed_suppression=0
+        ),
+    )
+
+    assert metrics["measurement_flip_map"] == {0: 1}
+    assert [entry.operation.name for entry in compiled.data] == ["x", "measure"]
+    assert compiled.op_start_times == [0, 12]
+    assert compiled._duration == 20
+
+
+def test_suppression_respects_a_provider_scheduler_with_custom_duration_lookup(
+    monkeypatch,
+):
+    from qiskit.transpiler.preset_passmanagers.builtin_plugins import (
+        AlapSchedulingPassManager,
+    )
+
+    target = Target(num_qubits=1, dt=1e-9)
+    target.add_instruction(XGate(), {(0,): InstructionProperties(duration=12e-9)})
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8e-9)})
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+
+    class ProviderScheduler(ALAPScheduleAnalysis):
+        def _get_node_duration(self, node, dag):
+            qubits = [dag.find_bit(bit).index for bit in node.qargs]
+            return target.durations().get(node.op, qubits)
+
+    def scheduling(plugin, config, optimization_level=None):
+        return PassManager(
+            [
+                ProviderScheduler(config.instruction_durations),
+                PadDelay(target=target),
+            ]
+        )
+
+    monkeypatch.setattr(AlapSchedulingPassManager, "pass_manager", scheduling)
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        _BackendWithDurationOverride(target, 4),
+        StrategySpec(
+            optimization_level=0, measurement_twirling=True, seed_suppression=0
+        ),
+    )
+
+    assert metrics["measurement_flip_map"] == {0: 1}
+    assert compiled.op_start_times == [0, 12, 24]
+    assert compiled._duration == 32
+
+
+@pytest.mark.parametrize("native_name", ["z", "drive_z"], ids=["canonical", "alias"])
+@pytest.mark.parametrize("dd", [False, True], ids=["rebuild", "dd"])
+def test_suppression_keeps_pulse_starts_off_the_acquisition_grid(native_name, dd):
+    target = Target(num_qubits=1, dt=1e-9, pulse_alignment=4, acquire_alignment=16)
+    pulse = InstructionProperties(duration=4e-9)
+    target.add_instruction(XGate(), {(0,): pulse})
+    target.add_instruction(ZGate(), {(0,): pulse}, name=native_name)
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8e-9)})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.z(0)
+    if dd:
+        circuit.delay(64, 0)
+    circuit.measure(0, 0)
+
+    manager = (
+        build_dd_pass_manager(SimpleNamespace(target=target), "XX")
+        if dd
+        else build_timing_pass_manager(target)
+    )
+    compiled = manager.run(circuit)
+
+    starts = [
+        (entry.operation.name, start)
+        for entry, start in zip(compiled.data, compiled.op_start_times, strict=True)
+        if not isinstance(entry.operation, Delay)
+    ]
+    assert starts[:2] == [("x", 0), (native_name, 4)]
+    measurement_start = 80 if dd else 16
+    assert starts[-1] == ("measure", measurement_start)
+    assert compiled._duration == measurement_start + 8
+    assert compiled.count_ops()["x"] == (3 if dd else 1)
+    assert all(start % 4 == 0 for _, start in starts)
+
+
 def _circuit_with_short_z_gate(delays, *, wait_after_z=False):
     circuit = QuantumCircuit(2, 2)
     circuit.x(0)
@@ -2719,6 +3106,55 @@ def test_compile_repairs_overlapping_preset_schedule_without_alignment(monkeypat
 
     assert compiled.op_start_times == [0, 16]
     assert compiled._duration == 32
+
+
+@pytest.mark.parametrize("overlap", [True, False], ids=["overlap", "roundoff"])
+def test_compile_checks_schedules_measured_in_seconds(monkeypatch, overlap):
+    from qiskit.transpiler import AnalysisPass
+
+    duration = 16e-9
+    target = Target(num_qubits=1)
+    target.add_instruction(XGate(), {(0,): InstructionProperties(duration=duration)})
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=duration)})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    preset_start = duration / 2 if overlap else nextafter(duration, 0.0)
+
+    class ShiftAcquisition(AnalysisPass):
+        def run(self, dag):
+            (measurement,) = dag.named_nodes("measure")
+            self.property_set["node_start_time"][measurement] = preset_start
+
+    generate = pipeline._generate_pm
+
+    def scheduled(backend, spec, initial_layout=None, **kwargs):
+        preset = generate(backend, spec, initial_layout=initial_layout, **kwargs)
+        preset.scheduling = PassManager(
+            [
+                ALAPScheduleAnalysis(target=target),
+                ShiftAcquisition(),
+                PadDelay(target=target),
+            ]
+        )
+        return preset
+
+    monkeypatch.setattr(pipeline, "_generate_pm", scheduled)
+    if not overlap:
+
+        def unexpected_rebuild(*args, **kwargs):
+            pytest.fail("floating-point rounding triggered schedule repair")
+
+        monkeypatch.setattr(pipeline, "build_timing_pass_manager", unexpected_rebuild)
+
+    compiled, _ = pipeline.compile_one(
+        circuit, _AlapScheduledBackend(target), StrategySpec(optimization_level=0)
+    )
+
+    assert compiled._unit == "s"
+    assert compiled.op_start_times == [0.0, duration if overlap else preset_start]
+    assert compiled._duration == pytest.approx(2 * duration)
 
 
 def _target_for_classical_writes(num_qubits, alignment, measurement_duration):
@@ -2840,6 +3276,63 @@ def test_compile_keeps_valid_schedules_with_classical_write_latency(monkeypatch)
     ]
     assert starts == [16, 24]
     assert BasicSimulator().run(compiled, shots=8).result().get_counts() == {"0": 8}
+
+
+@pytest.mark.parametrize(
+    ("measurement_twirl", "dd"),
+    [(True, False), (False, True), (True, True)],
+    ids=["measurement-twirl", "dd", "measurement-twirl-and-dd"],
+)
+def test_suppression_preserves_the_preset_scheduler_io_latency(
+    monkeypatch, measurement_twirl, dd
+):
+    target = _target_for_classical_writes(2, alignment=8, measurement_duration=16)
+    circuit = QuantumCircuit(2, 1)
+    circuit.x(0)
+    circuit.delay(64, 0)
+    circuit.measure(0, 0)
+    circuit.measure(1, 0)
+    generate = pipeline._generate_pm
+
+    def scheduled(backend, spec, initial_layout=None, **kwargs):
+        preset = generate(backend, spec, initial_layout=initial_layout, **kwargs)
+        preset.scheduling = PassManager(
+            [
+                SetIOLatency(clbit_write_latency=8, conditional_latency=5),
+                ALAPScheduleAnalysis(target=target),
+                PadDelay(target=target),
+            ]
+        )
+        return preset
+
+    monkeypatch.setattr(pipeline, "_generate_pm", scheduled)
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        _AlapScheduledBackend(target),
+        StrategySpec(
+            optimization_level=0,
+            dynamical_decoupling=dd,
+            dd_sequence="XX",
+            measurement_twirling=measurement_twirl,
+            seed_suppression=0,
+        ),
+    )
+
+    starts = [
+        start
+        for entry, start in zip(compiled.data, compiled.op_start_times, strict=True)
+        if isinstance(entry.operation, Measure)
+    ]
+    assert starts == ([96, 104] if measurement_twirl else [80, 88])
+    assert compiled._duration == (120 if measurement_twirl else 104)
+    assert compiled._clbit_write_latency == 8
+    assert compiled._conditional_latency == 5
+    assert metrics["dd_applied"] is dd
+    assert metrics["measurement_flip_map"] == ({0: 1} if measurement_twirl else {})
+    counts = BasicSimulator().run(compiled, shots=8).result().get_counts()
+    assert apply_measurement_untwirl_counts(
+        counts, metrics["measurement_flip_map"]
+    ) == {"0": 8}
 
 
 def test_dd_keeps_off_grid_idle_windows_as_plain_delays():
@@ -4650,6 +5143,47 @@ def test_preset_orients_a_symmetric_two_qubit_gate_to_its_registration(gate, ali
     assert compiled.layout.final_index_layout() == [0, 1]
     assert Operator.from_circuit(compiled).data == pytest.approx(
         Operator(circuit).data, abs=1e-14
+    )
+
+
+@pytest.mark.parametrize(
+    "gate", [CZGate(), iSwapGate(), RZZGate(0.61)], ids=lambda gate: gate.name
+)
+def test_recompile_orients_a_restored_symmetric_alias_to_its_registration(gate):
+    from io import BytesIO
+
+    from qiskit import qpy
+
+    name = f"{gate.name}_pulse"
+    target = Target(num_qubits=2)
+    target.add_instruction(gate, {(0, 1): InstructionProperties(error=0.17)}, name=name)
+    target.add_instruction(
+        gate, {(1, 0): InstructionProperties(error=0.31)}, name=f"{gate.name}_other"
+    )
+    backend = SimpleNamespace(target=target)
+    spec = StrategySpec(optimization_level=0, layout_method="trivial")
+    circuit = QuantumCircuit(2)
+    original = gate.to_mutable()
+    original.label = "selected calibration"
+    circuit.append(original, [0, 1])
+    compiled, _ = pipeline.compile_one(circuit, backend, spec)
+    assert compiled.data[0].operation.name == name
+    stream = BytesIO()
+    qpy.dump(compiled, stream)
+    stream.seek(0)
+    (restored,) = qpy.load(stream)
+    reversed_operands = QuantumCircuit(2, global_phase=0.32)
+    reversed_operands.append(restored.data[0].operation, [1, 0])
+
+    recompiled, metrics = pipeline.compile_one(reversed_operands, backend, spec)
+
+    (entry,) = recompiled.data
+    assert entry.operation.name == name
+    assert entry.operation.label == original.label
+    assert entry.qubits == tuple(recompiled.qubits)
+    assert metrics["estimated_error"] == pytest.approx(0.17)
+    assert Operator.from_circuit(recompiled).data == pytest.approx(
+        Operator(reversed_operands).data, abs=1e-14
     )
 
 

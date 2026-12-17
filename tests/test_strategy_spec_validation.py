@@ -56,6 +56,9 @@ def test_strategy_integer_fields_reject_boolean_scalar_arrays(field, bad):
         np.complex128(3 + 1j),
         np.array(np.complex128(3 + 1j), dtype=object),
         np.ma.array(3, mask=True),
+        np.array([2**53 + 1], dtype=np.int64),
+        np.array([[3.0]]),
+        np.array([True]),
     ],
 )
 def test_strategy_numeric_fields_reject_invalid_numpy_scalars(field, bad):
@@ -109,6 +112,32 @@ def test_strategy_seeds_preserve_large_numpy_integers(field, wrap):
     seed = 2**53 + 1
 
     assert getattr(StrategySpec(**{field: wrap(seed)}), field) == seed
+
+
+@pytest.mark.parametrize("make_exact", [Decimal, Fraction])
+@pytest.mark.parametrize("boxed", [False, True])
+def test_strategy_seed_preserves_exact_integral_values(make_exact, boxed):
+    seed = 2**53 + 1
+    value = make_exact(seed)
+    if boxed:
+        value = np.array(value, dtype=object)
+
+    strategies = coerce_strategy_specs(
+        [{"seed_transpiler": value}, {"seed_transpiler": seed - 1}]
+    )
+
+    assert [strategy.seed_transpiler for strategy in strategies] == [seed, seed - 1]
+
+
+@pytest.mark.parametrize("make_exact", [Decimal, Fraction])
+@pytest.mark.parametrize("boxed", [False, True])
+def test_strategy_seed_rejects_exact_fractional_values(make_exact, boxed):
+    value = make_exact("9007199254740992.1")
+    if boxed:
+        value = np.array(value, dtype=object)
+
+    with pytest.raises(ValueError, match="seed_transpiler"):
+        StrategySpec(seed_transpiler=value)
 
 
 @pytest.mark.parametrize("wrap", [np.uint64, np.array])

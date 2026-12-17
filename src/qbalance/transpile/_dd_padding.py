@@ -6,6 +6,7 @@
 
 from collections.abc import Callable, Sequence
 from functools import wraps
+from math import ulp
 from typing import Any
 
 from qiskit.circuit import (
@@ -18,11 +19,106 @@ from qiskit.circuit import (
 )
 from qiskit.dagcircuit import DAGCircuit
 from qiskit.passmanager import BaseController
-from qiskit.transpiler import AnalysisPass
+from qiskit.transpiler import AnalysisPass, InstructionDurations
 from qiskit.transpiler.exceptions import TranspilerError
-from qiskit.transpiler.passes import PadDelay, PadDynamicalDecoupling
+from qiskit.transpiler.passes import (
+    ALAPScheduleAnalysis,
+    ASAPScheduleAnalysis,
+    PadDelay,
+    PadDynamicalDecoupling,
+)
 
 from qbalance.transpile._target_aliases import _uses_legacy_open_cx_registration
+
+SCHEDULING_DURATIONS = "qbalance_scheduling_durations"
+
+
+def _recorded_scheduler_run(
+    task: Any, scheduler: type[ALAPScheduleAnalysis] | type[ASAPScheduleAnalysis]
+) -> Callable[[DAGCircuit], Any]:
+    run = task.run
+    # Provider subclasses can inherit both methods or supply their own
+    # scheduler or duration lookup. Only the inherited pair proves which
+    # table the successful schedule used.
+    uses_standard_timing = (
+        getattr(run, "__func__", None) is scheduler.run
+        and getattr(task._get_node_duration, "__func__", None)
+        is scheduler._get_node_duration
+    )
+
+    @wraps(run)
+    def record(dag: DAGCircuit) -> Any:
+        result = run(dag)
+        task.property_set[SCHEDULING_DURATIONS] = (
+            task.durations if uses_standard_timing else None
+        )
+        return result
+
+    return record
+
+
+def record_preset_scheduling_durations(manager: Any) -> None:
+    """Record the duration table from the preset scheduler that executes."""
+    tasks = []
+    for name in ("pre_scheduling", "scheduling", "post_scheduling"):
+        stage = getattr(manager, name, None)
+        controller = getattr(stage, "to_flow_controller", None)
+        if callable(controller):
+            tasks.append(controller())
+    while tasks:
+        task = tasks.pop()
+        if isinstance(task, BaseController):
+            tasks.extend(getattr(task, "tasks", ()))
+        elif isinstance(
+            task, (ALAPScheduleAnalysis, ASAPScheduleAnalysis)
+        ) and not getattr(task, "_qbalance_records_durations", False):
+            scheduler = (
+                ALAPScheduleAnalysis
+                if isinstance(task, ALAPScheduleAnalysis)
+                else ASAPScheduleAnalysis
+            )
+            task.run = _recorded_scheduler_run(task, scheduler)
+            task._qbalance_records_durations = True
+
+
+def suppression_durations(
+    selected: InstructionDurations, default: InstructionDurations
+) -> InstructionDurations:
+    """Use preset timings first, with Target timings for newly inserted gates."""
+    merged = InstructionDurations(dt=selected.dt)
+    # A global entry from the selected table must also take precedence over
+    # more specific entries supplied only by the fallback table.
+    selected_names = selected.duration_by_name
+    selected_qubits = selected.duration_by_name_qubits
+    for fallback, destination in (
+        (default.duration_by_name, merged.duration_by_name),
+        (default.duration_by_name_qubits, merged.duration_by_name_qubits),
+        (
+            default.duration_by_name_qubits_params,
+            merged.duration_by_name_qubits_params,
+        ),
+    ):
+        for key, (duration, unit) in fallback.items():
+            name = key if isinstance(key, str) else key[0]
+            if name in selected_names or (
+                not isinstance(key, str) and key[:2] in selected_qubits
+            ):
+                continue
+            if unit == "dt" and default.dt is not None and default.dt != selected.dt:
+                duration, unit = duration * default.dt, "s"
+            destination[key] = duration, unit
+    merged.update(selected)
+    return merged
+
+
+def pad_with_durations(padding: Any, durations: InstructionDurations) -> None:
+    """Keep Target padding eligibility while using the scheduler's durations."""
+
+    def get_duration(node: Any, dag: DAGCircuit) -> Any:
+        qubits = [dag.find_bit(bit).index for bit in node.qargs]
+        return durations.get(node.op, qubits, unit=padding.property_set["time_unit"])
+
+    padding.get_duration = get_duration
 
 
 def _alignment(operation: Any, pulse: int, acquisition: int) -> int:
@@ -33,20 +129,22 @@ def _alignment(operation: Any, pulse: int, acquisition: int) -> int:
     return 1
 
 
-def _duration_in_ticks(operation: Any, qubits: list[int], durations: Any) -> int:
-    duration = durations.get(operation, qubits)
+def _operation_duration(
+    operation: Any, qubits: list[int], durations: Any, unit: str = "dt"
+) -> int | float:
+    duration = durations.get(operation, qubits, unit=unit)
     if isinstance(duration, ParameterExpression):
         duration = duration.numeric()
-    return int(duration)
+    return int(duration) if unit == "dt" else float(duration)
 
 
 def _earliest_start(
     operation: Any,
     qubits: Sequence[Any],
     clbits: Sequence[Any],
-    available: dict[Any, int],
+    available: dict[Any, int | float],
     clbit_write_latency: int,
-) -> int:
+) -> int | float:
     latency = clbit_write_latency if isinstance(operation, Measure) else 0
     return max(
         max((available.get(bit, 0) for bit in qubits), default=0),
@@ -55,23 +153,40 @@ def _earliest_start(
 
 
 def schedule_requires_repair(
-    circuit: Any, target: Any, starts: Sequence[int], clbit_write_latency: int
+    circuit: Any,
+    target: Any,
+    starts: Sequence[int | float],
+    clbit_write_latency: int,
+    *,
+    durations: InstructionDurations | None = None,
 ) -> bool:
     """Check a preset schedule against known physical timing constraints."""
     pulse = getattr(target, "pulse_alignment", 1)
     acquisition = getattr(target, "acquire_alignment", 1)
-    if getattr(circuit, "_unit", None) != "dt":
+    unit = getattr(circuit, "_unit", None)
+    if unit not in {"dt", "s"}:
         return False
 
-    durations = target.durations()
-    available: dict[Any, int] = {}
+    in_ticks = unit == "dt"
+    # ALAP obtains absolute starts by subtracting from the schedule length.
+    # Allow roundoff at that scale when the scheduler uses floating-point seconds.
+    tolerance: int | float = 0
+    if not in_ticks:
+        span = max(max(starts, default=0), getattr(circuit, "_duration", None) or 0)
+        tolerance = 4 * ulp(span)
+    if durations is None:
+        durations = target.durations()
+    available: dict[Any, int | float] = {}
     for entry, start in zip(circuit.data, starts, strict=True):
         if not entry.qubits and not entry.clbits:
             continue
         operation = entry.operation
-        if start % _alignment(operation, pulse, acquisition) or start < _earliest_start(
+        if in_ticks and start % _alignment(operation, pulse, acquisition):
+            return True
+        earliest = _earliest_start(
             operation, entry.qubits, entry.clbits, available, clbit_write_latency
-        ):
+        )
+        if earliest - start > tolerance:
             return True
         qubits = tuple(circuit.find_bit(bit).index for bit in entry.qubits)
         timed_operation = (
@@ -80,7 +195,9 @@ def schedule_requires_repair(
             else operation
         )
         try:
-            end = start + _duration_in_ticks(timed_operation, list(qubits), durations)
+            end = start + _operation_duration(
+                timed_operation, list(qubits), durations, unit
+            )
         except TranspilerError:
             # A backend scheduling plugin may know durations absent from its Target.
             continue
@@ -92,9 +209,11 @@ def schedule_requires_repair(
 class RepairScheduledOverlaps(AnalysisPass):
     """Align start times and propagate shifts through dependent operations."""
 
-    def __init__(self, target: Any) -> None:
+    def __init__(
+        self, target: Any, durations: InstructionDurations | None = None
+    ) -> None:
         super().__init__()
-        self._durations = target.durations()
+        self._durations = target.durations() if durations is None else durations
         self._pulse_alignment = target.pulse_alignment
         self._acquire_alignment = target.acquire_alignment
 
@@ -104,7 +223,7 @@ class RepairScheduledOverlaps(AnalysisPass):
 
         starts = self.property_set["node_start_time"]
         clbit_latency = self.property_set.get("clbit_write_latency", 0)
-        available: dict[Any, int] = {}
+        available: dict[Any, int | float] = {}
         for node in dag.topological_op_nodes():
             operation = node.op
             earliest = _earliest_start(
@@ -118,7 +237,7 @@ class RepairScheduledOverlaps(AnalysisPass):
             starts[node] = start
 
             qubits = [dag.find_bit(bit).index for bit in node.qargs]
-            end = start + _duration_in_ticks(operation, qubits, self._durations)
+            end = start + _operation_duration(operation, qubits, self._durations)
             for bit in node.qargs + node.cargs:
                 available[bit] = end
 

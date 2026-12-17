@@ -8,15 +8,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import cache
 from math import isfinite
 from numbers import Complex, Integral, Real
 from typing import Any, cast
 
 from qbalance._qpy_sparse_observable import (
-    decode_sparse_evolution,
-    encode_sparse_evolution,
-    needs_sparse_evolution_transport,
+    DriftGenerators,
+    decode_pauli_evolution,
+    encode_pauli_evolution,
+    needs_pauli_evolution_transport,
 )
 
 _CARRIER_NAME = "qbalance_library_instruction"
@@ -40,6 +42,20 @@ _NATIVE_LABEL_GATES = (
     "UCRYGate",
     "UCRZGate",
 )
+_NATIVE_LIBRARY_NAMES = {
+    "DiagonalGate": "diagonal",
+    "Initialize": "initialize",
+    "PauliEvolutionGate": "PauliEvolution",
+    "PauliProductMeasurement": "pauli_product_measurement",
+    "PauliProductRotationGate": "pauli_product_rotation",
+    "PermutationGate": "permutation",
+    "QFTGate": "qft",
+    "StatePreparation": "state_preparation",
+    "UCRXGate": "ucrx",
+    "UCRYGate": "ucry",
+    "UCRZGate": "ucrz",
+    "UnitaryGate": "unitary",
+}
 
 
 def _integer(value: Any) -> int:
@@ -108,7 +124,7 @@ def needs_library_transport(operation: Any) -> bool:
     if kind is classes.get("RVGate"):
         return bool(operation._decomposer.basis != "U")
     if kind is classes.get("PauliEvolutionGate"):
-        return needs_sparse_evolution_transport(operation)
+        return needs_pauli_evolution_transport(operation)
     return kind in classes.values()
 
 
@@ -158,6 +174,46 @@ def restore_library_label(operation: Any, record: Any) -> Any:
     return restored
 
 
+@cache
+def _native_instruction_names() -> dict[type[Any], str]:
+    from qiskit.circuit import Gate, library
+
+    names = {}
+    for name, gate in library.get_standard_gate_name_mapping().items():
+        if isinstance(gate, Gate):
+            names[type(gate)] = name
+            names[gate.base_class] = name
+    for class_name, name in _NATIVE_LIBRARY_NAMES.items():
+        if (kind := getattr(library, class_name, None)) is not None:
+            names[kind] = name
+    return names
+
+
+def encode_instruction_name(operation: Any) -> tuple[Any, dict[str, str] | None]:
+    canonical = _native_instruction_names().get(type(operation))
+    if canonical is None or operation._name == canonical:
+        return operation, None
+    # An open controlled gate computes its displayed name from the base
+    # name and control state. Keep the base name so the suffix is added once.
+    record = {"class": operation.base_class.__name__, "name": operation._name}
+    carrier = operation.to_mutable()
+    carrier.name = canonical
+    return carrier, record
+
+
+def restore_instruction_name(operation: Any, record: Any) -> Any:
+    if (
+        type(operation) not in _native_instruction_names()
+        or not isinstance(record, dict)
+        or record.get("class") != operation.base_class.__name__
+        or not isinstance(record.get("name"), str)
+    ):
+        raise ValueError("QBalance QPY name does not match its native instruction")
+    restored = operation.to_mutable()
+    restored.name = record["name"]
+    return restored
+
+
 def _rotation_argument(value: Any, *, decode: bool = False) -> Any:
     if isinstance(value, (list, tuple)):
         items = (_rotation_argument(item, decode=decode) for item in value)
@@ -166,7 +222,10 @@ def _rotation_argument(value: Any, *, decode: bool = False) -> Any:
 
 
 def encode_library_instruction(
-    operation: Any, *, fingerprint: bool = False
+    operation: Any,
+    register_rng: Callable[[Any], int],
+    *,
+    fingerprint: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
     from qiskit.circuit import ControlledGate, Instruction, QuantumCircuit
 
@@ -283,7 +342,7 @@ def encode_library_instruction(
             offset=_coefficient(operation.offset),
         )
     elif kind == "PauliEvolutionGate":
-        params = encode_sparse_evolution(operation, record)
+        params = encode_pauli_evolution(operation, record, register_rng)
     elif kind == "RVGate":
         record["basis"] = operation._decomposer.basis
     elif kind == "MSGate" and isinstance(params[0], list):
@@ -338,7 +397,9 @@ def encode_library_instruction(
     return carrier, record
 
 
-def decode_library_instruction(carrier: Any, record: Any) -> Any:
+def decode_library_instruction(
+    carrier: Any, record: Any, generators: DriftGenerators
+) -> Any:
     from qiskit.circuit import ControlledGate, Instruction
 
     if (
@@ -589,7 +650,9 @@ def decode_library_instruction(carrier: Any, record: Any) -> Any:
             raise ValueError(_INVALID)
         operation = constructor(result, quadratic or None, linear or None, offset)
     elif kind == "PauliEvolutionGate":
-        operation = decode_sparse_evolution(constructor, carrier.params, record)
+        operation = decode_pauli_evolution(
+            constructor, carrier.params, record, generators
+        )
     elif kind == "RVGate":
         basis = record.get("basis")
         if len(carrier.params) != 3 or not isinstance(basis, str):

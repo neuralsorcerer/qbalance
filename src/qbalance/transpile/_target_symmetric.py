@@ -46,16 +46,18 @@ class _OrientNativeSymmetricGates(TransformationPass):
         super().__init__()
         self._target = target
         self._aliases = aliases
+        self._names = tuple(aliases) + tuple(
+            alias for registrations in aliases.values() for alias in registrations
+        )
 
     def _orient(self, dag: DAGCircuit, physical: tuple[int, ...]) -> bool:
         changed = False
-        for node in dag.named_nodes(*self._aliases):
-            if not node.is_standard_gate():
-                continue
+        for node in dag.named_nodes(*self._names):
             operation = node.op
             name = operation.name
-            if (
-                operation.base_class is not _SYMMETRIC_GATES.get(name)
+            if name in self._aliases and (
+                not node.is_standard_gate()
+                or operation.base_class is not _SYMMETRIC_GATES[name]
                 or getattr(operation, "ctrl_state", 1) != 1
             ):
                 continue
@@ -66,7 +68,9 @@ class _OrientNativeSymmetricGates(TransformationPass):
             native_reverse = _gate_registration_supported(
                 self._target, name, operation, reverse
             )
-            names = self._aliases[name]
+            # A retained alias must stay on its own registration. The support
+            # check verifies its complete definition against the symmetric gate.
+            names = self._aliases.get(name, ())
             # Keep the existing native SWAP preference for routed circuits.
             # For other gates, retain an already supported forward alias.
             if not (name == "swap" and native_reverse) and any(
@@ -113,7 +117,8 @@ class _OrientNativeSymmetricGates(TransformationPass):
         return changed
 
     def run(self, dag: DAGCircuit) -> DAGCircuit:
-        if self._aliases.keys() & dag.count_ops(recurse=True).keys():
+        names = dag.count_ops(recurse=True)
+        if any(name in names for name in self._names):
             self._orient(dag, tuple(range(dag.num_qubits())))
         return dag
 

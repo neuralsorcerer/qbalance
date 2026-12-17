@@ -490,6 +490,10 @@ def _generate_pm(
             )
 
             preserve_sparse_bounded_u_basis(preset)
+        if "hamiltonian" in registrations:
+            from qbalance.transpile._basis_translation import preserve_hamiltonian_basis
+
+            preserve_hamiltonian_basis(preset)
         from qbalance.transpile._synthesis_switch import (
             preserve_synthesis_switch_labels,
         )
@@ -562,9 +566,15 @@ def _run_compilation(
     def compile_preset(options: dict[str, Any]) -> tuple[Any, Any]:
         from qiskit.transpiler.exceptions import TranspilerError
 
+        from qbalance.transpile._dd_padding import record_preset_scheduling_durations
+
+        def run(manager: Any) -> Any:
+            record_preset_scheduling_durations(manager)
+            return manager.run(circuit, **run_options)
+
         pm = _generate_pm(backend, spec, **options)
         try:
-            compiled = pm.run(circuit, **run_options)
+            compiled = run(pm)
         except KeyError as exc:
             from qbalance.transpile._target_rx import (
                 _missing_u_angle_wrapper,
@@ -577,7 +587,7 @@ def _run_compilation(
             if not _prepare_bounded_u_wraps(pm, target):
                 raise
             profile_report.passes.clear()
-            compiled = pm.run(circuit, **run_options)
+            compiled = run(pm)
         except TranspilerError as exc:
             if (
                 not spec.optimization_level
@@ -632,9 +642,14 @@ def _run_compilation(
                         cast(Any, error)._qbalance_rejected_nested_u = True
                 raise error
         properties = getattr(pm, "property_set", None)
-        latency = (
-            properties.get("clbit_write_latency", 0) if properties is not None else 0
-        )
+        latency = 0
+        if properties is not None:
+            from qbalance.transpile._dd_padding import SCHEDULING_DURATIONS
+
+            latency = properties.get("clbit_write_latency", 0)
+            durations = properties.get(SCHEDULING_DURATIONS)
+            if durations is not None:
+                compiled._qbalance_preset_durations = durations
         return compiled, int(latency or 0)
 
     if not allow_canonical_rx:
@@ -930,14 +945,42 @@ def _translate_measurement_flips(circuit: Any, backend: Any) -> Any:
     return _restore_layout(translator.run(circuit), circuit)
 
 
-def _needs_timing_rebuild(circuit: Any, target: Any, clbit_write_latency: int) -> bool:
+def _needs_timing_rebuild(
+    circuit: Any, target: Any, clbit_write_latency: int, durations: Any = None
+) -> bool:
     """Check that scheduled operations remain aligned and nonoverlapping."""
     starts = getattr(circuit, "op_start_times", None)
     if starts is None or len(starts) != len(circuit.data):
         return True
     from qbalance.transpile._dd_padding import schedule_requires_repair
 
-    return schedule_requires_repair(circuit, target, starts, clbit_write_latency)
+    return schedule_requires_repair(
+        circuit, target, starts, clbit_write_latency, durations=durations
+    )
+
+
+def _with_io_latency(pass_manager: Any, circuit: Any, clbit_write_latency: int) -> Any:
+    """Carry the preset scheduler's I/O latency into a replacement schedule."""
+    conditional_latency = getattr(circuit, "_conditional_latency", None)
+    if (
+        conditional_latency is None
+        and getattr(circuit, "_clbit_write_latency", None) is None
+        and not clbit_write_latency
+    ):
+        return pass_manager
+
+    from qiskit.transpiler import PassManager
+    from qiskit.transpiler.passes import SetIOLatency
+
+    return (
+        PassManager(
+            SetIOLatency(
+                clbit_write_latency=clbit_write_latency,
+                conditional_latency=conditional_latency or 0,
+            )
+        )
+        + pass_manager
+    )
 
 
 def _instance_seed(seed: Any, index: int) -> Any:
@@ -1051,6 +1094,16 @@ def compile_ensemble(
         compiled, clbit_write_latency, layout_fallback = recovered
 
     preserve_schedule = getattr(compiled, "op_start_times", None) is not None
+    preset_durations = getattr(compiled, "_qbalance_preset_durations", None)
+    scheduling_options = {}
+    if preserve_schedule and target is not None and preset_durations is not None:
+        default_durations = target.durations()
+        if preset_durations is not default_durations:
+            from qbalance.transpile._dd_padding import suppression_durations
+
+            scheduling_options["durations"] = suppression_durations(
+                preset_durations, default_durations
+            )
     count = _twirl_instance_count(spec)
     instances: List[Any] = [compiled]
     if spec.pauli_twirling:
@@ -1081,8 +1134,14 @@ def compile_ensemble(
     dd_sequence: List[Any] = []
     if spec.dynamical_decoupling:
         try:
-            dd_sequence = resolve_dd_sequence(backend, spec.dd_sequence)
-            dd_pm = build_dd_pass_manager(backend, spec.dd_sequence)
+            dd_sequence = resolve_dd_sequence(
+                backend, spec.dd_sequence, **scheduling_options
+            )
+            dd_pm = _with_io_latency(
+                build_dd_pass_manager(backend, spec.dd_sequence, **scheduling_options),
+                compiled,
+                clbit_write_latency,
+            )
         except Exception as e:
             log.warning("DD insertion failed (continuing without DD): %s", e)
 
@@ -1091,7 +1150,7 @@ def compile_ensemble(
     dd_flags: List[bool] = []
     for index, instance in enumerate(instances):
         out = instance
-        schedule_latency = clbit_write_latency
+        schedule_durations = preset_durations
         flip_map: Dict[int, int] = {}
         if spec.measurement_twirling:
             try:
@@ -1111,7 +1170,7 @@ def compile_ensemble(
             try:
                 padded, dd_applied = run_dd_pass_manager(dd_pm, out, dd_sequence)
                 out = _restore_layout(padded, instance)
-                schedule_latency = 0
+                schedule_durations = scheduling_options.get("durations")
             except Exception as e:
                 dd_applied = False
                 log.warning("DD insertion failed (continuing without DD): %s", e)
@@ -1119,10 +1178,16 @@ def compile_ensemble(
         if (
             preserve_schedule
             and target is not None
-            and _needs_timing_rebuild(out, target, schedule_latency)
+            and _needs_timing_rebuild(
+                out, target, clbit_write_latency, schedule_durations
+            )
         ):
             if timing_pm is None:
-                timing_pm = build_timing_pass_manager(target)
+                timing_pm = _with_io_latency(
+                    build_timing_pass_manager(target, **scheduling_options),
+                    compiled,
+                    clbit_write_latency,
+                )
             out = _restore_layout(timing_pm.run(out), out)
 
         _remember_circuit_schedule(out, target=target)

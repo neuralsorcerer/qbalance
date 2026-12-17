@@ -10,7 +10,7 @@ import operator
 from collections import Counter
 from functools import lru_cache
 from itertools import combinations, islice
-from math import expm1, log1p, pi
+from math import expm1, inf, log1p, pi
 from typing import (
     Any,
     Callable,
@@ -105,9 +105,16 @@ def _safe_get_qubit_readout_error(backend: Any, q: int) -> Optional[float]:
     exception.
     """
     # BackendV2: readout error lives on the target's measure instruction.
-    error = _target_instruction_error(_backend_target(backend), "measure", (q,))
+    target = _backend_target(backend)
+    error = _target_instruction_error(target, "measure", (q,))
     if error is not None:
-        return error
+        from qiskit.circuit import Measure
+        from qiskit.transpiler import Target
+
+        if not isinstance(target, Target) or _gate_registration_supported(
+            target, "measure", Measure(), (q,)
+        ):
+            return error
 
     try:
         props = backend.properties()
@@ -220,13 +227,28 @@ def _gate_registration_supported(
         if isinstance(parameters, (list, tuple)):
             if len(parameters) != len(instruction.params):
                 return False
-            if len(parameters) == 1 and isinstance(parameters[0], np.ndarray):
-                from qiskit.circuit.library import UnitaryGate
+            if parameters and isinstance(parameters[0], np.ndarray):
+                from qiskit.circuit.library import HamiltonianGate, UnitaryGate
 
                 # Qiskit's scalar parameter lookup rejects ndarray parameters.
-                # The registration identity check already compared this matrix.
-                if getattr(registered, "base_class", None) is UnitaryGate:
+                # The identity check above compares these gates' actual parameters.
+                gate_class = getattr(registered, "base_class", None)
+                if gate_class is UnitaryGate:
                     return True
+                if gate_class is HamiltonianGate:
+                    has_bounds = getattr(target, "gate_has_angle_bounds", None)
+                    if not callable(has_bounds) or not has_bounds(name):
+                        return True
+                    from qiskit.circuit import ParameterExpression
+
+                    time = instruction.params[1]
+                    if isinstance(time, ParameterExpression) and time.parameters:
+                        return True
+                    # Only the scalar evolution time can have an angle bound.
+                    return all(
+                        target.supported_angle_bound(name, [limit, float(time)])
+                        for limit in (-inf, inf)
+                    )
     return bool(
         not instruction.params
         or supports(operation_name=name, qargs=qubits, parameters=instruction.params)
@@ -451,6 +473,8 @@ def _log_survival(
     ``physical`` maps a qubit of ``circuit`` to the backend qubit it runs on;
     a control-flow block's qubits are its instruction's, in order.
     """
+    from qiskit.circuit import Measure, Operation
+
     total_log_survival = 0.0
     for inst, qargs, _ in executable_instruction_parts(
         circuit.data, resolve_literals=True
@@ -478,7 +502,11 @@ def _log_survival(
         )
         if nested is not None:
             total_log_survival += nested
-        elif name == "measure" and len(qargs) == 1:
+        elif (
+            name == "measure"
+            and len(qargs) == 1
+            and (isinstance(inst, Measure) or not isinstance(inst, Operation))
+        ):
             e = _safe_get_qubit_readout_error(backend, outer[0])
             if e is None:
                 e = 0.02
@@ -863,10 +891,17 @@ def _qubit_eligibility(
     supports = getattr(target, "instruction_supported", None)
     if not callable(supports):
         return aliases or {}
+    from qiskit.circuit import Measure, Operation, Reset
+
+    native_operations = {"measure": Measure, "reset": Reset}
     masks = {}
-    for name in ("measure", "reset"):
+    for name, operation_type in native_operations.items():
+        instruction = operation_type()
         supported = np.asarray(
-            [supports(operation_name=name, qargs=(q,)) for q in range(num_physical)],
+            [
+                _gate_registration_supported(target, name, instruction, (q,))
+                for q in range(num_physical)
+            ],
             dtype=bool,
         )
         # A wholly absent reset may be translated by a backend plugin.
@@ -879,6 +914,10 @@ def _qubit_eligibility(
     for operation, qubit in _local_operations(
         circuit, lambda bit: bit_index(circuit, bit), masks
     ):
+        if isinstance(operation, Operation) and not isinstance(
+            operation, native_operations[operation.name]
+        ):
+            continue
         previous = eligible.get(qubit)
         allowed = masks[operation.name]
         eligible[qubit] = allowed if previous is None else previous & allowed

@@ -224,9 +224,17 @@ def _calibration_system(backend: Any, seed: Optional[int] = None) -> Any:
     return _local_calibration_system(simulator, seed)
 
 
-def _without_separators(counts: Mapping[str, Any]) -> Dict[str, Any]:
+def _validated_readout_counts(counts: Mapping[str, int]) -> Dict[str, int]:
+    """Restore the count keys and convert frequencies to Python integers."""
+    return {
+        key: validate_integral("counts value", count, non_negative=True)
+        for key, count in _complete_readout_counts(counts).items()
+    }
+
+
+def _without_separators(counts: Mapping[str, int]) -> Dict[str, int]:
     """Return ``counts`` keyed by bitstrings with register separators removed."""
-    merged: Dict[str, Any] = {}
+    merged: Dict[str, int] = {}
     for key, value in counts.items():
         bits = key.replace(" ", "")
         merged[bits] = merged.get(bits, 0) + value
@@ -243,7 +251,7 @@ class _KeyLayout:
     map must have a fixed value, which can be nonzero after a classical store.
     """
 
-    def __init__(self, counts: Mapping[str, Any], clbits: Optional[Sequence[int]]):
+    def __init__(self, counts: Mapping[str, int], clbits: Optional[Sequence[int]]):
         template = next((key for key, count in counts.items() if count > 0), "")
         self.template = _register_separators(counts)
         self.reference = template.replace(" ", "")
@@ -260,11 +268,11 @@ class _KeyLayout:
         if self.clbits is not None and len(set(self.clbits)) != len(self.clbits):
             raise ValueError("clbits must identify distinct classical bits")
 
-    def project(self, counts: Mapping[str, Any]) -> Dict[str, Any]:
+    def project(self, counts: Mapping[str, int]) -> Dict[str, int]:
         """Return ``counts`` keyed by the measured bits only, in M3's order."""
         if self.clbits is None:
             return _without_separators(counts)
-        projected: Dict[str, Any] = {}
+        projected: Dict[str, int] = {}
         fixed = set(range(self.width)).difference(self.clbits)
         for key, value in counts.items():
             bits = key.replace(" ", "")
@@ -336,8 +344,9 @@ def apply_mthree_mitigation(
 
     Raises:
         OptionalDependencyError: If mthree is not installed.
-        ValueError: If ``clbits`` names a bit outside the count keys, repeats a
-            bit, or leaves out a bit whose value varies between outcomes.
+        ValueError: If a count is not a non-negative integer, or if ``clbits``
+            names a bit outside the count keys, repeats a bit, or leaves out
+            a bit whose value varies between outcomes.
         Exception: Whatever mthree raises when it cannot calibrate the
             backend (``GenericBackendV2`` without qiskit-aer, for one).
     """
@@ -348,7 +357,7 @@ def apply_mthree_mitigation(
             "mthree is required (install qbalance[mitigation])"
         ) from e
 
-    complete_counts = _complete_readout_counts(raw_counts)
+    complete_counts = _validated_readout_counts(raw_counts)
     layout = _KeyLayout(complete_counts, clbits)
     projected = layout.project(complete_counts)
     mit = mthree.M3Mitigation(_calibration_system(backend))
@@ -406,8 +415,8 @@ def mitigate_twirled_counts(
 
     Raises:
         OptionalDependencyError: If mthree is not installed.
-        ValueError: If ``raw_counts`` and ``flip_maps`` differ in length or hold
-            no shots.
+        ValueError: If ``raw_counts`` and ``flip_maps`` differ in length, a count
+            is not a non-negative integer, or there are no shots.
     """
     try:
         import mthree
@@ -420,7 +429,7 @@ def mitigate_twirled_counts(
 
     if len(raw_counts) != len(flip_maps):
         raise ValueError("raw_counts and flip_maps must have the same length")
-    readouts = [_complete_readout_counts(counts) for counts in raw_counts]
+    readouts = [_validated_readout_counts(counts) for counts in raw_counts]
     observed = [sum(counts.values()) for counts in readouts]
     total = sum(observed)
     if total <= 0:
@@ -433,7 +442,7 @@ def mitigate_twirled_counts(
     mit.cals_from_system(
         list(dict.fromkeys(measured_qubits)), calibration_shots, async_cal=False
     )
-    contributions: Dict[str, list[float]] = {}
+    weighted_masses: Dict[str, tuple[int, int]] = {}
     for counts, flip_map, instance_shots in zip(readouts, flip_maps, observed):
         if instance_shots <= 0:
             continue
@@ -446,12 +455,22 @@ def mitigate_twirled_counts(
             },
             flip_map,
         )
-        weight = instance_shots / total
+        # Combine the integer shot counts and the binary64 quasi weights
+        # before rounding. Rounded shot shares can erase or reverse a rare
+        # outcome when positive and negative corrections nearly cancel.
         for key, value in untwirled.items():
-            contributions.setdefault(key, []).append(weight * value)
-    # Positive and negative quasi weights can cancel. Sum each outcome
-    # accurately before projecting so smaller terms survive that cancellation.
-    combined = {key: math.fsum(terms) for key, terms in contributions.items()}
+            numerator, denominator = value.as_integer_ratio()
+            subtotal, previous_denominator = weighted_masses.get(key, (0, 1))
+            common_denominator = max(denominator, previous_denominator)
+            weighted_masses[key] = (
+                subtotal * (common_denominator // previous_denominator)
+                + instance_shots * numerator * (common_denominator // denominator),
+                common_denominator,
+            )
+    combined = {
+        key: numerator / (total * denominator)
+        for key, (numerator, denominator) in weighted_masses.items()
+    }
     probs = QuasiDistribution(combined, shots=total).nearest_probability_distribution()
     return _normalize_probabilities(
         {_with_separators(key, template): float(value) for key, value in probs.items()}

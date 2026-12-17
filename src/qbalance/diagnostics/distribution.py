@@ -131,14 +131,16 @@ def _as_1d_float_array(
                 # Preserve each scalar through validation. Common dtype
                 # inference can strip masks or turn native floats into text.
                 scalar_array = np.fromiter(x, dtype=object, count=len(x))
-        raw = np.asarray(x) if scalar_array is None else scalar_array
-        if raw.dtype.kind in "Mm" or np.iscomplexobj(raw):
-            raise ValueError("expected real numeric values without masks")
-        if raw.dtype.kind == "O":
-            raw = np.fromiter(
-                map(_real_scalar, raw.flat), dtype=object, count=raw.size
-            ).reshape(raw.shape)
-        with np.errstate(over="raise", under="ignore"):
+        # A signaling NaN may raise during either NumPy's common dtype
+        # inference or the explicit conversion to binary64.
+        with np.errstate(over="raise", under="ignore", invalid="raise"):
+            raw = np.asarray(x) if scalar_array is None else scalar_array
+            if raw.dtype.kind in "Mm" or np.iscomplexobj(raw):
+                raise ValueError("expected real numeric values without masks")
+            if raw.dtype.kind == "O":
+                raw = np.fromiter(
+                    map(_real_scalar, raw.flat), dtype=object, count=raw.size
+                ).reshape(raw.shape)
             values = np.asarray(raw, dtype=float)
         # Finite, nonzero values from a wider numeric type can become zero
         # silently on conversion. Treat this like overflow instead of moving
@@ -359,10 +361,23 @@ def _cdf_on_grid(grid: np.ndarray, xs: np.ndarray, cdf: np.ndarray) -> np.ndarra
     if grid is xs:
         return cdf
     idx = np.searchsorted(xs, grid, side="right") - 1
-    out = np.zeros(grid.size, dtype=float)
+    out = np.zeros(grid.size, dtype=cdf.dtype)
     valid = idx >= 0
     out[valid] = cdf[idx[valid]]
     return out
+
+
+def _support_grid(xs1: np.ndarray, xs2: np.ndarray) -> np.ndarray:
+    """Return the union of two sorted, nonempty supports."""
+    # Equal supports need no merge. Disjoint supports may touch at a single
+    # point, which belongs on the grid only once.
+    if xs1.shape == xs2.shape and np.array_equal(xs1, xs2):
+        return xs1
+    if xs1[-1] <= xs2[0]:
+        return np.concatenate((xs1, xs2[1:] if xs1[-1] == xs2[0] else xs2))
+    if xs2[-1] <= xs1[0]:
+        return np.concatenate((xs2, xs1[1:] if xs2[-1] == xs1[0] else xs1))
+    return np.union1d(xs1, xs2)
 
 
 def _aligned_cdfs(
@@ -386,21 +401,9 @@ def _aligned_cdfs(
     """
     xs1, mass1 = _weighted_support(x1, w1)
     xs2, mass2 = _weighted_support(x2, w2)
-    # Fast path for equal supports avoids unnecessary concatenation,
-    # de-duplication, and repeated binary searches.
-    if xs1.shape == xs2.shape and np.array_equal(xs1, xs2):
-        grid = xs1
+    grid = _support_grid(xs1, xs2)
+    if grid is xs1:
         xs2 = xs1
-    # If supports do not overlap, concatenate directly; if they touch at one
-    # endpoint, skip one duplicate boundary value.
-    elif xs1[-1] <= xs2[0]:
-        grid = np.concatenate((xs1, xs2[1:] if xs1[-1] == xs2[0] else xs2))
-    elif xs2[-1] <= xs1[0]:
-        grid = np.concatenate((xs2, xs1[1:] if xs2[-1] == xs1[0] else xs1))
-    else:
-        # ``np.union1d`` uses optimized NumPy routines and remains faster than
-        # Python-level merge loops for realistic support sizes.
-        grid = np.union1d(xs1, xs2)
     cdf1 = _cdf_on_grid(grid, xs1, _normalized_cumsum(mass1))
     cdf2 = _cdf_on_grid(grid, xs2, _normalized_cumsum(mass2))
     if center_upper_tail:
@@ -482,7 +485,7 @@ def _binary_distance_ratio(
     )
     total_a, total_b = int(np.sum(a)), int(np.sum(b))
     denominator = total_a * total_b
-    grid = np.union1d(xs1, xs2)
+    grid = _support_grid(xs1, xs2)
     delta = np.zeros(grid.size, dtype=object)
     delta[np.searchsorted(grid, xs1)] = a * total_b
     delta[np.searchsorted(grid, xs2)] -= b * total_a
@@ -569,48 +572,42 @@ def _distance(
     )
     # Compare weighted CDFs before rounding either probability. Even exact
     # cumulative weights can give reversed gaps after separate divisions.
+    denominator = lcm(a.size, b.size)
     if (
         wa is not None
         or wb is not None
         or a.dtype != _FLOAT_DTYPE
         or b.dtype != _FLOAT_DTYPE
+        or denominator > 2**53
     ):
         return _exact_distance(a, b, wa, wb, metric)
 
-    grid, c1, c2 = _aligned_cdfs(a, b, center_upper_tail=True)
-    delta = np.abs(c1 - c2)
-    # For unweighted samples with a small common denominator, distinct
-    # empirical probabilities give distinct rounded CDF values.
-    if lcm(a.size, b.size) <= 2**53 and not np.any(delta):
+    xs1, counts1 = _weighted_support(a, None)
+    xs2, counts2 = _weighted_support(b, None)
+    grid = _support_grid(xs1, xs2)
+    if grid is xs1:
+        xs2 = xs1
+    prefix1 = _cdf_on_grid(grid, xs1, np.cumsum(counts1, dtype=np.int64))
+    prefix2 = _cdf_on_grid(grid, xs2, np.cumsum(counts2, dtype=np.int64))
+    # Both cumulative counts fit on the common denominator. Subtract their
+    # integer numerators first so only the actual difference is rounded.
+    numerator = prefix1 * (denominator // a.size) - prefix2 * (denominator // b.size)
+    delta = np.abs(numerator) / denominator
+    if metric == "ks":
+        return float(np.max(delta))
+    if not np.any(delta):
         return 0.0
-
-    def measure(heights: np.ndarray) -> float:
-        if metric == "ks":
-            return float(np.max(heights))
-        return _integrate_piecewise_constant(heights, grid, squared=metric == "cvm")
 
     float_info = np.finfo(float)
     try:
-        result = measure(delta)
+        result = _integrate_piecewise_constant(delta, grid, squared=metric == "cvm")
     except ValueError:
         # A rounded CDF can push an area just beyond float range even when
         # the exact statistic fits. Validation already ran on these inputs.
         return _exact_distance(a, b, wa, wb, metric)
     # Round once from the exact integral near either limit of the float range.
     # Integrating rounded CDFs can hide an overflow or round a small area to zero.
-    if metric != "ks" and (
-        result >= float_info.max / 2 or (result < float_info.tiny and np.any(delta))
-    ):
-        return _exact_distance(a, b, wa, wb, metric)
-
-    # An interval whose difference is smaller than sqrt(eps) times the
-    # operands may have lost half its significant digits. Compare the
-    # magnitude of these uncertain intervals with the whole statistic, so an
-    # isolated crossing in two otherwise different CDFs stays vectorized.
-    with np.errstate(under="ignore"):
-        bound = np.maximum(np.abs(c1), np.abs(c2)) * np.sqrt(float_info.eps)
-    uncertain = (bound > 0.0) & (delta <= bound)
-    if np.any(uncertain) and measure(np.where(uncertain, bound, 0.0)) >= result:
+    if result >= float_info.max / 2 or result < float_info.tiny:
         return _exact_distance(a, b, wa, wb, metric)
     return result
 

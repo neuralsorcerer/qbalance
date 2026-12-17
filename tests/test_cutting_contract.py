@@ -122,6 +122,251 @@ def test_cut_sampler_preserves_timing_and_layout_with_loose_bits(
     ) == pytest.approx(-1.0)
 
 
+@pytest.mark.parametrize("use_binder", [False, True])
+def test_cutting_partitions_independent_static_loop_gates(use_binder):
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit.circuit import ForLoopOp
+
+    circuit = QuantumCircuit(3, 1)
+    indices = range(1, 4)
+    with circuit.for_loop(indices) as parameter:
+        circuit.rx(parameter * pi / 2 if use_binder else pi, 2)
+        circuit.barrier(0, 2)
+        circuit.z(0)
+    circuit.measure(2, 0)
+
+    experiment = prepare_cutting_experiment(circuit, 1)
+
+    assert experiment is not None
+    assert experiment.metadata["subcircuit_widths"] == [1, 1]
+    assert experiment.metadata["cut_count"] == 0
+    assert experiment.metadata["sampling_overhead"] == 1.0
+    loops = {}
+    for batch in experiment.subexperiments.values():
+        (subexperiment,) = batch
+        (loop,) = [
+            entry.operation
+            for entry in subexperiment.data
+            if isinstance(entry.operation, ForLoopOp)
+        ]
+        indexset, binder, body = loop.params
+        assert indexset == indices
+        (entry,) = body.data
+        loops[entry.operation.name] = binder
+    assert loops == {"rx": parameter if use_binder else None, "z": None}
+
+    aer = pytest.importorskip("qiskit_aer")
+    assert run_cutting_experiment(
+        experiment,
+        experiment.subexperiments,
+        aer.AerSimulator(max_parallel_threads=1),
+        shots=8,
+        seed=0,
+    ) == pytest.approx(-1.0)
+
+
+def test_cutting_partitions_nested_static_loops_with_bound_parameters():
+    aer = pytest.importorskip("qiskit_aer")
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit.circuit import ForLoopOp
+
+    circuit = QuantumCircuit(3, 1)
+    with circuit.for_loop(range(1, 3)) as outer:
+        circuit.x(0)
+        with circuit.for_loop(range(1, 4)) as inner:
+            circuit.rx((outer + inner) * pi, 2)
+            circuit.barrier(0, 1, 2)
+            circuit.z(0)
+    circuit.measure(2, 0)
+    experiment = prepare_cutting_experiment(circuit, 1)
+
+    assert experiment is not None
+    assert experiment.metadata["subcircuit_widths"] == [1, 1]
+    assert experiment.metadata["cut_count"] == 0
+    for (subexperiment,) in experiment.subexperiments.values():
+        (outer_loop,) = [
+            entry.operation
+            for entry in subexperiment.data
+            if isinstance(entry.operation, ForLoopOp)
+        ]
+        (inner_loop,) = [
+            entry.operation
+            for entry in outer_loop.blocks[0].data
+            if isinstance(entry.operation, ForLoopOp)
+        ]
+        assert outer_loop.params[0] == range(1, 3)
+        assert inner_loop.params[0] == range(1, 4)
+        if inner_loop.params[1] is not None:
+            assert outer_loop.params[1] == outer
+            assert inner_loop.params[1] == inner
+
+    assert run_cutting_experiment(
+        experiment,
+        experiment.subexperiments,
+        aer.AerSimulator(max_parallel_threads=1),
+        shots=8,
+        seed=0,
+    ) == pytest.approx(-1.0)
+
+
+@pytest.mark.parametrize("free_parameter", [False, True])
+def test_cut_sampler_distinguishes_bound_loop_parameters_inside_a_branch(
+    free_parameter,
+):
+    aer = pytest.importorskip("qiskit_aer")
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit.circuit import ForLoopOp, Parameter
+    from qiskit.circuit.classical import expr
+
+    circuit = QuantumCircuit(2, 1)
+    circuit.x(0)
+    with circuit.for_loop(range(1, 4)) as angle:
+        circuit.rx(angle * pi / 2, 1)
+    circuit.measure(1, 0)
+    experiment = prepare_cutting_experiment(circuit, 1)
+    assert experiment is not None
+
+    compiled = {}
+    for label, circuits in experiment.subexperiments.items():
+        compiled[label] = []
+        for subexperiment in circuits:
+            wrapped = subexperiment.copy_empty_like()
+            for entry in subexperiment.data:
+                if isinstance(entry.operation, ForLoopOp):
+                    with wrapped.if_test(expr.lift(True)):
+                        wrapped.append(entry)
+                        if free_parameter:
+                            wrapped.rz(Parameter("free_angle"), entry.qubits[0])
+                else:
+                    wrapped.append(entry)
+            compiled[label].append(wrapped)
+
+    backend = aer.AerSimulator(max_parallel_threads=1)
+    if free_parameter:
+        with pytest.raises(ValueError, match="number of parameters"):
+            run_cutting_experiment(experiment, compiled, backend, shots=8, seed=19)
+    else:
+        assert run_cutting_experiment(
+            experiment, compiled, backend, shots=8, seed=19
+        ) == pytest.approx(-1.0)
+
+
+def test_cut_sampler_runs_a_repeated_bound_loop_with_an_early_break():
+    aer = pytest.importorskip("qiskit_aer")
+    pytest.importorskip("qiskit_addon_cutting")
+
+    circuit = QuantumCircuit(2, 1)
+    with circuit.for_loop([1, 1, 2]) as index:
+        circuit.rx(index * pi, 1)
+        circuit.break_loop()
+    circuit.z(0)
+    circuit.measure(1, 0)
+    experiment = prepare_cutting_experiment(circuit, 1)
+    assert experiment is not None
+
+    assert run_cutting_experiment(
+        experiment,
+        experiment.subexperiments,
+        aer.AerSimulator(max_parallel_threads=1),
+        shots=8,
+        seed=0,
+    ) == pytest.approx(-1.0)
+
+
+def test_cut_finder_splits_static_loops_without_changing_wires_or_phase():
+    pytest.importorskip("qiskit_addon_cutting")
+
+    circuit = QuantumCircuit(3)
+    body = QuantumCircuit(3, global_phase=pi / 3)
+    body.x(2)
+    body.z(0)
+    circuit.for_loop(range(3), None, body, [2, 1, 0], [])
+
+    planned, metadata = find_cuts_best_effort(circuit, 1)
+
+    assert metadata["cuts"] == []
+    assert metadata["sampling_overhead"] == 1.0
+    assert metadata["minimum_reached"]
+    assert planned.qubits == circuit.qubits
+    assert len(planned.data) == 2
+    phases = []
+    wires = {}
+    for entry in planned.data:
+        (block,) = entry.operation.blocks
+        assert entry.operation.params[0] == range(3)
+        (gate,) = block.data
+        (wire,) = entry.qubits
+        wires[gate.operation.name] = planned.find_bit(wire).index
+        phases.append(block.global_phase)
+    assert wires == {"x": 0, "z": 2}
+    assert sum(phases) == pytest.approx(pi / 3)
+
+
+def test_cut_search_leaves_a_fitting_wide_loop_intact():
+    pytest.importorskip("qiskit_addon_cutting")
+
+    circuit = QuantumCircuit(7, 2)
+    circuit.x(0)
+    circuit.barrier(0, 2, label="qbalance-cut-2")
+    with circuit.for_loop(range(2)):
+        circuit.cx(0, 1)
+        circuit.cx(1, 2)
+    circuit.x(3)
+    for i in range(3, 6):
+        circuit.cx(i, i + 1)
+    circuit.measure([2, 6], [0, 1])
+
+    unitary = circuit.remove_final_measurements(inplace=False)
+    plan, metadata = find_cuts_best_effort(unitary, 3)
+    (loop,) = plan.get_instructions("for_loop")
+    assert loop.qubits == tuple(unitary.qubits[:3])
+    assert loop.operation == unitary.data[2].operation
+    (barrier,) = plan.get_instructions("barrier")
+    assert barrier.operation.label == "qbalance-cut-2"
+    ((kind, index),) = metadata["cuts"]
+    assert kind == "Gate Cut"
+    assert set(plan.data[index].qubits) <= set(unitary.qubits[3:])
+
+    experiment = prepare_cutting_experiment(circuit, 3)
+    assert experiment is not None
+    assert experiment.metadata["cut_count"] == 1
+    assert sorted(experiment.metadata["subcircuit_widths"]) == [1, 3, 3]
+
+    aer = pytest.importorskip("qiskit_aer")
+    assert run_cutting_experiment(
+        experiment,
+        experiment.subexperiments,
+        aer.AerSimulator(max_parallel_threads=1),
+        shots=1024,
+        seed=17,
+    ) == pytest.approx(1.0, abs=0.05)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_cut_sampler_rejects_free_parameters_alongside_a_loop_binder(nested):
+    aer = pytest.importorskip("qiskit_aer")
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit.circuit import Parameter
+
+    circuit = QuantumCircuit(2, 1)
+    angle = Parameter("angle")
+    with circuit.for_loop(range(1, 4)) as parameter:
+        if nested:
+            with circuit.for_loop(range(1, 3)) as inner:
+                circuit.rx(parameter * inner * angle, 1)
+        else:
+            circuit.rx(parameter * angle, 1)
+        circuit.z(0)
+    circuit.measure(1, 0)
+    experiment = prepare_cutting_experiment(circuit, 1)
+    assert experiment is not None
+
+    with pytest.raises(ValueError, match="number of parameters"):
+        run_cutting_experiment(
+            experiment, experiment.subexperiments, aer.AerSimulator(), shots=8
+        )
+
+
 def test_cut_sampler_runs_an_aer_batch_with_conditionals_on_unused_qubits():
     aer = pytest.importorskip("qiskit_aer")
     pytest.importorskip("qiskit_addon_cutting")
@@ -693,6 +938,96 @@ def test_cut_finder_uses_the_actual_gate_under_a_reserved_name(name):
     _, metadata = find_cuts_best_effort(circuit, 1)
 
     assert metadata["sampling_overhead"] == pytest.approx(9.0)
+
+
+@pytest.mark.parametrize("repetitions, cut_kind", [(1, "Gate Cut"), (3, "Wire Cut")])
+def test_cut_finder_keeps_the_original_definition_of_an_uncut_gate(
+    repetitions, cut_kind
+):
+    pytest.importorskip("qiskit_addon_cutting")
+
+    body = QuantumCircuit(2, name="calibrated_entangler")
+    body.cx(0, 1)
+    gate = body.to_gate(label="physical pulse")
+    circuit = QuantumCircuit(3, 1)
+    for target in (1, 2):
+        for _ in range(repetitions):
+            circuit.cx(0, target)
+    circuit.append(gate, [2, 0])
+    circuit.measure(2, 0)
+
+    unitary = circuit.remove_final_measurements(inplace=False)
+    planned, metadata = find_cuts_best_effort(unitary, 2)
+    ((kind, index),) = metadata["cuts"]
+    assert kind == cut_kind
+    (retained,) = planned.get_instructions(gate.name)
+    assert retained.qubits == (unitary.qubits[2], unitary.qubits[0])
+    assert retained.operation == gate
+    assert retained.operation.label == gate.label
+    assert index < len(planned.data) - 1
+
+    experiment = prepare_cutting_experiment(circuit, 2)
+    assert experiment is not None
+    partitions = [
+        batch
+        for batch in experiment.subexperiments.values()
+        if batch[0].get_instructions(gate.name)
+    ]
+    (untouched,) = partitions
+    for subexperiment in untouched:
+        (entry,) = subexperiment.get_instructions(gate.name)
+        assert entry.operation == gate
+        assert entry.operation.label == gate.label
+
+
+@pytest.mark.parametrize("parameterized", [False, True])
+@pytest.mark.parametrize("connected", [False, True])
+def test_cut_search_preserves_gates_without_cutting_matrices(parameterized, connected):
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit.circuit import Gate, Parameter
+    from qiskit.circuit.library import RZZGate
+
+    gate = (
+        RZZGate(Parameter("theta"), label="deferred")
+        if parameterized
+        else Gate("hardware_entangler", 2, [], label="native")
+    )
+    fitting = QuantumCircuit(2)
+    fitting.append(gate, [1, 0])
+    unchanged, metadata = find_cuts_best_effort(fitting, 2)
+    assert metadata["cuts"] == []
+    assert unchanged == fitting
+
+    circuit = QuantumCircuit(3 if connected else 5, 1)
+    wires = [0, 1] if connected else [3, 4]
+    circuit.compose(fitting, qubits=wires, inplace=True)
+    if not connected:
+        circuit.cx(0, 1)
+    circuit.cx(0, 2)
+    circuit.measure(2, 0)
+    plan, metadata = find_cuts_best_effort(
+        circuit.remove_final_measurements(inplace=False), 2
+    )
+    assert len(metadata["cuts"]) == 1
+    (retained,) = plan.get_instructions(gate.name)
+    assert retained.qubits == tuple(plan.qubits[i] for i in reversed(wires))
+    assert retained.operation == gate
+    assert retained.operation.label == gate.label
+
+    experiment = prepare_cutting_experiment(circuit, 2)
+    assert experiment is not None
+    assert experiment.metadata["cut_count"] == 1
+    expected_widths = [1, 2] if connected else [1, 2, 2]
+    assert sorted(experiment.metadata["subcircuit_widths"]) == expected_widths
+    (local_batch,) = [
+        batch
+        for batch in experiment.subexperiments.values()
+        if batch[0].get_instructions(gate.name)
+    ]
+    for subexperiment in local_batch:
+        (retained,) = subexperiment.get_instructions(gate.name)
+        assert retained.operation == gate
+        assert retained.operation.label == gate.label
 
 
 @pytest.mark.parametrize("kind", ["gate", "wire"])

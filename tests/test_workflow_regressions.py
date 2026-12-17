@@ -153,6 +153,157 @@ def test_workload_export_rejects_colliding_json_flip_map_keys(tmp_path):
     assert restored.selections["q"].metrics["measurement_flip_map"] == {0: 1}
 
 
+@pytest.mark.parametrize(
+    ("other_key", "duplicate"),
+    [("\U0001f600", True), ("\ue000", False)],
+    ids=["duplicate-key", "key-order"],
+)
+def test_workload_export_normalizes_index_metadata(tmp_path, other_key, duplicate):
+    dataset = save_dataset(tmp_path / "dataset", [QuantumCircuit(1, name="q")])
+    selection = Strategy(StrategySpec(), {"depth": 1})
+    balanced = workload.BalancedWorkload(dataset, "fake:generic:2", {"q": selection})
+    output = tmp_path / "balanced"
+    balanced.save(output)
+    previous_results = (output / "results.json").read_bytes()
+
+    dataset.records[0].metadata["labels"] = {
+        "\ud83d\ude00": "surrogates",
+        other_key: "second key",
+    }
+    if duplicate:
+        with pytest.raises(ValueError, match="Duplicate key"):
+            balanced.save(output, overwrite=True)
+        assert (output / "results.json").read_bytes() == previous_results
+        assert workload.load_balanced_workload(output).dataset.records[0].metadata == {}
+    else:
+        balanced.save(output, overwrite=True)
+        restored = workload.load_balanced_workload(output)
+        assert restored.dataset.records[0].metadata == {
+            "labels": {"\U0001f600": "surrogates", other_key: "second key"}
+        }
+
+
+def test_workload_export_normalizes_circuit_names(tmp_path):
+    circuit = QuantumCircuit(1, name="input")
+    circuit.x(0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    name = "\ud83d\ude00"
+    dataset.records[0].name = name
+    work = workload.Workload.from_dataset(dataset).set_target("fake:generic:2")
+    balanced = work.adjust(
+        strategies=[StrategySpec(optimization_level=0)],
+        objective={"depth": 1},
+        cache_root=tmp_path / "cache",
+    )
+    assert balanced.selections[name].metrics["depth"] == 1
+
+    output = tmp_path / "balanced"
+    balanced.save(output)
+    replay = workload.load_balanced_workload(output)
+
+    decoded_name = "\U0001f600"
+    assert replay.dataset.names() == [decoded_name]
+    assert replay.dataset.load_circuits() == [circuit]
+    assert replay.selections[decoded_name] == balanced.selections[name]
+    assert replay.baseline_metrics[decoded_name] == balanced.baseline_metrics[name]
+    assert replay.evaluation_history[decoded_name] == balanced.evaluation_history[name]
+
+
+def test_workload_rejects_dataset_names_that_collide_in_json(tmp_path, monkeypatch):
+    dataset = save_dataset(
+        tmp_path / "dataset",
+        [QuantumCircuit(1, name="first"), QuantumCircuit(1, name="second")],
+    )
+    dataset.records[0].name = "\ud83d\ude00"
+    dataset.records[1].name = "\U0001f600"
+    work = workload.Workload.from_dataset(dataset).set_target("fake:generic:2")
+
+    def unexpected_backend(_spec):
+        pytest.fail("Ambiguous circuit names should fail before backend resolution.")
+
+    monkeypatch.setattr(workload, "resolve_backend", unexpected_backend)
+    with pytest.raises(ValueError, match="Duplicate key"):
+        work.adjust(strategies=[StrategySpec()])
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_results", "message"),
+    [
+        ("selections", {}, "missing dataset circuits: q"),
+        (
+            "selections",
+            {"outside": Strategy(StrategySpec(), {"depth": 1})},
+            "selections reference circuits not present in dataset: outside",
+        ),
+        (
+            "baseline_metrics",
+            {"outside": {"depth": 1}},
+            "baseline metrics reference circuits not present in dataset: outside",
+        ),
+        (
+            "evaluation_history",
+            {"outside": []},
+            "evaluation history references circuits not present in dataset: outside",
+        ),
+    ],
+)
+def test_workload_export_preserves_previous_results_with_invalid_circuit_references(
+    tmp_path, field, bad_results, message
+):
+    dataset = save_dataset(tmp_path / "dataset", [QuantumCircuit(1, name="q")])
+    selection = Strategy(StrategySpec(), {"depth": 1})
+    balanced = workload.BalancedWorkload(dataset, "fake:generic:2", {"q": selection})
+    output = tmp_path / "balanced"
+    balanced.save(output)
+    previous_results = (output / "results.json").read_bytes()
+
+    setattr(balanced, field, bad_results)
+    with pytest.raises(ValueError, match=message):
+        balanced.save(output, overwrite=True)
+
+    assert (output / "results.json").read_bytes() == previous_results
+    assert workload.load_balanced_workload(output).selections == {"q": selection}
+
+
+@pytest.mark.parametrize(
+    ("invalid_name", "message"),
+    [("first", "duplicate circuit name"), ("", "invalid name")],
+)
+def test_workload_rejects_invalid_dataset_names(
+    tmp_path, monkeypatch, invalid_name, message
+):
+    first = QuantumCircuit(1, name="first")
+    first.x(0)
+    second = QuantumCircuit(1, name="second")
+    second.h(0)
+    dataset = save_dataset(tmp_path / "dataset", [first, second])
+    selection = Strategy(StrategySpec(), {"depth": 1})
+    balanced = workload.BalancedWorkload(
+        dataset,
+        "fake:generic:2",
+        {"first": selection, "second": selection},
+    )
+    destination = tmp_path / "balanced"
+    balanced.save(destination)
+
+    dataset.records[1].name = invalid_name
+    balanced.selections[invalid_name] = balanced.selections.pop("second")
+    work = workload.Workload.from_dataset(dataset).set_target("fake:generic:2")
+
+    def unexpected_backend(_spec):
+        pytest.fail("A malformed dataset should fail before backend resolution.")
+
+    monkeypatch.setattr(workload, "resolve_backend", unexpected_backend)
+    with pytest.raises(ValueError, match=message):
+        work.adjust(strategies=[StrategySpec()])
+    with pytest.raises(ValueError, match=message):
+        balanced.save(destination, overwrite=True)
+
+    restored = workload.load_balanced_workload(destination)
+    assert restored.dataset.names() == ["first", "second"]
+    assert restored.dataset.load_circuits() == [first, second]
+
+
 @pytest.mark.parametrize("which_file", ["index", "circuit"])
 def test_outputs_cannot_replace_an_input_dataset_file(tmp_path, which_file):
     dataset = save_dataset(tmp_path / "dataset", [QuantumCircuit(1, name="q")])
@@ -316,6 +467,102 @@ def test_workload_keeps_the_original_records_when_source_view_is_edited(tmp_path
     restored = workload.load_balanced_workload(output)
     assert restored.dataset.load_circuits() == [original]
     assert restored.dataset.records[0].metadata["details"] == {"label": "evaluated"}
+
+
+@pytest.mark.parametrize("reloaded", [False, True], ids=["adjusted", "reloaded"])
+@pytest.mark.parametrize("edit", ["artifact", "schedule"])
+def test_workload_save_rejects_an_edited_evaluated_record(tmp_path, reloaded, edit):
+    original = QuantumCircuit(1, name="same")
+    original.x(0)
+    if edit == "schedule":
+        original._op_start_times = [0]
+        original._duration = 8
+        original._unit = "dt"
+    dataset = save_dataset(tmp_path / "source", [original])
+    balanced = (
+        workload.Workload.from_dataset(dataset)
+        .set_target("fake:generic:2")
+        .adjust(
+            strategies=[StrategySpec(optimization_level=0)],
+            objective={"depth": 1},
+            cache_root=tmp_path / "cache",
+        )
+    )
+    if reloaded:
+        snapshot = tmp_path / "snapshot"
+        balanced.save(snapshot)
+        balanced = workload.load_balanced_workload(snapshot)
+    balanced.dataset.records[0].metadata["note"] = "added after adjustment"
+    output = tmp_path / "balanced"
+    balanced.save(output)
+
+    if edit == "artifact":
+        updated = QuantumCircuit(1, name="same")
+        updated.h(0)
+        updated.z(0)
+        alternate = save_dataset(tmp_path / "alternate", [updated])
+        replacement = balanced.dataset.root / "different.qpy"
+        replacement.write_bytes(
+            (alternate.root / alternate.records[0].artifact).read_bytes()
+        )
+        balanced.dataset.records[0] = replace(
+            alternate.records[0], artifact=replacement.name
+        )
+        message = "QPY file does not match its dataset digest"
+    else:
+        balanced.dataset.records[0].schedule["duration"] = 12
+        message = "schedule changed after evaluation"
+
+    with pytest.raises(ValueError, match=message):
+        balanced.save(output, overwrite=True)
+
+    restored = workload.load_balanced_workload(output)
+    assert restored.selections["same"].metrics["depth"] == 1
+    assert restored.dataset.load_circuits() == [original]
+    assert restored.dataset.records[0].schedule == dataset.records[0].schedule
+    assert restored.dataset.records[0].metadata["note"] == "added after adjustment"
+
+
+@pytest.mark.parametrize("edit", ["schedule", "selections"])
+def test_workload_save_uses_one_snapshot_during_copy(tmp_path, monkeypatch, edit):
+    circuit = QuantumCircuit(1, name="timed")
+    circuit.x(0)
+    circuit._op_start_times = [0]
+    circuit._duration = 8
+    circuit._unit = "dt"
+    dataset = save_dataset(tmp_path / "source", [circuit])
+    balanced = (
+        workload.Workload.from_dataset(dataset)
+        .set_target("fake:generic:2")
+        .adjust(
+            strategies=[StrategySpec(optimization_level=0)],
+            objective={"depth": 1},
+            cache_root=tmp_path / "cache",
+        )
+    )
+    destination = tmp_path / "balanced"
+    balanced.save(destination)
+    expected_results = (destination / "results.json").read_bytes()
+    expected_summary = (destination / "summary.txt").read_bytes()
+
+    copy2 = workload.shutil.copy2
+
+    def copy_then_edit(source, target):
+        copied = copy2(source, target)
+        if edit == "schedule":
+            balanced.dataset.records[0].schedule["duration"] = 12
+        else:
+            balanced.selections.clear()
+        return copied
+
+    monkeypatch.setattr(workload.shutil, "copy2", copy_then_edit)
+    balanced.save(destination, overwrite=True)
+
+    replay = workload.load_balanced_workload(destination)
+    assert replay.dataset.records[0].schedule["duration"] == 8
+    assert replay.selections["timed"].metrics["depth"] == 1
+    assert (destination / "results.json").read_bytes() == expected_results
+    assert (destination / "summary.txt").read_bytes() == expected_summary
 
 
 @pytest.mark.parametrize("archive", [False, True], ids=["directory", "archive"])
@@ -2204,7 +2451,8 @@ def test_transpiler_plugin_upgrade_invalidates_workload_cache(tmp_path, monkeypa
     assert adjust(*new_plugin, "shared") == first_upgrade
 
 
-def test_workload_cache_bypasses_custom_session_equivalences(tmp_path):
+@pytest.mark.parametrize("change_standard", [False, True])
+def test_workload_cache_respects_equivalence_changes(tmp_path, change_standard):
     # Qiskit's global library is shared and adding/removing rules can alter
     # its graph order. Run the public API in an isolated session.
     script = dedent("""
@@ -2213,6 +2461,7 @@ def test_workload_cache_bypasses_custom_session_equivalences(tmp_path):
 
         from qiskit import QuantumCircuit
         from qiskit.circuit import Gate, SessionEquivalenceLibrary
+        from qiskit.circuit.equivalence_library import StandardEquivalenceLibrary
 
         from qbalance.dataset import save_dataset
         from qbalance.strategies import StrategySpec
@@ -2227,6 +2476,10 @@ def test_workload_cache_bypasses_custom_session_equivalences(tmp_path):
         work = Workload.from_dataset(source).set_target("fake:generic:2")
         spec = StrategySpec(optimization_level=0)
 
+        libraries = [SessionEquivalenceLibrary]
+        if sys.argv[2] == "True":
+            libraries.append(StandardEquivalenceLibrary)
+
         def depth(cache_root):
             result = work.adjust(
                 strategies=[spec], objective={"depth": 1}, cache_root=cache_root
@@ -2235,18 +2488,28 @@ def test_workload_cache_bypasses_custom_session_equivalences(tmp_path):
 
         one = QuantumCircuit(1)
         one.x(0)
-        SessionEquivalenceLibrary.set_entry(gate, [one])
+        for library in libraries:
+            library.set_entry(gate, [one])
         assert depth(root / "shared") == 2
 
         two = QuantumCircuit(1)
         two.sx(0)
         two.sx(0)
-        SessionEquivalenceLibrary.set_entry(gate, [two])
+        for library in libraries:
+            library.set_entry(gate, [two])
         assert depth(root / "fresh") == 3
         assert depth(root / "shared") == 3
         """)
     result = subprocess.run(
-        [sys.executable, "-W", "error", "-c", script, str(tmp_path)],
+        [
+            sys.executable,
+            "-W",
+            "error",
+            "-c",
+            script,
+            str(tmp_path),
+            str(change_standard),
+        ],
         capture_output=True,
         text=True,
         timeout=60,

@@ -948,6 +948,9 @@ def _remember_circuit_schedule(
         )
 
 
+_SCHEDULE_LATENCY_FIELDS = ("clbit_write_latency", "conditional_latency")
+
+
 def _circuit_schedule(circuit: Any) -> dict[str, Any] | None:
     """Collect QPY-omitted timing if it still describes the circuit."""
     starts = getattr(circuit, "op_start_times", None)
@@ -965,14 +968,20 @@ def _circuit_schedule(circuit: Any) -> dict[str, Any] | None:
     starts = [strict_json_value(start) for start in starts]
     duration = strict_json_value(circuit._duration)
     unit = circuit._unit
+    latencies = {
+        name: strict_json_value(latency)
+        for name in _SCHEDULE_LATENCY_FIELDS
+        if (latency := getattr(circuit, f"_{name}", None)) is not None
+    }
     if (
         not all(_is_schedule_time(start) for start in starts)
         or (duration is not None and not _is_schedule_time(duration))
         or not isinstance(unit, str)
+        or not all(_is_schedule_time(value) for value in latencies.values())
         or _schedule_timing_conflicts(circuit, starts, duration, unit)
     ):
         return None
-    schedule = {"start_times": starts, "duration": duration, "unit": unit}
+    schedule = {"start_times": starts, "duration": duration, "unit": unit, **latencies}
     if slots:
         schedule["parameter_slots"] = [list(slot) for slot in slots]
     return schedule
@@ -1070,12 +1079,16 @@ def restore_circuit_schedule(circuit: Any, schedule: Any) -> None:
     starts = schedule.get("start_times")
     duration = schedule.get("duration")
     unit = schedule.get("unit")
+    latencies = {
+        name: schedule[name] for name in _SCHEDULE_LATENCY_FIELDS if name in schedule
+    }
     if (
         not isinstance(starts, list)
         or len(starts) != len(circuit.data)
         or not all(_is_schedule_time(start) for start in starts)
         or (duration is not None and not _is_schedule_time(duration))
         or not isinstance(unit, str)
+        or not all(_is_schedule_time(value) for value in latencies.values())
         or _schedule_timing_conflicts(circuit, starts, duration, unit)
     ):
         raise ValueError("Invalid circuit schedule")
@@ -1083,6 +1096,8 @@ def restore_circuit_schedule(circuit: Any, schedule: Any) -> None:
     circuit._op_start_times = starts.copy()
     circuit._duration = duration
     circuit._unit = unit
+    for name, latency in latencies.items():
+        setattr(circuit, f"_{name}", latency)
     _remember_circuit_schedule(circuit, slots=slots)
 
 

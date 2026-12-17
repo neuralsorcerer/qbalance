@@ -119,7 +119,11 @@ def test_remaining_branch_coverage(monkeypatch, tmp_path):
     monkeypatch.setitem(
         sys.modules,
         "qbalance.transpile._dd_padding",
-        types.SimpleNamespace(preserve_padding_clbits=lambda pm: None),
+        types.SimpleNamespace(
+            SCHEDULING_DURATIONS="qbalance_scheduling_durations",
+            preserve_padding_clbits=lambda pm: None,
+            record_preset_scheduling_durations=lambda pm: None,
+        ),
     )
     assert suppression.build_dd_pass_manager(BNoTarget())
 
@@ -861,6 +865,52 @@ def test_cli_report_escapes_unencodable_labels(tmp_path, html, raw_filename):
         contents = path.read_text(encoding="utf-8")
         assert label in contents
         assert "backend-é" in contents
+
+
+def test_compile_preserves_every_instance_schedule(tmp_path, monkeypatch):
+    from qiskit import QuantumCircuit
+    from typer.testing import CliRunner
+
+    from qbalance import load_qpy_circuits, save_dataset
+    from qbalance.transpile import pipeline
+    from qbalance.utils import _circuit_schedule
+
+    circuit = QuantumCircuit(3, 3, name="scheduled")
+    circuit.x(0)
+    circuit.cx(0, 1)
+    circuit.barrier()
+    circuit.measure(range(3), range(3))
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    out = tmp_path / "compiled_out"
+    compile_ensemble = pipeline.compile_ensemble
+    schedules = []
+
+    def record_schedules(*args, **kwargs):
+        instances, metrics = compile_ensemble(*args, **kwargs)
+        schedules.extend(_circuit_schedule(instance) for instance in instances)
+        return instances, metrics
+
+    monkeypatch.setattr(pipeline, "compile_ensemble", record_schedules)
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "compile",
+            str(dataset.root),
+            "-b",
+            "fake:generic:3",
+            "-o",
+            str(out),
+            "--dd",
+            "--meas-twirl",
+            "--num-twirls",
+            "2",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output or str(result.exception)
+    assert len(schedules) == 2 and all(schedule is not None for schedule in schedules)
+    loaded = load_qpy_circuits(out / "compiled" / "scheduled.qpy")
+    assert [_circuit_schedule(instance) for instance in loaded] == schedules
 
 
 @pytest.mark.parametrize(

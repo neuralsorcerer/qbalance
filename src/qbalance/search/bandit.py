@@ -282,25 +282,50 @@ class BanditSearcher:
                 except (FloatingPointError, np.linalg.LinAlgError):
                     pass
 
+        if not math.isfinite(regularization):
+            return right.T @ ((right @ (z / scale)) * prior_std)
+
+        # With r² = alpha * sigma², the posterior mean multiplier is
+        # s / (s² + r²), and the standard deviation is sigma / sqrt(s² + r²).
+        mantissas, exponents = np.frexp(posterior_root)
+        noise_mantissa, noise_exponent = math.frexp(inverse_std)
+        deviation_mantissas = 1.0 / (mantissas * noise_mantissa)
+        deviation_exponents = -exponents - noise_exponent
+        deviation = np.ldexp(deviation_mantissas, deviation_exponents)
+        if recovered is None:
+            projected = left[:, :rank].T @ normalized
+            mean = projected * (observed / posterior_root) / posterior_root
+        else:
+            mean = (right[:rank] @ recovered[0]) / posterior_root / posterior_root
+
+        if float(np.min(deviation)) <= float(np.finfo(float).tiny) * scale:
+            # At incompatible scales a large mean, including a shared
+            # intercept, can erase a stochastic term that changes the ranking.
+            # Combine the SVD components as exact dyadic values before scoring.
+            basis = np.asarray(
+                [[Fraction(value) for value in row] for row in right.tolist()],
+                dtype=object,
+            )
+            components = basis @ np.asarray(
+                list(map(Fraction, z.tolist())), dtype=object
+            )
+            deviations = [
+                Fraction(mantissa) * Fraction(2) ** exponent
+                for mantissa, exponent in zip(
+                    deviation_mantissas.tolist(), deviation_exponents.tolist()
+                )
+            ]
+            components[:rank] *= deviations
+            components[rank:] *= Fraction(prior_std)
+            score_multiplier = Fraction(score_scale)
+            components[:rank] += [
+                Fraction(value) * score_multiplier for value in mean.tolist()
+            ]
+            return basis.T @ components
+
         rotated = right @ (z / scale)
         draw = rotated * prior_std
-        if math.isfinite(regularization):
-            # With r² = alpha * sigma², the posterior mean multiplier is
-            # s / (s² + r²), and the standard deviation is
-            # sigma / sqrt(s² + r²). Compute it without an overflowing product
-            # or a subnormal intermediate relative to the prior.
-            mantissas, exponents = np.frexp(posterior_root)
-            noise_mantissa, noise_exponent = math.frexp(inverse_std)
-            deviation = np.ldexp(
-                1.0 / (mantissas * noise_mantissa), -exponents - noise_exponent
-            )
-            draw[:rank] = rotated[:rank] * deviation
-            if recovered is None:
-                projected = left[:, :rank].T @ normalized
-                mean = projected * (observed / posterior_root) / posterior_root
-            else:
-                mean = (right[:rank] @ recovered[0]) / posterior_root / posterior_root
-            draw[:rank] += mean * (score_scale / scale)
+        draw[:rank] = rotated[:rank] * deviation + mean * (score_scale / scale)
         return right.T @ draw
 
     def propose(
@@ -325,8 +350,7 @@ class BanditSearcher:
             [_feature_values(candidate) for candidate in candidates], dtype=object
         )
         z = rng.standard_normal(self._feature_dim)
-        # Scaling a very small score or precision alongside a much larger one
-        # can round it to zero without invalidating the posterior or its ranks.
+        # Normalizing inputs to the posterior solver can produce subnormals.
         with np.errstate(under="ignore"):
             w = self._draw_weights(z)
 
@@ -338,7 +362,7 @@ class BanditSearcher:
         # The features are integer-valued and each sampled weight has a
         # power-of-two denominator. Compare the scores as integers with a
         # common denominator so neither rounding nor overflow can change ranks.
-        ratios = [float(weight).as_integer_ratio() for weight in w[varying]]
+        ratios = [weight.as_integer_ratio() for weight in w[varying]]
         scale = max(denominator for _, denominator in ratios)
         weights = [
             numerator * (scale // denominator) for numerator, denominator in ratios

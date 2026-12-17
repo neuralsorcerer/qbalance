@@ -23,7 +23,7 @@ from qiskit.circuit import (
 )
 from qiskit.circuit.controlflow import CONTROL_FLOW_OP_NAMES
 from qiskit.circuit.exceptions import CircuitError
-from qiskit.circuit.library import CXGate, SXGate, UnitaryGate, XGate
+from qiskit.circuit.library import CXGate, HamiltonianGate, SXGate, UnitaryGate, XGate
 from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
 from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.transpiler import TransformationPass
@@ -83,6 +83,21 @@ def target_operation_matches(operation: Any, registered: Any) -> bool:
             operation.num_qubits == registered.num_qubits
             and len(operation.params) == len(registered.params) == 1
             and _same_parameter(operation.params[0], registered.params[0])
+        )
+    if registered_class is HamiltonianGate:
+        if (
+            operation.num_qubits != registered.num_qubits
+            or len(operation.params) != 2
+            or len(registered.params) != 2
+        ):
+            return False
+        matrix, time = operation.params
+        expected_matrix, expected_time = registered.params
+        flexible_time = isinstance(expected_time, ParameterExpression) and bool(
+            expected_time.parameters
+        )
+        return _same_parameter(matrix, expected_matrix) and (
+            flexible_time or _same_parameter(time, expected_time)
         )
     if isinstance(registered, ControlledGate) and (
         not isinstance(operation, ControlledGate)

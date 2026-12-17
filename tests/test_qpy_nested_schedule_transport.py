@@ -6,12 +6,14 @@
 
 import pytest
 from qiskit import QuantumCircuit, transpile
-from qiskit.circuit import Instruction
-from qiskit.circuit.library import HGate
+from qiskit.circuit import Delay, Instruction, Measure
+from qiskit.circuit.library import HGate, XGate
 from qiskit.providers.fake_provider import GenericBackendV2
+from qiskit.transpiler import InstructionProperties, PassManager, Target
+from qiskit.transpiler.passes import ALAPScheduleAnalysis, PadDelay, SetIOLatency
 
 from qbalance import load_qpy_circuits, save_dataset
-from qbalance.cache import fingerprint_circuit
+from qbalance.cache import fingerprint_circuit, get_entry, load_compiled, save_compiled
 from qbalance.utils import _circuit_schedule, _remember_circuit_schedule
 
 
@@ -86,3 +88,50 @@ def test_qpy_omits_a_stale_nested_schedule(tmp_path):
     dataset = save_dataset(tmp_path / "dataset", [source])
     (restored,) = load_qpy_circuits(dataset.root / dataset.records[0].artifact)
     assert getattr(_embedded(restored, "argument"), "op_start_times", None) is None
+
+
+@pytest.mark.parametrize("storage", ["dataset", "cache", "nested"])
+def test_schedule_transport_preserves_classical_io_latency(tmp_path, storage):
+    circuit = QuantumCircuit(2, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    circuit.measure(1, 0)
+    target = Target(num_qubits=2, dt=1e-9)
+    properties = {(q,): InstructionProperties(duration=16e-9) for q in range(2)}
+    target.add_instruction(XGate(), properties)
+    target.add_instruction(Measure(), properties)
+    target.add_instruction(Delay(1), {(0,): None, (1,): None})
+
+    def schedule(conditional_latency):
+        return PassManager(
+            [
+                SetIOLatency(
+                    clbit_write_latency=8, conditional_latency=conditional_latency
+                ),
+                ALAPScheduleAnalysis(target=target),
+                PadDelay(target=target),
+            ]
+        ).run(circuit)
+
+    scheduled = schedule(5)
+    if storage == "cache":
+        entry = get_entry("classical-io-timing", tmp_path)
+        save_compiled(entry, scheduled, {})
+        restored, _ = load_compiled(entry)
+    elif storage == "dataset":
+        dataset = save_dataset(tmp_path / "dataset", [scheduled])
+        (restored,) = dataset.load_circuits()
+    else:
+        source = _embed(scheduled, "argument")
+        alternate = schedule(9)
+        assert alternate.op_start_times == scheduled.op_start_times
+        assert fingerprint_circuit(source) != fingerprint_circuit(
+            _embed(alternate, "argument")
+        )
+        dataset = save_dataset(tmp_path / "dataset", [source])
+        (parent,) = load_qpy_circuits(dataset.root / dataset.records[0].artifact)
+        restored = _embedded(parent, "argument")
+
+    assert restored.op_start_times == scheduled.op_start_times
+    assert restored._clbit_write_latency == 8
+    assert restored._conditional_latency == 5

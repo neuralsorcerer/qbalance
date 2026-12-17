@@ -10,6 +10,7 @@ import math
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
+from numbers import Integral
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Collection, Iterator, Mapping, Tuple
@@ -17,6 +18,16 @@ from typing import Any, Collection, Iterator, Mapping, Tuple
 import numpy as np
 
 from qbalance.utils import _has_numpy_mask, finite_float_or_none
+
+
+def _objective_metric_value(value: Any) -> int | float | None:
+    """Preserve exact counts before their weights are applied."""
+    scalar = value
+    if isinstance(value, np.ndarray) and value.ndim == 0 and not _has_numpy_mask(value):
+        scalar = value[()]
+    if isinstance(scalar, Integral) and not isinstance(scalar, np.timedelta64):
+        return int(scalar)
+    return finite_float_or_none(value)
 
 
 def _sum_finite_terms(terms: Collection[float]) -> float:
@@ -50,7 +61,8 @@ class Objective:
         Zero and non-finite weights are kept in ``weights`` but do not
         contribute to scoring or comparison. Usable non-native scalars are
         stored as their float value so later mutation cannot change the
-        advertised weights or the score reconstructed from them.
+        advertised weights or the score reconstructed from them. Unusable
+        arrays are stored as NaN for the same reason.
         """
         copied_weights = dict(self.weights)
         valid_weights: list[tuple[str, float]] = []
@@ -69,6 +81,8 @@ class Objective:
                 continue
             weight_f = finite_float_or_none(weight)
             if weight_f is None:
+                if isinstance(weight, np.ndarray):
+                    copied_weights[key] = math.nan
                 continue
             if type(weight) not in (bool, int, float, str):
                 copied_weights[key] = weight_f
@@ -87,8 +101,9 @@ class Objective:
 
         The score is ``sum(weight * metrics[key])`` over the finite weights.
         A metric that is missing, non-numeric or non-finite contributes
-        nothing, as does a term that overflows. The sum uses the exact
-        products of the finite float inputs and rounds the total once.
+        nothing, as does a term that overflows. Integer metrics keep their
+        precision through multiplication, and other metrics use finite floats.
+        The score adds the exact products and rounds the total once.
 
         Args:
             metrics: Metric values keyed by name.
@@ -108,27 +123,29 @@ class Objective:
 
         total = Fraction()
         terms: dict[str, float] = {}
-        for key, weight, value, term in self._term_products(metrics):
-            total += Fraction(weight) * Fraction(value)
+        for key, product, term in self._term_products(metrics):
+            total += product
             terms[key] = term
         return _rounded_score(total), terms
 
     def _terms(self, metrics: Mapping[str, Any]) -> Iterator[tuple[str, float]]:
         """Yield the finite weighted terms contributed by these metrics."""
-        for key, _, _, term in self._term_products(metrics):
+        for key, _, term in self._term_products(metrics):
             yield key, term
 
     def _term_products(
         self, metrics: Mapping[str, Any]
-    ) -> Iterator[tuple[str, float, float, float]]:
-        """Yield each usable product with its original float operands."""
+    ) -> Iterator[tuple[str, Fraction, float]]:
+        """Yield each usable product and its finite floating-point value."""
         for key, weight in self._valid_weights:
-            value_f = finite_float_or_none(metrics.get(key))
-            if value_f is None:
+            value = _objective_metric_value(metrics.get(key))
+            if value is None:
                 continue
-            term = weight * value_f
+            product = Fraction(weight) * Fraction(value)
+            # Use the original operands for zero to keep its sign in reports.
+            term = _rounded_score(product) if value else weight * float(value)
             if math.isfinite(term):
-                yield key, weight, value_f, term
+                yield key, product, term
 
 
 def load_objective(path: Path | str) -> Objective:

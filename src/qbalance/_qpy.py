@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import struct
 import uuid
@@ -25,10 +26,12 @@ from typing import Any, BinaryIO
 
 from qbalance._qpy_library_instructions import (
     decode_library_instruction,
+    encode_instruction_name,
     encode_library_instruction,
     has_literal_library_arguments,
     library_label_record,
     needs_library_transport,
+    restore_instruction_name,
     restore_library_label,
 )
 from qbalance._qpy_loop_parameters import (
@@ -51,16 +54,28 @@ from qbalance._qpy_scalar_arguments import (
     decode_scalar_argument,
     encode_scalar_argument,
 )
-from qbalance._qpy_sparse_observable import sparse_observable_lengths
+from qbalance._qpy_sparse_observable import (
+    DriftGenerators,
+    pauli_evolution_for_native_qpy,
+    sparse_observable_lengths,
+)
 from qbalance._qpy_vector_parameters import (
     is_retained_vector_parameter,
     remap_operation,
     vector_parameter_decoder,
     vector_parameter_encoder,
 )
+from qbalance._qpy_wide_switch import (
+    decode_wide_condition,
+    decode_wide_switch,
+    encode_wide_condition,
+    encode_wide_switch,
+    switch_case_scope,
+)
 from qbalance.utils import (
     _circuit_schedule,
     _replace_control_flow_blocks,
+    _unique_json_object,
     restore_circuit_schedule,
 )
 
@@ -161,6 +176,7 @@ def _rewrite_operation(
     path: str,
     recurse: Callable[[str, Any], Any],
     transform: Callable[[str, Any], Any],
+    prepare: Callable[[str, Any], Any] | None = None,
 ) -> Any:
     from qiskit.circuit import (
         AnnotatedOperation,
@@ -170,6 +186,8 @@ def _rewrite_operation(
         Instruction,
     )
 
+    if prepare is not None:
+        operation = prepare(path, operation)
     original = operation
     kind = type(operation)
     if kind in (AnnotatedOperation, ControlledGate) or (
@@ -182,7 +200,9 @@ def _rewrite_operation(
         attribute = "base_op" if kind is AnnotatedOperation else "base_gate"
         base = getattr(operation, attribute)
         if base is not None:
-            rewritten = _rewrite_operation(base, f"{path}.base", recurse, transform)
+            rewritten = _rewrite_operation(
+                base, f"{path}.base", recurse, transform, prepare
+            )
             if rewritten is not base:
                 if operation is original:
                     operation = copy(operation)
@@ -218,15 +238,23 @@ def _rewrite_operations(
     transform: Callable[[str, Any], Any],
     *,
     remap_phase: Callable[[Any], Any] | None = None,
+    prepare: Callable[[str, Any], Any] | None = None,
+    remap_clbits: Callable[[str, tuple[Any, ...]], tuple[Any, ...]] | None = None,
 ) -> Any:
     rewritten_entries = []
     changed = False
     for index, entry in enumerate(circuit.data):
         original = entry.operation
-        operation = _rewrite_operation(original, str(index), recurse, transform)
+        path = str(index)
+        operation = _rewrite_operation(original, path, recurse, transform, prepare)
         if operation is not original:
             changed = True
-            entry = entry.replace(operation=operation)
+            clbits = (
+                entry.clbits
+                if remap_clbits is None
+                else remap_clbits(path, entry.clbits)
+            )
+            entry = entry.replace(operation=operation, clbits=clbits)
         rewritten_entries.append(entry)
     phase = circuit.global_phase if remap_phase is not None else None
     rewritten_phase = remap_phase(phase) if remap_phase is not None else phase
@@ -302,20 +330,28 @@ def _encode_operations(
     fingerprint: bool,
     native_version: int | None,
     *,
+    register_rng: Callable[[Any], int],
     loop_binders: frozenset[Any] = frozenset(),
     ancestors: frozenset[int] = frozenset(),
 ) -> tuple[Any, dict[str, Any]]:
     from qiskit import QuantumCircuit
     from qiskit.circuit import (
+        BoxOp,
+        ClassicalRegister,
         ControlFlowOp,
         ControlledGate,
         Delay,
+        Duration,
         ForLoopOp,
         Gate,
+        IfElseOp,
         Instruction,
         ParameterExpression,
+        SwitchCaseOp,
+        WhileLoopOp,
     )
     from qiskit.circuit.classical import expr
+    from qiskit.circuit.library import PauliEvolutionGate
 
     from qbalance._qpy_ancillas import encode_ancillas
 
@@ -323,11 +359,16 @@ def _encode_operations(
         raise ValueError("Cannot export a cyclic QPY circuit graph")
     ancestors = ancestors | {id(circuit)}
     records: dict[str, Any] = {}
+    box_durations: dict[str, int] = {}
+    wide_conditions: dict[str, int] = {}
+    wide_switches: dict[str, dict[str, Any]] = {}
+    switch_wire_clbits: dict[str, tuple[Any, ...]] = {}
     open_cx_labels: dict[str, str] = {}
     control_labels: dict[str, dict[str, str | int]] = {}
     loops: dict[str, Any] = {}
     library_instructions: dict[str, Any] = {}
     library_labels: dict[str, dict[str, str | None]] = {}
+    instruction_names: dict[str, dict[str, str]] = {}
     circuit_arguments: list[str] = []
     scalar_arguments: dict[str, list[Any]] = {}
     children: dict[str, Any] = {}
@@ -365,6 +406,7 @@ def _encode_operations(
             child,
             fingerprint,
             native_version,
+            register_rng=register_rng,
             loop_binders=child_binders,
             ancestors=ancestors,
         )
@@ -386,13 +428,22 @@ def _encode_operations(
             scalar_arguments[path] = record
         return carrier
 
+    def prepare_switch(index: str, operation: Any) -> Any:
+        if type(operation) is SwitchCaseOp and index.isdecimal():
+            entry = circuit.data[int(index)]
+            operation, record, clbits = encode_wide_switch(operation, entry)
+            if record is not None:
+                wide_switches[index] = record
+                switch_wire_clbits[index] = clbits
+        return operation
+
     def encode(index: str, operation: Any) -> Any:
         literal_library_arguments = has_literal_library_arguments(operation)
         if literal_library_arguments:
             # Expose the carrier's literal arguments before recursively
             # visiting their scalar values and parameter expressions.
             operation, library_instructions[index] = encode_library_instruction(
-                operation, fingerprint=fingerprint
+                operation, register_rng, fingerprint=fingerprint
             )
         if isinstance(operation, Instruction) and not isinstance(
             operation, ControlFlowOp
@@ -436,10 +487,15 @@ def _encode_operations(
             return operation
         if needs_library_transport(operation):
             carrier, record = encode_library_instruction(
-                operation, fingerprint=fingerprint
+                operation, register_rng, fingerprint=fingerprint
             )
             library_instructions[index] = record
             return carrier
+        operation, instruction_name = encode_instruction_name(operation)
+        if instruction_name is not None:
+            instruction_names[index] = instruction_name
+        if type(operation) is PauliEvolutionGate:
+            return pauli_evolution_for_native_qpy(operation)
         if (library_label := library_label_record(operation)) is not None:
             library_labels[index] = library_label
         wrapped = index.endswith(".base")
@@ -449,6 +505,21 @@ def _encode_operations(
                     "Rust QPY cannot serialize a wrapped control-flow operation"
                 )
             return operation
+        if type(operation) in (IfElseOp, WhileLoopOp) and isinstance(
+            operation.condition, tuple
+        ):
+            register, value = operation.condition
+            if (
+                isinstance(register, ClassicalRegister)
+                and isinstance(value, Integral)
+                and (comparison := int(value)) >= 1 << 63
+            ):
+                # Tuple predicates use a signed 64-bit field. Comparing the
+                # register bit by bit avoids backend limits on typed literals.
+                wide_conditions[index] = comparison
+                operation = copy(operation)
+                operation.condition = encode_wide_condition(register, comparison)
+                return operation
         if not fingerprint and uses_loop_carrier(operation):
             operation, loop = encode_loop_parameter(operation)
             if loop is not None:
@@ -480,6 +551,22 @@ def _encode_operations(
                     carrier = operation.to_mutable()
                     carrier.label = None
                     return carrier
+        if (
+            native_loops
+            and type(operation) is BoxOp
+            and operation.unit == "dt"
+            and isinstance(operation.duration, Integral)
+            and (ticks := int(operation.duration)) > 1 << 53
+        ):
+            if ticks >= 1 << 63:
+                raise ValueError("Box duration exceeds the QPY tick range")
+            box_durations[index] = ticks
+            operation = copy(operation)
+            # Rust stores a numeric box duration as a float. A duration
+            # expression carries the exact integer tick count instead.
+            operation.duration = expr.lift(Duration.dt(ticks))
+            operation.unit = "expr"
+            return operation
         if not isinstance(operation, Delay):
             return operation
         unit, magnitude, label = operation.unit, operation.duration, operation.label
@@ -521,7 +608,12 @@ def _encode_operations(
         return operation
 
     rewritten = _rewrite_operations(
-        circuit, encode_child, encode, remap_phase=remap_parameter
+        circuit,
+        encode_child,
+        encode,
+        remap_phase=remap_parameter,
+        prepare=prepare_switch,
+        remap_clbits=lambda index, clbits: switch_wire_clbits.get(index, clbits),
     )
     encoded, ancillas = encode_ancillas(
         rewritten, native_registers=native_version is not None and native_version >= 18
@@ -531,6 +623,12 @@ def _encode_operations(
         details["ancillas"] = ancillas
     if records:
         details["instructions"] = records
+    if box_durations:
+        details["box_durations"] = box_durations
+    if wide_conditions:
+        details["wide_conditions"] = wide_conditions
+    if wide_switches:
+        details["wide_switches"] = wide_switches
     if open_cx_labels:
         details["open_cx_labels"] = open_cx_labels
     if control_labels:
@@ -541,6 +639,8 @@ def _encode_operations(
         details["library_instructions"] = library_instructions
     if library_labels:
         details["library_labels"] = library_labels
+    if instruction_names:
+        details["instruction_names"] = instruction_names
     if circuit_arguments:
         details["circuit_arguments"] = circuit_arguments
     if scalar_arguments:
@@ -553,7 +653,12 @@ def _encode_operations(
 
 
 def _encode_circuit(
-    circuit: Any, *, fingerprint: bool, native_version: int | None
+    circuit: Any,
+    *,
+    fingerprint: bool,
+    native_version: int | None,
+    preserve_top_level_schedule: bool,
+    bundle_rng_ids: dict[int, int] | None = None,
 ) -> Any:
     if not hasattr(circuit, "metadata") or not hasattr(circuit, "data"):
         return circuit
@@ -562,7 +667,24 @@ def _encode_circuit(
     if not isinstance(circuit, QuantumCircuit):
         return circuit
 
-    encoded, details = _encode_operations(circuit, fingerprint, native_version)
+    rng_ids = {} if bundle_rng_ids is None else bundle_rng_ids
+    uses_bundle_rng = False
+
+    def register_rng(generator: Any) -> int:
+        nonlocal uses_bundle_rng
+        uses_bundle_rng = bundle_rng_ids is not None
+        return rng_ids.setdefault(id(generator), len(rng_ids))
+
+    encoded, details = _encode_operations(
+        circuit, fingerprint, native_version, register_rng=register_rng
+    )
+    if (
+        preserve_top_level_schedule
+        and (schedule := _circuit_schedule(circuit)) is not None
+    ):
+        details["schedule"] = schedule
+    if uses_bundle_rng:
+        details["qdrift_rng_scope"] = "bundle"
     user_metadata = circuit.metadata.get(_ENCODING_KEY)
     if details or _is_encoding(user_metadata):
         if encoded is circuit:
@@ -571,33 +693,64 @@ def _encode_circuit(
         if _ENCODING_KEY in circuit.metadata:
             encoding["user_metadata"] = user_metadata
         encoded.metadata = {**encoded.metadata, _ENCODING_KEY: encoding}
+    if encoded.metadata and not fingerprint:
+        # Validate the emitted keys, including metadata carried for child circuits.
+        json.loads(
+            json.dumps(encoded.metadata),
+            object_pairs_hook=partial(
+                _unique_json_object, description="QPY circuit metadata"
+            ),
+        )
     return encoded
 
 
-def _decode_operations(circuit: Any, encoding: Any, restore_loops: bool) -> Any:
+def _decode_operations(
+    circuit: Any, encoding: Any, restore_loops: bool, generators: DriftGenerators
+) -> Any:
     from qiskit import QuantumCircuit
-    from qiskit.circuit import ControlFlowOp, Delay, Instruction
+    from qiskit.circuit import (
+        BoxOp,
+        ControlFlowOp,
+        Delay,
+        Duration,
+        IfElseOp,
+        Instruction,
+        WhileLoopOp,
+    )
+    from qiskit.circuit.classical import expr
 
     if not isinstance(encoding, dict):
         raise ValueError("Invalid QBalance QPY delay encoding")
     records = encoding.get("instructions", {})
+    box_durations = encoding.get("box_durations", {})
+    wide_conditions = encoding.get("wide_conditions", {})
+    wide_switches = encoding.get("wide_switches", {})
     children = encoding.get("children", {})
     loops = encoding.get("loop_parameters", {})
     open_cx_labels = encoding.get("open_cx_labels", {})
     control_labels = encoding.get("control_labels", {})
     library_instructions = encoding.get("library_instructions", {})
     library_labels = encoding.get("library_labels", {})
+    instruction_names = encoding.get("instruction_names", {})
     circuit_arguments = encoding.get("circuit_arguments", [])
     scalar_arguments = encoding.get("scalar_arguments", {})
     vector_parameters = encoding.get("vector_parameters", {})
     if not isinstance(records, dict) or not isinstance(children, dict):
         raise ValueError("Invalid QBalance QPY delay instructions")
+    if not isinstance(box_durations, dict):
+        raise ValueError("Invalid QBalance QPY box durations")
+    if not isinstance(wide_conditions, dict):
+        raise ValueError("Invalid QBalance QPY register predicates")
+    if not isinstance(wide_switches, dict):
+        raise ValueError("Invalid QBalance QPY wide switches")
     if not isinstance(loops, dict):
         raise ValueError("Invalid QBalance QPY loop parameters")
     if not isinstance(library_instructions, dict):
         raise ValueError("Invalid QBalance QPY library instructions")
     if not isinstance(library_labels, dict):
         raise ValueError("Invalid QBalance QPY library labels")
+    if not isinstance(instruction_names, dict):
+        raise ValueError("Invalid QBalance QPY instruction names")
     if not isinstance(scalar_arguments, dict):
         raise ValueError("Invalid QBalance QPY instruction scalars")
     if (
@@ -618,11 +771,16 @@ def _decode_operations(circuit: Any, encoding: Any, restore_loops: bool) -> Any:
         **control_labels,
     }
     unrestored = set(records)
+    unrestored_boxes = set(box_durations)
+    unrestored_wide_conditions = set(wide_conditions)
+    unrestored_wide_switches = set(wide_switches)
+    switch_extra_clbits: dict[str, int] = {}
     missing_children = set(children)
     unrestored_loops = set(loops)
     unrestored_controls = set(native_labels)
     unrestored_library = set(library_instructions)
     unrestored_library_labels = set(library_labels)
+    unrestored_names = set(instruction_names)
     unrestored_circuits = set(circuit_arguments)
     unrestored_scalars = set(scalar_arguments)
     remap_parameter, unrestored_parameters = vector_parameter_decoder(
@@ -633,7 +791,7 @@ def _decode_operations(circuit: Any, encoding: Any, restore_loops: bool) -> Any:
         if key not in children:
             return child
         missing_children.remove(key)
-        return _decode_operations(child, children[key], restore_loops)
+        return _decode_operations(child, children[key], restore_loops, generators)
 
     def decode_scalar(path: str, value: Any) -> Any:
         if path not in scalar_arguments:
@@ -670,7 +828,9 @@ def _decode_operations(circuit: Any, encoding: Any, restore_loops: bool) -> Any:
             operation = remap_operation(operation, decode_argument)
         if index in library_instructions:
             unrestored_library.remove(index)
-            return decode_library_instruction(operation, library_instructions[index])
+            return decode_library_instruction(
+                operation, library_instructions[index], generators
+            )
         if index in library_labels:
             unrestored_library_labels.remove(index)
             operation = restore_library_label(operation, library_labels[index])
@@ -701,9 +861,39 @@ def _decode_operations(circuit: Any, encoding: Any, restore_loops: bool) -> Any:
                     "QBalance QPY label does not match its controlled gate"
                 )
             unrestored_controls.remove(index)
-            return labeled_native_control(
+            operation = labeled_native_control(
                 record["gate"], record["state"], record["label"]
             )
+        if index in instruction_names:
+            unrestored_names.remove(index)
+            operation = restore_instruction_name(operation, instruction_names[index])
+        if index in wide_switches:
+            unrestored_wide_switches.remove(index)
+            switch_record = wide_switches[index]
+            operation = decode_wide_switch(operation, switch_record)
+            switch_extra_clbits[index] = switch_record.get("extra_clbits", 0)
+        if index in wide_conditions:
+            value = wide_conditions[index]
+            if type(operation) not in (IfElseOp, WhileLoopOp):
+                raise ValueError(
+                    "QBalance QPY register predicate does not match its instruction"
+                )
+            unrestored_wide_conditions.remove(index)
+            operation = copy(operation)
+            operation.condition = decode_wide_condition(operation.condition, value)
+        if index in box_durations:
+            ticks = box_durations[index]
+            if (
+                type(operation) is not BoxOp
+                or type(ticks) is not int
+                or not (1 << 53) < ticks < (1 << 63)
+                or operation.unit != "expr"
+                or operation.duration != expr.lift(Duration.dt(ticks))
+            ):
+                raise ValueError("QBalance QPY duration does not match its box")
+            unrestored_boxes.remove(index)
+            operation = copy(operation)
+            operation.duration, operation.unit = ticks, "dt"
         if index not in records:
             return operation
         unrestored.remove(index)
@@ -748,20 +938,36 @@ def _decode_operations(circuit: Any, encoding: Any, restore_loops: bool) -> Any:
         from qbalance._qpy_ancillas import decode_ancillas
 
         restored = decode_ancillas(circuit, encoding["ancillas"])
+
+    def restore_clbits(index: str, clbits: tuple[Any, ...]) -> tuple[Any, ...]:
+        extra = switch_extra_clbits.get(index, 0)
+        return clbits[:-extra] if extra else clbits
+
     decoded = _rewrite_operations(
         restored,
         decode_child,
         decode,
         remap_phase=remap_parameter if vector_parameters else None,
+        remap_clbits=restore_clbits,
     )
     if unrestored or missing_children:
         raise ValueError("QBalance QPY delay record refers to a missing instruction")
+    if unrestored_boxes:
+        raise ValueError("QBalance QPY box duration refers to a missing instruction")
+    if unrestored_wide_conditions:
+        raise ValueError(
+            "QBalance QPY register predicate refers to a missing instruction"
+        )
+    if unrestored_wide_switches:
+        raise ValueError("QBalance QPY wide switch refers to a missing instruction")
     if unrestored_loops:
         raise ValueError("QBalance QPY loop record refers to a missing instruction")
     if unrestored_library:
         raise ValueError("QBalance QPY library record refers to a missing instruction")
     if unrestored_library_labels:
         raise ValueError("QBalance QPY library label refers to a missing instruction")
+    if unrestored_names:
+        raise ValueError("QBalance QPY name refers to a missing instruction")
     if unrestored_circuits:
         raise ValueError(
             "QBalance QPY circuit argument refers to a missing instruction"
@@ -789,31 +995,45 @@ def _decode_operations(circuit: Any, encoding: Any, restore_loops: bool) -> Any:
 
 def _restore_scope_timing(circuit: Any, encoding: dict[str, Any]) -> None:
     # Parameter substitution and insertion of a control-flow block can drop
-    # delay labels. Follow the same paths as the validated decode traversal.
+    # delay labels and instruction names. Follow the validated decode paths.
     records = encoding.get("instructions", {})
     children = encoding.get("children", {})
+    instruction_names = encoding.get("instruction_names", {})
+    wide_switches = encoding.get("wide_switches", {})
 
     def restore_child(path: str, child: Any) -> Any:
-        if path in children:
-            _restore_scope_timing(child, children[path])
+        instruction, _, branch = path.partition(".")
+        record = wide_switches.get(instruction)
+        if record is not None and "extra_clbits" in record and branch.isdecimal():
+            child_encoding = switch_case_scope(
+                encoding, instruction, int(branch), record
+            )
+        else:
+            child_encoding = children.get(path)
+        if child_encoding:
+            _restore_scope_timing(child, child_encoding)
         return child
 
-    def restore_label(path: str, operation: Any) -> Any:
+    def restore_fields(path: str, operation: Any) -> Any:
         operation = _rewrite_instruction_circuits(operation, path, restore_child)
         label = records.get(path, {}).get("label")
         if label is not None and operation.label != label:
             operation = operation.copy()
             operation.label = label
+        name = instruction_names.get(path)
+        if name is not None and operation._name != name["name"]:
+            operation = restore_instruction_name(operation, name)
         return operation
 
     indices = dict.fromkeys(
-        int(path.partition(".")[0]) for path in (*records, *children)
+        int(path.partition(".")[0])
+        for path in (*records, *children, *instruction_names, *wide_switches)
     )
     for index in indices:
         entry = circuit.data[index]
         original = entry.operation
         operation = _rewrite_operation(
-            original, str(index), restore_child, restore_label
+            original, str(index), restore_child, restore_fields
         )
         if operation is not original:
             circuit.data[index] = entry.replace(operation=operation)
@@ -822,7 +1042,9 @@ def _restore_scope_timing(circuit: Any, encoding: dict[str, Any]) -> None:
     restore_circuit_schedule(circuit, encoding.get("schedule"))
 
 
-def _decode_circuit(circuit: Any, *, restore_loops: bool) -> Any:
+def _decode_circuit(
+    circuit: Any, *, restore_loops: bool, bundle_generators: DriftGenerators
+) -> Any:
     if not hasattr(circuit, "metadata") or not hasattr(circuit, "data"):
         return circuit
     from qiskit import QuantumCircuit
@@ -833,7 +1055,11 @@ def _decode_circuit(circuit: Any, *, restore_loops: bool) -> Any:
     encoding = circuit.metadata.get(_ENCODING_KEY)
     if not _is_encoding(encoding):
         return circuit
-    decoded = _decode_operations(circuit, encoding, restore_loops)
+    rng_scope = encoding.get("qdrift_rng_scope", "circuit")
+    if rng_scope not in ("circuit", "bundle"):
+        raise ValueError("Invalid QBalance QPY QDrift generator scope")
+    generators = bundle_generators if rng_scope == "bundle" else {}
+    decoded = _decode_operations(circuit, encoding, restore_loops, generators)
     if decoded is circuit:
         decoded = circuit.copy()
     _restore_scope_timing(decoded, encoding)
@@ -1099,16 +1325,25 @@ def _legacy_qpy_dumper(
 
 
 def dump_qpy(
-    qpy: Any, circuits: Any, handle: BinaryIO, *, fingerprint: bool = False
+    qpy: Any,
+    circuits: Any,
+    handle: BinaryIO,
+    *,
+    fingerprint: bool = False,
+    preserve_top_level_schedule: bool = False,
 ) -> None:
     """Write an artifact or stable QPY fingerprint input."""
     encode = partial(
         _encode_circuit,
         fingerprint=fingerprint,
         native_version=qpy.QPY_VERSION if _uses_rust_qpy(qpy) else None,
+        preserve_top_level_schedule=preserve_top_level_schedule and not fingerprint,
     )
     if isinstance(circuits, (list, tuple)):
-        circuits = [encode(circuit) for circuit in circuits]
+        bundle_rng_ids: dict[int, int] | None = {} if len(circuits) > 1 else None
+        circuits = [
+            encode(circuit, bundle_rng_ids=bundle_rng_ids) for circuit in circuits
+        ]
     else:
         circuits = encode(circuits)
     dump = _legacy_qpy_dumper(qpy, fingerprint=fingerprint)
@@ -1487,8 +1722,13 @@ def load_qpy(qpy: Any, handle: BinaryIO) -> list[Any]:
         circuits = [_restore_annotated_parameters(circuit) for circuit in circuits]
     # The Python reader cannot reconstruct every lexical scope supported by
     # Rust-written artifacts. Its temporary binders can still be unrolled.
+    bundle_generators: DriftGenerators = {}
     return [
-        _decode_circuit(circuit, restore_loops=repair_annotations)
+        _decode_circuit(
+            circuit,
+            restore_loops=repair_annotations,
+            bundle_generators=bundle_generators,
+        )
         for circuit in circuits
     ]
 
@@ -1497,8 +1737,9 @@ def load_qpy_circuits(path: Path | str) -> list[Any]:
     """Load every circuit from a standalone QPY artifact.
 
     Restore ancilla registers, delays, and parameter bindings for annotated
-    operations and vector-backed loop indices. For schedule timings recorded in
-    a dataset index, use ``CircuitDataset.load_circuits()``.
+    operations and vector-backed loop indices, plus schedules stored in the
+    artifact. For schedule timings recorded in a dataset index, use
+    ``CircuitDataset.load_circuits()``.
     """
     from qiskit import qpy
 

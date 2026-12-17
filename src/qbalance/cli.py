@@ -595,7 +595,7 @@ def compile_cmd(
                 compiled_dir, Path(rec.artifact).stem, used_outputs
             )
             with handle:
-                dump_qpy(qpy, instances, handle)
+                dump_qpy(qpy, instances, handle, preserve_top_level_schedule=True)
             meta["artifacts"][rec.name] = f"compiled/{output_name}"
         (staging / "meta.json").write_text(
             json.dumps(strict_json_value(meta), indent=2, allow_nan=False),

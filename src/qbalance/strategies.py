@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from math import isfinite
+from numbers import Rational
 from pathlib import Path
 from typing import Annotated, Any, Dict, Iterable, Mapping, Optional, cast
 
@@ -47,7 +48,10 @@ def _validate_numeric_scalar(value: Any) -> Any:
         or isinstance(
             value, (complex, np.complexfloating, np.datetime64, np.timedelta64)
         )
-        or (isinstance(value, np.ndarray) and value.dtype.kind in "cMm")
+        or (
+            isinstance(value, np.ndarray)
+            and (value.ndim != 0 or value.dtype.kind in "cMm")
+        )
     ):
         raise ValueError("value must be a real numeric scalar")
     return value
@@ -123,15 +127,15 @@ class StrategySpec(BaseModel):
         if isinstance(scalar, (bool, np.bool_)):
             raise ValueError(f"{info.field_name} must be an integer, not a boolean")
         # Hand Pydantic a Python int so validation skips its lossy float coercion.
-        if type(scalar) is int or (
-            isinstance(scalar, np.integer) and scalar.dtype.kind in "iu"
-        ):
-            return int(scalar)
+        if isinstance(scalar, Rational):
+            if scalar.denominator != 1:
+                raise ValueError(f"{info.field_name} must be an integer")
+            return int(scalar.numerator)
         if isinstance(scalar, np.floating):
             if not np.isfinite(scalar) or np.trunc(scalar) != scalar:
                 raise ValueError(f"{info.field_name} must be an integer")
             return int(scalar)
-        return value
+        return scalar
 
     @field_validator("dd_sequence", mode="before")
     @classmethod
