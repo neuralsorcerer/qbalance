@@ -14,7 +14,11 @@ from functools import partial
 from typing import Any
 from uuid import UUID
 
-from qbalance._qpy_loop_parameters import parameter_vector, vector_element
+from qbalance._qpy_loop_parameters import (
+    LoopParameterAliases,
+    parameter_vector,
+    vector_element,
+)
 
 _INVALID = "Invalid QBalance QPY vector parameter record"
 
@@ -135,6 +139,7 @@ def vector_parameter_encoder(
     mapping: dict[Any, Any] = {}
     records: dict[str, list[Any]] = {}
     uses: dict[str, dict[str, list[Any]]] = {}
+    lexical_binders = {parameter: parameter for parameter in loop_binders}
 
     def remap(value: Any, path: str, *, honor_scope: bool = True) -> Any:
         if isinstance(value, tuple):
@@ -145,13 +150,23 @@ def vector_parameter_encoder(
             return value
         local = {}
         for parameter in value.parameters:
-            if (
-                not isinstance(parameter, ParameterVectorElement)
-                or parameter in mapping
-                or (honor_scope and parameter in loop_binders)
-            ):
+            if not isinstance(parameter, ParameterVectorElement):
                 continue
             vector = parameter.vector
+            if honor_scope and parameter in lexical_binders:
+                binder = lexical_binders[parameter]
+                descriptor = [vector.name, len(vector), parameter.index]
+                if isinstance(binder, ParameterVectorElement) and descriptor != [
+                    binder.vector.name,
+                    len(binder.vector),
+                    binder.index,
+                ]:
+                    # Let the enclosing loop assign its temporary binder on
+                    # the wire. Save any different descriptor at this use.
+                    uses.setdefault(path, {})[parameter.uuid.hex] = descriptor
+                continue
+            if parameter in mapping:
+                continue
             root = parameter.uuid.int - parameter.index
             if root in scoped_roots:
                 # Equal elements can have different vector lengths in separate
@@ -184,7 +199,7 @@ def vector_parameter_encoder(
 
 
 def vector_parameter_decoder(
-    records: Any, uses: Any, parameters: Any
+    records: Any, uses: Any, parameters: Any, loop_aliases: LoopParameterAliases
 ) -> tuple[Callable[[Any, str], Any], set[str], set[str]]:
     from qiskit.circuit import Parameter, ParameterExpression
     from qiskit.circuit.parametervector import ParameterVectorElement
@@ -242,10 +257,18 @@ def vector_parameter_decoder(
         local = {}
         for parameter in value.parameters:
             key = parameter.uuid.hex
-            if key in local_records:
+            alias = loop_aliases.get((key, parameter.name)) if local_records else None
+            if alias is not None and alias[0].uuid.hex in local_records:
+                original, restore_binding = alias
+                restored = restore(original, local_records[original.uuid.hex])
+                local[parameter] = restored if restore_binding else parameter
+            elif key in local_records:
                 if key in records:
                     raise ValueError(_INVALID)
-                local[parameter] = restore(parameter, local_records[key])
+                original = parameter
+                if isinstance(parameter, ParameterVectorElement):
+                    original = Parameter(parameter.name, uuid=parameter.uuid)
+                local[parameter] = restore(original, local_records[key])
             elif key in pending:
                 mapping[parameter] = restore(parameter, records[key])
                 pending.remove(key)

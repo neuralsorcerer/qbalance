@@ -41,7 +41,9 @@ from qbalance._qpy_library_instructions import (
     restore_library_label,
 )
 from qbalance._qpy_loop_parameters import (
+    LoopParameterAliases,
     encode_loop_parameter,
+    loop_parameter_alias,
     parameter_vector,
     restore_loop_parameter,
 )
@@ -359,6 +361,7 @@ def _encode_operations(
     )
     from qiskit.circuit.classical import expr
     from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.circuit.parametervector import ParameterVectorElement
 
     from qbalance._qpy_ancillas import encode_ancillas
 
@@ -402,7 +405,12 @@ def _encode_operations(
 
     def uses_loop_carrier(operation: Any) -> bool:
         return type(operation) is ForLoopOp and (
-            native_loops or is_retained_vector_parameter(operation.params[1])
+            native_loops
+            or is_retained_vector_parameter(operation.params[1])
+            or (
+                isinstance(operation.params[1], ParameterVectorElement)
+                and operation.params[1] in loop_binders
+            )
         )
 
     def encode_child(key: str, child: Any, *, opaque_argument: bool = False) -> Any:
@@ -417,7 +425,8 @@ def _encode_operations(
         elif path == "0":
             parent = circuit.data[int(index)].operation
             if uses_loop_carrier(parent):
-                child_binders = child_binders | {parent.params[1]}
+                binder = parent.params[1]
+                child_binders = (child_binders - {binder}) | {binder}
         rewritten, details = _encode_operations(
             child,
             fingerprint,
@@ -736,7 +745,11 @@ def _encode_circuit(
 
 
 def _decode_operations(
-    circuit: Any, encoding: Any, restore_loops: bool, generators: DriftGenerators
+    circuit: Any,
+    encoding: Any,
+    restore_loops: bool,
+    generators: DriftGenerators,
+    loop_aliases: LoopParameterAliases | None = None,
 ) -> Any:
     from qiskit import QuantumCircuit
     from qiskit.circuit import (
@@ -824,19 +837,36 @@ def _decode_operations(
     unrestored_circuits = set(circuit_arguments)
     unrestored_scalars = set(scalar_arguments)
     has_vector_records = bool(vector_parameters or vector_uses)
+    active_aliases = {} if loop_aliases is None else loop_aliases
     remap_parameter, unrestored_parameters, unrestored_vector_uses = (
         vector_parameter_decoder(
             vector_parameters,
             vector_uses,
             circuit.parameters if has_vector_records else (),
+            active_aliases,
         )
     )
+
+    def should_restore_loop(record: Any) -> bool:
+        return restore_loops or (
+            isinstance(record, dict) and record.get("python_writer") is True
+        )
 
     def decode_child(key: str, child: Any) -> Any:
         if key not in children:
             return child
         missing_children.remove(key)
-        return _decode_operations(child, children[key], restore_loops, generators)
+        aliases = active_aliases
+        index, _, arm = key.partition(".")
+        if arm == "0" and index in loops:
+            loop = loops[index]
+            alias_key, original = loop_parameter_alias(
+                circuit.data[int(index)].operation, loop
+            )
+            aliases = {**aliases, alias_key: (original, should_restore_loop(loop))}
+        return _decode_operations(
+            child, children[key], restore_loops, generators, aliases
+        )
 
     def decode_scalar(path: str, value: Any) -> Any:
         if path not in scalar_arguments:
@@ -885,9 +915,7 @@ def _decode_operations(
         if index in loops:
             unrestored_loops.remove(index)
             loop = loops[index]
-            if restore_loops or (
-                isinstance(loop, dict) and loop.get("python_writer") is True
-            ):
+            if should_restore_loop(loop):
                 operation = restore_loop_parameter(operation, loop)
         if index in native_labels:
             record = native_labels[index]

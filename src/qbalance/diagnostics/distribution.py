@@ -16,6 +16,7 @@ from typing import SupportsFloat, Tuple
 
 import numpy as np
 
+from qbalance._decimal_values import _decimal_ratio, _parse_finite_decimal
 from qbalance.utils import _has_numpy_mask
 
 _FLOAT_DTYPE = np.dtype(float)
@@ -80,7 +81,9 @@ def _is_nonzero_number(value: object) -> bool:
     if isinstance(value, bytes):
         value = value.decode("ascii")
     if isinstance(value, str):
-        value = Decimal(value)
+        value = _parse_finite_decimal(value)
+    if isinstance(value, Decimal):
+        return not value.is_zero()
     return isinstance(value, Number) and value != 0
 
 
@@ -206,7 +209,7 @@ def _exact_value(value: object, narrowed: float) -> int | float | Fraction:
     if isinstance(value, Fraction):
         return value
     if isinstance(value, Decimal):
-        return Fraction(value)
+        return Fraction(*_decimal_ratio(value))
     return narrowed
 
 

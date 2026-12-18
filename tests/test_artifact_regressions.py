@@ -299,7 +299,7 @@ def test_failed_cache_update_keeps_previous_circuit_and_metadata(tmp_path):
     assert circuit.name == meta["source"] == "old"
 
 
-@pytest.mark.parametrize("previous", ["missing", "same-circuit", "different-circuit"])
+@pytest.mark.parametrize("previous", ["missing", "different-circuit"])
 def test_cache_circuit_write_failure_rolls_back_metadata(
     tmp_path, monkeypatch, previous
 ):
@@ -310,7 +310,7 @@ def test_cache_circuit_write_failure_rolls_back_metadata(
     original.x(0)
     if previous != "missing":
         save_compiled(entry, original, {"source": "original"})
-    replacement = original.copy() if previous == "same-circuit" else QuantumCircuit(2)
+    replacement = QuantumCircuit(2)
     original_write = cache.atomic_write_bytes
 
     def fail_qpy_write(path, payload):
@@ -333,6 +333,63 @@ def test_cache_circuit_write_failure_rolls_back_metadata(
             "compiled.qpy",
             "meta.json",
         }
+
+
+@pytest.mark.parametrize("publication_fails", [False, True])
+def test_cache_same_payload_metadata_update_is_atomic(
+    tmp_path, monkeypatch, publication_fails
+):
+    from qbalance import cache
+
+    entry = get_entry("cache-metadata-update", tmp_path)
+    circuit = QuantumCircuit(1, name="cached")
+    circuit.x(0)
+    original = {"source": "original"}
+    replacement = {"source": "replacement"}
+    save_compiled(entry, circuit, original)
+    qpy_path = entry.dir / "compiled.qpy"
+    previous = qpy_path.stat()
+    write = cache.atomic_write_bytes
+    observed = []
+
+    def observe_publication(path, payload):
+        observed.append((path.name, load_compiled(entry)))
+        if publication_fails and path.name == "meta.json":
+            raise OSError(errno.ENOSPC, "cache metadata write failed")
+        write(path, payload)
+
+    monkeypatch.setattr(cache, "atomic_write_bytes", observe_publication)
+    if publication_fails:
+        with pytest.raises(OSError, match="cache metadata write failed"):
+            save_compiled(entry, circuit.copy(), replacement)
+    else:
+        save_compiled(entry, circuit.copy(), replacement)
+
+    assert observed == [("meta.json", (circuit, original))]
+    assert os.path.samestat(previous, qpy_path.stat())
+    assert load_compiled(entry) == (
+        circuit,
+        original if publication_fails else replacement,
+    )
+
+
+def test_cache_replaces_matching_qpy_symlink_with_owned_payload(tmp_path):
+    entry = get_entry("cache-linked-payload", tmp_path)
+    circuit = QuantumCircuit(1, name="cached")
+    circuit.x(0)
+    save_compiled(entry, circuit, {"source": "original"})
+    qpy_path = entry.dir / "compiled.qpy"
+    external = qpy_path.rename(tmp_path / "external.qpy")
+    try:
+        qpy_path.symlink_to(external)
+    except OSError:
+        pytest.skip("file symlinks are unavailable")
+
+    save_compiled(entry, circuit.copy(), {"source": "replacement"})
+    external.unlink()
+
+    assert qpy_path.is_file()
+    assert load_compiled(entry) == (circuit, {"source": "replacement"})
 
 
 @pytest.mark.parametrize("rollback_fails", [False, True])

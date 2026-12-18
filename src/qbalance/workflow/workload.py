@@ -1934,7 +1934,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 
 # Bump when compilation output, cache keys, or artifact transport changes.
-_COMPILE_CACHE_VERSION = 85
+_COMPILE_CACHE_VERSION = 86
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:

@@ -16,6 +16,7 @@ from typing import Any, Dict, Mapping, Sequence
 
 import numpy as np
 
+from qbalance._decimal_values import _decimal_ratio
 from qbalance.errors import QBalanceError
 from qbalance.execution.runner import (
     _complete_readout_counts,
@@ -156,7 +157,7 @@ def _split_terminal_suffix(
     return leading, unitary, terminal
 
 
-def _finite_scale_or_none(scale: Any) -> _FitScale | Decimal | None:
+def _finite_scale_or_none(scale: Any) -> _FitScale | None:
     """Convert an unmasked real scale, excluding Booleans."""
     if (
         isinstance(scale, np.ndarray)
@@ -172,14 +173,18 @@ def _finite_scale_or_none(scale: Any) -> _FitScale | Decimal | None:
         return None
     if isinstance(scale, Integral):
         return int(scale)
-    if isinstance(scale, (Decimal, Fraction)):
+    if isinstance(scale, Decimal):
+        # Keep comparisons and rounding exact for admitted scales without
+        # materializing the denominator of a tiny, already invalid factor.
+        return Fraction(*_decimal_ratio(scale)) if value >= 1 else value
+    if isinstance(scale, Fraction):
         return scale
     if isinstance(scale, np.longdouble):
         return Fraction(*scale.as_integer_ratio())
     return value
 
 
-def _validated_scale(scale: Any) -> _FitScale | Decimal:
+def _validated_scale(scale: Any) -> _FitScale:
     """Validate a finite real scale >= 1 before narrowing its precision."""
     scale_f = _finite_scale_or_none(scale)
     if scale_f is None or scale_f < 1:
@@ -904,7 +909,7 @@ def _parity_weight(weight: Any) -> int | float | Fraction | None:
     # Going through float first keeps the existing representable magnitude
     # range for Decimal and avoids materializing enormous decimal exponents.
     if isinstance(weight, Decimal) and value:
-        return Fraction(weight)
+        return Fraction(*_decimal_ratio(weight))
     return value
 
 
@@ -1075,7 +1080,7 @@ def zne_extrapolate_counts(
             raise ValueError("factors must be finite real numbers")
         if scale < 1:
             raise ValueError("factors must be >= 1.0")
-        scales.append(Fraction(scale) if isinstance(scale, Decimal) else scale)
+        scales.append(scale)
     if degree > 0 and len(set(scales)) < degree + 1:
         raise ValueError("factors must contain at least degree + 1 distinct values")
 

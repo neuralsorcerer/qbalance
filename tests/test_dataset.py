@@ -28,6 +28,8 @@ from qbalance.dataset import (
     _is_safe_artifact_path,
     _normalize_metadata_entry,
     _sanitize_artifact_stem,
+    check_dataset_output_directory,
+    check_dataset_output_file,
     load_data,
     load_dataset,
     save_dataset,
@@ -940,6 +942,27 @@ def test_dataset_split_preserves_precision_at_half_record_boundaries(frac_train)
 
 
 @pytest.mark.parametrize(
+    "digits",
+    [(2, 5) + (0,) * 4500 + (1,), (7, 4) + (9,) * 4501],
+    ids=["above-quarter", "below-three-quarters"],
+)
+def test_dataset_split_preserves_long_pure_decimal_fraction(digits, monkeypatch):
+    from _pydecimal import Decimal as PureDecimal
+
+    import qbalance.dataset as dataset_module
+
+    monkeypatch.setattr(dataset_module, "Decimal", PureDecimal)
+    fraction = PureDecimal((0, digits, -len(digits)))
+    records = [CircuitRecord(str(i), f"{i}.qpy", "qpy") for i in range(2)]
+    dataset = CircuitDataset(Path("."), records)
+
+    train, test = dataset.split(frac_train=fraction)
+
+    assert len(train) == len(test) == 1
+    assert set(train.names() + test.names()) == set(dataset.names())
+
+
+@pytest.mark.parametrize(
     "frac_train",
     [
         pytest.param(Decimal("1.00000000000000000001"), id="decimal-above-one"),
@@ -1020,6 +1043,44 @@ def test_dataset_split_rejects_overflowing_fraction_value():
 
     with pytest.raises(ValueError, match="frac_train"):
         dataset.split(frac_train=10**400)
+
+
+def test_dataset_output_guards_preserve_nested_qasm_include_from_another_split(
+    tmp_path,
+):
+    root = tmp_path / "source"
+    root.mkdir()
+    out = tmp_path / "output"
+    out.mkdir()
+    include = out / "rotation.inc"
+    include.write_text("gate rotation a { x a; }", encoding="ascii")
+    (root / "gates.inc").write_text(
+        'include "../output/rotation.inc"; gate custom a { rotation a; }',
+        encoding="ascii",
+    )
+    (root / "sample.qasm").write_text(
+        'OPENQASM 2.0; include "qelib1.inc"; include "gates.inc"; '
+        "qreg q[1]; custom q[0];",
+        encoding="ascii",
+    )
+    (root / DATASET_INDEX).write_text(
+        json.dumps(
+            {
+                "records": [
+                    {"name": "sample", "artifact": "sample.qasm", "format": "qasm"}
+                ]
+            }
+        ),
+        encoding="ascii",
+    )
+    dataset = load_dataset(root)
+    assert dataset.load_circuits()[0].data[0].operation.name == "custom"
+    view, _ = dataset.split(frac_train=0)
+
+    with pytest.raises(ValueError, match="source dataset"):
+        check_dataset_output_file(view, include)
+    with pytest.raises(ValueError, match="source dataset"):
+        check_dataset_output_directory(view, out)
 
 
 def test_load_circuits_loads_qpy_and_qasm(tmp_path, monkeypatch: pytest.MonkeyPatch):

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -179,9 +180,9 @@ def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]
         from qiskit import qpy
     except Exception as e:  # pragma: no cover
         raise OptionalDependencyError("qiskit is required for cache load") from e
-    # Writers publish metadata first. Read the circuit first so that even a
-    # legacy entry (a plain metrics object without a digest) is consistent
-    # during its first update to the new format.
+    # Writers publish metadata before changed circuit bytes. Read the circuit
+    # first so even a legacy entry without a digest stays consistent during
+    # its first update to the new format.
     try:
         payload = qpy_path.read_bytes()
         stored = _decode_cache_metadata(meta.read_text(encoding="utf-8"))
@@ -241,9 +242,26 @@ def _retain_cache_metadata(source: Path, backup: Path) -> None:
     shutil.copy2(source, backup, follow_symlinks=False)
 
 
-def _publish_compiled(directory: Path, payload: bytes, metadata: bytes) -> None:
+def _publish_compiled(
+    directory: Path, payload: bytes, metadata: bytes, *, digest: str
+) -> None:
     """Publish under the writer lock and retain prior metadata on failure."""
     meta_path = directory / "meta.json"
+    qpy_path = directory / "compiled.qpy"
+    same_payload = False
+    with suppress(OSError):
+        current = qpy_path.lstat()
+        if stat.S_ISREG(current.st_mode) and current.st_size == len(payload):
+            with qpy_path.open("rb") as handle:
+                same_payload = (
+                    hashlib.file_digest(handle, "sha256").hexdigest() == digest
+                )
+    if same_payload:
+        # Readers would accept the new digest immediately. Make the metadata
+        # write the only commit so a later QPY write cannot fail and roll it back.
+        atomic_write_bytes(meta_path, metadata)
+        return
+
     recovery = None
     backup = None
     restore_metadata = False
@@ -266,7 +284,7 @@ def _publish_compiled(directory: Path, payload: bytes, metadata: bytes) -> None:
         try:
             atomic_write_bytes(meta_path, metadata)
             restore_metadata = True
-            atomic_write_bytes(directory / "compiled.qpy", payload)
+            atomic_write_bytes(qpy_path, payload)
         except BaseException as error:
             if not restore_metadata:
                 raise
@@ -294,7 +312,8 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
     Both files are serialized before publication. The metadata records circuit
     schedules and the digest of the circuit bytes, so a reader that observes
     mismatched files during an update treats the entry as a miss. A failed QPY
-    write restores the previous metadata when possible.
+    write restores the previous metadata when possible. When the existing
+    regular QPY file matches, the update commits by replacing metadata atomically.
 
     Args:
         entry: Where to store the circuits.
@@ -326,7 +345,8 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
     buffer = io.BytesIO()
     dump_qpy(qpy, circuit, buffer)
     payload = buffer.getvalue()
-    stored: list[Any] = [stable_hash_bytes(payload), metadata_values]
+    digest = stable_hash_bytes(payload)
+    stored: list[Any] = [digest, metadata_values]
     schedules = [_circuit_schedule(instance) for instance in circuits]
     if any(schedule is not None for schedule in schedules):
         stored.append(schedules)
@@ -336,4 +356,4 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
     # Serialize publication only. QPY and metadata encoding can run concurrently.
     entry.dir.mkdir(parents=True, exist_ok=True)
     with _directory_write_lock(entry.dir):
-        _publish_compiled(entry.dir, payload, metadata.encode("utf-8"))
+        _publish_compiled(entry.dir, payload, metadata.encode("utf-8"), digest=digest)

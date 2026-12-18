@@ -41,6 +41,7 @@ from qiskit.circuit.library import (
     UnitaryGate,
     XGate,
     XXMinusYYGate,
+    XXPlusYYGate,
     YGate,
     ZGate,
     iSwapGate,
@@ -5578,6 +5579,87 @@ def test_preset_schedules_a_reversed_symmetric_gate_using_its_alias_calibration(
     assert metrics["estimated_error"] == pytest.approx(0.173)
     assert Operator.from_circuit(without_final_measurements(compiled)).data == (
         pytest.approx(Operator(without_final_measurements(circuit)).data, abs=1e-14)
+    )
+
+
+@pytest.mark.parametrize("name", ["xx_plus_yy", "native_xy"])
+@pytest.mark.parametrize(
+    "registration", ["fixed", "flexible", "wrong-phase", "both-directions", "global"]
+)
+def test_reversed_xx_plus_yy_uses_only_a_supported_phase(name, registration):
+    theta, beta = 0.71, 0.43
+    registered = (
+        XXPlusYYGate(Parameter("theta"), Parameter("beta"))
+        if registration == "flexible"
+        else XXPlusYYGate(theta, beta if registration == "wrong-phase" else -beta)
+    )
+    target = Target(num_qubits=2, dt=1e-9)
+    qargs = {
+        "both-directions": ((0, 1), (1, 0)),
+        "global": (None,),
+    }.get(registration, ((0, 1),))
+    scheduled = registration != "global"
+    pulse_properties = InstructionProperties(
+        duration=53e-9 if scheduled else None, error=0.17
+    )
+    target.add_instruction(
+        registered, dict.fromkeys(qargs, pulse_properties), name=name
+    )
+    measurement = InstructionProperties(duration=16e-9, error=0)
+    target.add_instruction(Measure(), {(0,): measurement, (1,): measurement})
+    circuit = QuantumCircuit(2, 2, global_phase=0.37)
+    circuit.append(XXPlusYYGate(theta, beta, label="spin pulse"), [1, 0])
+    circuit.measure(range(2), range(2))
+    backend = (
+        _AlapScheduledBackend(target) if scheduled else SimpleNamespace(target=target)
+    )
+    spec = StrategySpec(optimization_level=0, layout_method="trivial")
+    if registration == "wrong-phase":
+        with pytest.raises(TranspilerError, match="xx_plus_yy"):
+            pipeline.compile_one(circuit, backend, spec)
+        return
+
+    compiled, metrics = pipeline.compile_one(circuit, backend, spec)
+
+    pulse, *measurements = compiled.data
+    assert pulse.operation.name == name
+    assert pulse.operation.label == "spin pulse"
+    assert pulse.operation.params == [theta, -beta]
+    assert pulse.qubits == tuple(compiled.qubits)
+    assert [entry.operation.name for entry in measurements] == ["measure", "measure"]
+    if scheduled:
+        assert compiled.op_start_times == [0, 53, 53]
+        assert compiled._duration == 69
+    assert metrics["estimated_error"] == pytest.approx(0.17)
+    assert Operator.from_circuit(without_final_measurements(compiled)).data == (
+        pytest.approx(Operator(without_final_measurements(circuit)).data, abs=1e-14)
+    )
+
+
+def test_recompile_reverses_the_phase_of_a_retained_xx_plus_yy_alias():
+    target = Target(num_qubits=2)
+    name = "native_xy"
+    target.add_instruction(
+        XXPlusYYGate(Parameter("theta"), Parameter("beta")), {(0, 1): None}, name=name
+    )
+    backend = SimpleNamespace(target=target)
+    spec = StrategySpec(optimization_level=0, layout_method="trivial")
+    theta, beta = 0.71, 0.43
+    forward = QuantumCircuit(2)
+    forward.append(XXPlusYYGate(theta, beta, label="retained pulse"), [0, 1])
+    compiled, _ = pipeline.compile_one(forward, backend, spec)
+    reverse = QuantumCircuit(2, global_phase=0.19)
+    reverse.append(compiled.data[0].operation, [1, 0])
+
+    recompiled, _ = pipeline.compile_one(reverse, backend, spec)
+
+    (pulse,) = recompiled.data
+    assert pulse.operation.name == name
+    assert pulse.operation.params == [theta, -beta]
+    assert pulse.operation.label == "retained pulse"
+    assert pulse.qubits == tuple(recompiled.qubits)
+    assert Operator.from_circuit(recompiled).data == pytest.approx(
+        Operator(reverse).data, abs=1e-14
     )
 
 

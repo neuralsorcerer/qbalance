@@ -158,6 +158,28 @@ def test_nonzero_numeric_text_cannot_silently_become_zero(tiny):
     assert cdf.tolist() == [0.0, 1.0]
 
 
+def test_distances_keep_long_decimal_coefficients_on_the_pure_backend(monkeypatch):
+    from _pydecimal import Decimal
+
+    from qbalance import _decimal_values
+
+    monkeypatch.setattr(distribution, "Decimal", Decimal)
+    monkeypatch.setattr(_decimal_values, "Decimal", Decimal)
+    scale = 10**4501
+    above_one = Decimal((0, (1,) + (0,) * 4500 + (1,), -4501))
+
+    support, cdf = distribution.weighted_cdf([1, above_one])
+    assert support.tolist() == [1, Fraction(scale + 1, scale)]
+    assert cdf.tolist() == [0.5, 1.0]
+    assert ks_1d([above_one], [1]) == 1.0
+
+    _, cdf = distribution.weighted_cdf([0, 1], [above_one, 2])
+    assert cdf.tolist() == [float(Fraction(scale + 1, 3 * scale + 1)), 1.0]
+
+    _, cdf = distribution.weighted_cdf([0, 1], ["0e" + "0" * 4500, "1"])
+    assert cdf.tolist() == [0.0, 1.0]
+
+
 def test_nonzero_numpy_string_dtype_values_cannot_silently_become_zero():
     string_dtype = getattr(getattr(np, "dtypes", None), "StringDType", None)
     if string_dtype is None:

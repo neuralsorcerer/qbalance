@@ -1447,6 +1447,26 @@ def test_parity_preserves_a_difference_in_precise_weights(weights, expected):
     assert zne.parity_expectation_value(weights) == expected
 
 
+def test_parity_and_zne_keep_long_decimal_coefficients_on_the_pure_backend(monkeypatch):
+    from _pydecimal import Decimal as PythonDecimal
+
+    monkeypatch.setattr(zne, "Decimal", PythonDecimal)
+    scale = 10**4501
+    above_one = PythonDecimal((0, (1,) + (0,) * 4500 + (1,), -4501))
+    below_one = PythonDecimal((0, (9,) * 4501, -4501))
+
+    expected = float(Fraction(1 - scale, 1 + 3 * scale))
+    assert zne.parity_expectation_value({"0": above_one, "1": 2}) == expected
+    assert zne.realized_fold_factor(above_one) == 3
+    with pytest.raises(ValueError, match=">= 1"):
+        zne.realized_fold_factor(below_one)
+
+    # The odd frequency is 1/2 at scale 1 and rises by 1/(2 * scale) at
+    # scale 1 + 1/scale. The line's intercept is exactly zero.
+    counts = [{"0": 1, "1": 1}, {"0": scale - 1, "1": scale + 1}]
+    assert zne.zne_extrapolate_counts([1, above_one], counts) == {"0": 1.0, "1": 0.0}
+
+
 @pytest.mark.parametrize("boxed", [False, True])
 def test_parity_preserves_numpy_longdouble_weights(boxed):
     import numpy as np

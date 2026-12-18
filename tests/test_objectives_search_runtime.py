@@ -11,6 +11,7 @@ from itertools import permutations
 import numpy as np
 import pytest
 
+from qbalance import _decimal_values, objectives
 from qbalance.benchmarking.matrix import run_matrix
 from qbalance.metrics.circuit_metrics import extract_circuit_metrics
 from qbalance.mitigation import runtime_options
@@ -179,6 +180,28 @@ def test_load_saved_objective_ignores_unrelated_metadata(tmp_path):
         encoding="utf-8",
     )
     assert load_objective(path).weights == {"depth": 1.0}
+
+
+def test_replay_high_precision_objective_on_pure_python_decimal(tmp_path, monkeypatch):
+    from _pydecimal import Decimal
+
+    monkeypatch.setattr(_decimal_values, "Decimal", Decimal)
+    monkeypatch.setattr(objectives, "Decimal", Decimal)
+    path = tmp_path / "results.json"
+    fraction = "0" * 4500
+    path.write_text(
+        '{"objective":{"depth":2.'
+        + fraction
+        + '},"selections":{"circuit":{"metrics":{"depth":1.0005'
+        + fraction
+        + "1}}}}",
+        encoding="utf-8",
+    )
+    assert load_objective(path).weights == {"depth": 2.0}
+
+    path.write_text(f'{{"depth":0.{fraction}1}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="too small to represent"):
+        load_objective(path)
 
 
 def test_load_objective_rejects_malformed_files(tmp_path):

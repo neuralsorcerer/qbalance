@@ -17,6 +17,7 @@ from typing import Any, Collection, Iterator, Mapping, Tuple
 
 import numpy as np
 
+from qbalance._decimal_values import _parse_finite_decimal
 from qbalance.utils import _has_numpy_mask, finite_float_or_none
 
 
@@ -187,11 +188,11 @@ def load_objective(path: Path | str) -> Objective:
     try:
         payload = json.loads(
             source.read_bytes(),
-            parse_float=Decimal,
+            parse_float=_parse_finite_decimal,
             parse_constant=lambda constant: _raise_invalid_json_constant(constant),
             object_pairs_hook=read_object,
         )
-    except (json.JSONDecodeError, UnicodeDecodeError, InvalidOperation) as exc:
+    except (ValueError, InvalidOperation) as exc:
         raise ValueError(f"Invalid objective JSON in {source}: {exc}") from exc
     except OSError as exc:
         raise ValueError(f"Could not read objective JSON from {source}: {exc}") from exc
@@ -241,10 +242,14 @@ def _normalize_objective_weights(weights: Mapping[str, Any]) -> dict[str, float]
         if value_f == 0.0:
             message = f"Objective weight for {key!r} is too small to represent"
             try:
-                nonzero = Decimal(str(value)) != 0
-            except InvalidOperation as exc:
+                exact = (
+                    value
+                    if isinstance(value, Decimal)
+                    else _parse_finite_decimal(str(value))
+                )
+            except (ValueError, InvalidOperation) as exc:
                 raise ValueError(message) from exc
-            if nonzero:
+            if not exact.is_zero():
                 raise ValueError(message)
         normalized[key] = value_f
 

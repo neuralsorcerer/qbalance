@@ -26,7 +26,11 @@ from qiskit.transpiler import PassManager
 from qiskit.transpiler.passes import UnrollForLoops
 
 from qbalance._qpy import _uses_rust_qpy, dump_qpy, load_qpy
-from qbalance._qpy_loop_parameters import encode_loop_parameter, restore_loop_parameter
+from qbalance._qpy_loop_parameters import (
+    encode_loop_parameter,
+    parameter_vector,
+    restore_loop_parameter,
+)
 from qbalance.cache import fingerprint_circuit
 from qbalance.dataset import save_dataset
 
@@ -68,6 +72,90 @@ def test_qpy_preserves_used_and_unused_vector_loop_parameters(use_index):
     assert set(loaded.parameters) == set(circuit.parameters)
     assert list(body.parameters) == ([index] if use_index else [])
     assert circuit.data[0].operation.params[1] == index
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_qpy_preserves_distinct_vector_sizes_for_a_loop_binder(retained):
+    short = ParameterVector("index", 4)
+    long = parameter_vector("index", 4, short[0].uuid)
+    element = 3 if retained else 0
+    index = short[element]
+    short.resize(1 if retained else 2)
+
+    def program(argument):
+        body = QuantumCircuit(1, name="body")
+        body.rx(index, 0)
+        body.ry(2 * argument, 0)
+        circuit = QuantumCircuit(1, name="program")
+        circuit.rz(long[element], 0)
+        circuit.append(ForLoopOp(range(2, 4), index, body), [0])
+        return circuit
+
+    source = program(long[element])
+    restored = _round_trip(source)
+    body = _assert_loop(restored.data[1].operation, index, None)
+    first = body.data[0].operation.params[0]
+    (second,) = body.data[1].operation.params[0].parameters
+    assert first == second == index
+    assert len(first.vector) == len(short)
+    assert len(second.vector) == len(long)
+    assert len(restored.data[0].operation.params[0].vector) == len(long)
+    assert tuple(restored.parameters) == (index,)
+    bound_body = body.assign_parameters({index: 0.25})
+    assert [entry.operation.params[0] for entry in bound_body.data] == [0.25, 0.5]
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(program(index)) != fingerprint_circuit(source)
+
+
+@pytest.mark.parametrize(
+    ("shadow", "retained"), [(False, False), (False, True), (True, True)]
+)
+def test_qpy_preserves_shadowed_and_inherited_vector_binder_sizes(shadow, retained):
+    short_vector = ParameterVector("index", 4)
+    long_vector = parameter_vector("index", 4, short_vector[0].uuid)
+    element = 3 if retained else 0
+    short, long = short_vector[element], long_vector[element]
+    short_vector.resize(1 if retained else 2)
+    inner_index = long if shadow else ParameterVector("inner", 2)[0]
+    inner = QuantumCircuit(1, name="inner_body-123")
+    inner.rx(short if shadow else long, 0)
+    inner.ry(inner_index, 0)
+    outer = QuantumCircuit(1, name="outer_body")
+    outer.rx(long, 0)
+    outer.append(ForLoopOp(range(5, 7), inner_index, inner), [0])
+    source = QuantumCircuit(1, name="nested_loops")
+    source.rz(long, 0)
+    source.append(ForLoopOp(range(2, 4), short, outer), [0])
+
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    stream.seek(0)
+    (restored,) = load_qpy(qpy, stream)
+    loaded_outer = _assert_loop(restored.data[1].operation, short, None)
+    loaded_inner = _assert_loop(loaded_outer.data[1].operation, inner_index, None)
+    assert len(loaded_outer.data[0].operation.params[0].vector) == 4
+    assert [len(entry.operation.params[0].vector) for entry in loaded_inner.data] == (
+        [1, 4] if shadow else [4, 2]
+    )
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    if not _uses_rust_qpy(qpy):
+        assert loaded_inner.name == "inner_body-123"
+        return
+
+    stream.seek(0)
+    (plain,) = qpy.load(stream)
+    expected = [0.125]
+    for outer_value in (2, 3):
+        expected.append(outer_value)
+        for inner_value in (5, 6):
+            expected.extend((inner_value if shadow else outer_value, inner_value))
+    for circuit in (source, restored, plain):
+        (free,) = circuit.parameters
+        assert free == short
+        bound = circuit.assign_parameters({free: 0.125})
+        unrolled = PassManager(UnrollForLoops()).run(bound)
+        assert not unrolled.parameters
+        assert [entry.operation.params[0] for entry in unrolled.data] == expected
 
 
 @pytest.mark.parametrize("exponent", [0.5, (1 << 53) + 1])

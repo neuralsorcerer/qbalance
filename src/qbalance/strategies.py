@@ -23,6 +23,7 @@ from pydantic import (
     model_validator,
 )
 
+from qbalance._decimal_values import _parse_finite_decimal
 from qbalance.utils import (
     QISKIT_MAX_SEED,
     _has_numpy_mask,
@@ -151,6 +152,10 @@ class StrategySpec(BaseModel):
             if scalar.denominator != 1:
                 raise ValueError(f"{info.field_name} must be an integer")
             return int(scalar.numerator)
+        if isinstance(scalar, Decimal):
+            if not scalar.is_finite() or scalar != scalar.to_integral_value():
+                raise ValueError(f"{info.field_name} must be an integer")
+            return int(scalar)
         if isinstance(scalar, np.floating):
             if not np.isfinite(scalar) or np.trunc(scalar) != scalar:
                 raise ValueError(f"{info.field_name} must be an integer")
@@ -288,7 +293,7 @@ def load_strategy_specs(path: Path | str) -> list[StrategySpec]:
 def _read_strategy_number(token: str) -> Decimal | float:
     """Keep decimal numbers exact within the supported floating-point range."""
     narrowed = float(token)
-    return Decimal(token) if isfinite(narrowed) else narrowed
+    return _parse_finite_decimal(token) if isfinite(narrowed) else narrowed
 
 
 def _load_strategy_specs(

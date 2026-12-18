@@ -473,12 +473,10 @@ def _generate_pm(
                         ),
                     )
                 )
-        from qbalance.transpile._target_symmetric import (
-            native_symmetric_orientation_pass,
-        )
+        from qbalance.transpile._target_symmetric import native_gate_orientation_pass
 
         if (
-            orientation := native_symmetric_orientation_pass(target, registrations)
+            orientation := native_gate_orientation_pass(target, registrations)
         ) is not None:
             before_translation = PassManager(orientation)
             if preset.pre_translation is not None:

@@ -19,6 +19,11 @@ from typing import Any, Dict, Iterator, List, Mapping, cast
 
 import numpy as np
 
+from qbalance._decimal_values import (
+    _decimal_integer,
+    _decimal_ratio,
+    _parse_finite_decimal,
+)
 from qbalance.strategies import StrategySpec
 from qbalance.utils import (
     _directory_write_lock,
@@ -29,30 +34,6 @@ from qbalance.utils import (
     finite_float_or_none,
     load_json,
 )
-
-
-def _decimal_integer(text: str) -> int:
-    """Read a signed decimal integer in chunks below the string digit limit."""
-    digits = text[1:] if text.startswith(("+", "-")) else text
-    value = 0
-    for start in range(0, len(digits), 18):
-        chunk = digits[start : start + 18]
-        value = value * 10 ** len(chunk) + int(chunk)
-    return -value if text.startswith("-") else value
-
-
-def _parse_finite_decimal(text: str) -> Decimal:
-    """Preserve a validated finite decimal on both Decimal implementations."""
-    try:
-        return Decimal(text)
-    except ValueError:
-        # The pure Python parser converts the coefficient to an integer.
-        # The tuple constructor accepts the same digits without that step.
-        mantissa, _, exponent = text.strip().lower().replace("_", "").partition("e")
-        sign = int(mantissa.startswith("-"))
-        whole, _, fraction = mantissa.lstrip("+-").partition(".")
-        digits = tuple(map(int, whole + fraction))
-        return Decimal((sign, digits, _decimal_integer(exponent) - len(fraction)))
 
 
 def _read_matrix_decimal(token: str) -> Decimal | float:
@@ -398,23 +379,6 @@ def aggregate(rows: List[Dict[str, Any]]) -> Dict[str, float]:
         The four means, keyed by metric name.
     """
     return _display_means(_metric_means(rows))
-
-
-def _decimal_ratio(value: Decimal) -> tuple[int, int]:
-    """Convert a finite decimal without depending on the integer string limit."""
-    try:
-        return value.as_integer_ratio()
-    except ValueError:
-        # Python's Decimal implementation converts its entire coefficient
-        # from text at once. Build that same integer in bounded chunks.
-        sign, digits, exponent = value.as_tuple()
-        assert isinstance(exponent, int)
-        numerator = _decimal_integer("".join(map(str, digits)))
-        if sign:
-            numerator = -numerator
-        if exponent >= 0:
-            return numerator * 10**exponent, 1
-        return Fraction(numerator, 10**-exponent).as_integer_ratio()
 
 
 def _metric_ratio(raw: Any) -> tuple[int, int] | None:

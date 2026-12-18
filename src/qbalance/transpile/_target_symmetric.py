@@ -17,13 +17,18 @@ from qiskit.circuit.library import (
     RZZGate,
     SwapGate,
     XXMinusYYGate,
+    XXPlusYYGate,
     iSwapGate,
 )
 from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.dagcircuit import DAGCircuit
 from qiskit.transpiler import Target, TransformationPass
 
-from qbalance.transpile._target_operations import target_alias_name_is_safe
+from qbalance.transpile._target_operations import (
+    make_target_alias_gate,
+    target_alias_name_is_safe,
+    target_alias_source,
+)
 from qbalance.transpile.noise_aware_layout import _gate_registration_supported
 from qbalance.utils import _replace_control_flow_blocks
 
@@ -40,6 +45,7 @@ _SYMMETRIC_GATES = {
     # Exchanging operands leaves the |00> and |11> states unchanged.
     "xx_minus_yy": XXMinusYYGate,
 }
+_REVERSIBLE_GATES = {**_SYMMETRIC_GATES, "xx_plus_yy": XXPlusYYGate}
 
 
 def is_symmetric_target_registration(name: str, operation: Any) -> bool:
@@ -53,8 +59,8 @@ def is_symmetric_target_registration(name: str, operation: Any) -> bool:
     )
 
 
-class _OrientNativeSymmetricGates(TransformationPass):
-    """Put symmetric native two-qubit gates in their registered order."""
+class _OrientNativeGates(TransformationPass):
+    """Put reversible native two-qubit gates in their registered order."""
 
     def __init__(self, target: Target, aliases: dict[str, list[str]]):
         super().__init__()
@@ -64,6 +70,28 @@ class _OrientNativeSymmetricGates(TransformationPass):
             alias for registrations in aliases.values() for alias in registrations
         )
 
+    def _gate_for_reversed_operands(self, operation: Any) -> Any:
+        name = operation.name
+        if name == "xx_plus_yy":
+            source = operation
+        elif name in self._aliases.get("xx_plus_yy", ()):
+            source = target_alias_source(
+                operation, name, self._target.operation_from_name(name)
+            )
+        else:
+            return operation
+        if (
+            not isinstance(source, XXPlusYYGate)
+            or source.base_class is not XXPlusYYGate
+        ):
+            return operation
+        # Exchanging |01> and |10> exchanges the two opposite phase factors.
+        theta, beta = source.params
+        reversed_gate = XXPlusYYGate(theta, -beta, label=operation.label)
+        if source is not operation:
+            return make_target_alias_gate(name, reversed_gate)
+        return reversed_gate
+
     def _orient(self, dag: DAGCircuit, physical: tuple[int, ...]) -> bool:
         changed = False
         for node in dag.named_nodes(*self._names):
@@ -71,7 +99,7 @@ class _OrientNativeSymmetricGates(TransformationPass):
             name = operation.name
             if name in self._aliases and (
                 not node.is_standard_gate()
-                or operation.base_class is not _SYMMETRIC_GATES[name]
+                or operation.base_class is not _REVERSIBLE_GATES[name]
                 or getattr(operation, "ctrl_state", 1) != 1
             ):
                 continue
@@ -79,11 +107,12 @@ class _OrientNativeSymmetricGates(TransformationPass):
             if _gate_registration_supported(self._target, name, operation, qubits):
                 continue
             reverse = qubits[::-1]
+            reversed_gate = self._gate_for_reversed_operands(operation)
             native_reverse = _gate_registration_supported(
-                self._target, name, operation, reverse
+                self._target, name, reversed_gate, reverse
             )
             # A retained alias must stay on its own registration. The support
-            # check verifies its complete definition against the symmetric gate.
+            # check verifies its complete definition against the registered gate.
             names = self._aliases.get(name, ())
             # Keep the existing native SWAP preference for routed circuits.
             # For other gates, retain an already supported forward alias.
@@ -93,15 +122,16 @@ class _OrientNativeSymmetricGates(TransformationPass):
             ):
                 continue
             if not native_reverse and not any(
-                _gate_registration_supported(self._target, alias, operation, reverse)
+                _gate_registration_supported(
+                    self._target, alias, reversed_gate, reverse
+                )
                 for alias in names
             ):
                 continue
 
-            # Reorder the same operation to retain its label and phase.
             replacement = DAGCircuit()
             replacement.add_qubits(node.qargs)
-            replacement.apply_operation_back(operation, node.qargs[::-1])
+            replacement.apply_operation_back(reversed_gate, node.qargs[::-1])
             dag.substitute_node_with_dag(node, replacement)
             changed = True
 
@@ -137,23 +167,28 @@ class _OrientNativeSymmetricGates(TransformationPass):
         return dag
 
 
-def native_symmetric_orientation_pass(
+def native_gate_orientation_pass(
     target: Any, names: Mapping[str, list[str]]
-) -> _OrientNativeSymmetricGates | None:
-    """Build a placed pass for one-direction registrations of symmetric gates."""
+) -> _OrientNativeGates | None:
+    """Build a placed pass for one-direction registrations of reversible gates."""
     if not isinstance(target, Target):
         return None
     aliases = {}
-    for intrinsic in _SYMMETRIC_GATES:
+    for intrinsic in _REVERSIBLE_GATES:
         registrations = {}
         for name in names.get(intrinsic, ()):
             operation = target.operation_from_name(name)
-            if is_symmetric_target_registration(name, operation):
+            if is_symmetric_target_registration(name, operation) or (
+                intrinsic == "xx_plus_yy"
+                and getattr(operation, "base_class", None) is XXPlusYYGate
+                and target_alias_name_is_safe(name, operation)
+            ):
                 registrations[name] = target[name]
-        if any(
+        # A fixed XX+YY phase can force reversal even on a bidirectional edge.
+        if (intrinsic == "xx_plus_yy" and registrations) or any(
             None not in instructions
             and any(qubits[::-1] not in instructions for qubits in instructions)
             for instructions in registrations.values()
         ):
             aliases[intrinsic] = [name for name in registrations if name != intrinsic]
-    return _OrientNativeSymmetricGates(target, aliases) if aliases else None
+    return _OrientNativeGates(target, aliases) if aliases else None

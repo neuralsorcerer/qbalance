@@ -20,6 +20,7 @@ from fractions import Fraction
 import numpy as np
 import pytest
 
+from qbalance import _decimal_values
 from qbalance.reports import common as report_common
 from qbalance.reports import html as report_html
 from qbalance.reports import markdown as report_md
@@ -373,6 +374,7 @@ def test_reports_round_high_precision_decimal_without_stringifying_ratio(
     if pure_decimal:
         from _pydecimal import Decimal
 
+        monkeypatch.setattr(_decimal_values, "Decimal", Decimal)
         monkeypatch.setattr(report_common, "Decimal", Decimal)
     matrix = tmp_path / "matrix.json"
     depth = "1.0005" + "0" * 4500 + "1"
@@ -395,6 +397,7 @@ def test_reports_keep_long_integer_text_counts(
     if pure_decimal:
         from _pydecimal import Decimal
 
+        monkeypatch.setattr(_decimal_values, "Decimal", Decimal)
         monkeypatch.setattr(report_common, "Decimal", Decimal)
     rows = [
         {

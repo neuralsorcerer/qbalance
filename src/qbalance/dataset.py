@@ -23,6 +23,7 @@ from typing import (
     Any,
     Dict,
     Iterable,
+    Iterator,
     List,
     Optional,
     Sequence,
@@ -34,6 +35,7 @@ from unicodedata import normalize
 
 import numpy as np
 
+from qbalance._decimal_values import _decimal_ratio
 from qbalance._qpy import dump_qpy, load_qpy
 from qbalance.errors import OptionalDependencyError
 from qbalance.logging import get_logger
@@ -60,12 +62,24 @@ _QASM_INCLUDE = re.compile(
 )
 
 
+def _qasm_include_names(payload: bytes) -> Iterator[bytes]:
+    """Yield file-backed QASM includes, omitting Qiskit's built-in library."""
+    for match in _QASM_INCLUDE.finditer(payload):
+        name = match[1]
+        if name is not None and name != b"qelib1.inc":
+            yield name
+
+
 def _has_custom_qasm_includes(payload: bytes) -> bool:
     """Find include statements that depend on files outside the QASM program."""
-    return any(
-        match[1] not in (None, b"qelib1.inc")
-        for match in _QASM_INCLUDE.finditer(payload)
-    )
+    return next(_qasm_include_names(payload), None) is not None
+
+
+def _qasm_include_path(path: Path) -> tuple[Path, ...]:
+    from qiskit import qasm2
+
+    # Qiskit expands a leading tilde in include paths. Keep this parent literal.
+    return (*qasm2.LEGACY_INCLUDE_PATH, path.absolute().parent)
 
 
 def _load_qasm_snapshot(payload: bytes, path: Path) -> Any:
@@ -73,8 +87,7 @@ def _load_qasm_snapshot(payload: bytes, path: Path) -> Any:
     from qiskit import qasm2
 
     options = {
-        # Qiskit expands a leading tilde in include paths. Keep this parent literal.
-        "include_path": (*qasm2.LEGACY_INCLUDE_PATH, path.absolute().parent),
+        "include_path": _qasm_include_path(path),
         "custom_instructions": qasm2.LEGACY_CUSTOM_INSTRUCTIONS,
         "custom_classical": qasm2.LEGACY_CUSTOM_CLASSICAL,
     }
@@ -378,10 +391,11 @@ class CircuitDataset:
         """
         frac = _split_fraction(frac_train)
         n_records = len(self.records)
+        zero, one = (Decimal(0), Decimal(1)) if isinstance(frac, Decimal) else (0, 1)
         # Fast paths avoid allocation and RNG work for deterministic outputs.
-        if n_records == 0 or frac == 0:
+        if n_records == 0 or frac == zero:
             return self._view([]), self._view(list(self.records))
-        if frac == 1:
+        if frac == one:
             return self._view(list(self.records)), self._view([])
 
         rng = np.random.default_rng(seed)
@@ -393,7 +407,7 @@ class CircuitDataset:
             cut = (
                 0
                 if frac.adjusted() < -len(str(2 * n_records))
-                else round(Fraction(frac) * n_records)
+                else round(Fraction(*_decimal_ratio(frac)) * n_records)
             )
         else:
             cut = round(frac * n_records)
@@ -442,7 +456,9 @@ def _split_fraction(value: SupportsFloat) -> float | Decimal | Fraction:
         raise ValueError(invalid) from exc
     if not finite:
         raise ValueError(invalid)
-    if fraction < 0 or fraction > 1:
+    # Pure Python Decimal comparisons to integers convert the coefficient.
+    zero, one = (Decimal(0), Decimal(1)) if isinstance(fraction, Decimal) else (0, 1)
+    if fraction < zero or fraction > one:
         raise ValueError("frac_train must be in the inclusive range [0, 1].")
     return fraction
 
@@ -896,14 +912,39 @@ def _load_dataset(
     return dataset
 
 
+def _qasm_dependencies(path: Path) -> Iterator[Path]:
+    """Follow Qiskit's include search order for the program and its includes."""
+    pending = [path.absolute()]
+    seen = set(pending)
+    include_path = None
+    while pending:
+        current = pending.pop()
+        try:
+            if not current.is_file():
+                continue
+            payload = current.read_bytes()
+        except OSError:
+            continue
+        for name in _qasm_include_names(payload):
+            if include_path is None:
+                # Nested includes still use the initial program's search path.
+                include_path = _qasm_include_path(path)
+            for directory in include_path:
+                candidate = directory.expanduser() / os.fsdecode(name)
+                if candidate.is_file():
+                    if candidate not in seen:
+                        seen.add(candidate)
+                        pending.append(candidate)
+                        yield candidate
+                    break
+
+
 def _dataset_files(dataset: CircuitDataset) -> Iterable[Path]:
-    """Yield the index and artifact paths, including records in other splits."""
+    """Yield the index, artifact paths and QASM includes across all splits."""
     root = dataset.root
     index = root / DATASET_INDEX
     yield index
-    artifacts = {record.artifact for record in dataset.records}
-    for name in artifacts:
-        yield root / name
+    artifacts = {record.artifact: record.format for record in dataset.records}
 
     # A split retains the same root as its sibling. An export must also
     # preserve the records omitted from this view. Manually assembled datasets
@@ -911,7 +952,7 @@ def _dataset_files(dataset: CircuitDataset) -> Iterable[Path]:
     try:
         payload = load_json(index)
     except (OSError, ValueError):
-        return
+        payload = None
     records = payload.get("records") if isinstance(payload, dict) else None
     if isinstance(records, list):
         for row in records:
@@ -921,7 +962,13 @@ def _dataset_files(dataset: CircuitDataset) -> Iterable[Path]:
                 and _is_safe_artifact_path(artifact)
                 and artifact not in artifacts
             ):
-                yield root / artifact
+                artifacts[artifact] = row.get("format")
+
+    for artifact, fmt in artifacts.items():
+        source = root / artifact
+        yield source
+        if fmt == "qasm":
+            yield from _qasm_dependencies(source)
 
 
 def check_dataset_output_file(dataset: CircuitDataset, path: Path) -> None:

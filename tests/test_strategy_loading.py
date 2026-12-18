@@ -11,6 +11,7 @@ import math
 
 import pytest
 
+from qbalance import _decimal_values, strategies
 from qbalance.strategies import StrategySpec, coerce_strategy_specs, load_strategy_specs
 
 
@@ -78,6 +79,30 @@ def test_load_strategy_specs_preserves_integer_option_precision(tmp_path, token)
     (spec,) = load_strategy_specs(path)
 
     assert spec.seed_transpiler == 9007199254740993
+
+
+def test_replay_high_precision_matrix_on_pure_python_decimal(tmp_path, monkeypatch):
+    from _pydecimal import Decimal
+
+    monkeypatch.setattr(_decimal_values, "Decimal", Decimal)
+    monkeypatch.setattr(strategies, "Decimal", Decimal)
+    path = tmp_path / "matrix.json"
+    fraction = "0" * 4500
+    path.write_text(
+        '{"results":[{"strategy":{"seed_transpiler":9007199254740993.'
+        + fraction
+        + '},"metrics":{"depth":1.0005'
+        + fraction
+        + "1}}]}",
+        encoding="utf-8",
+    )
+
+    (spec,) = load_strategy_specs(path)
+    assert spec.seed_transpiler == 9007199254740993
+
+    path.write_text(f'{{"seed_transpiler":1.{fraction}1}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="seed_transpiler must be an integer"):
+        load_strategy_specs(path)
 
 
 def test_load_strategy_specs_rejects_a_decimal_that_changes_the_zne_fold(tmp_path):

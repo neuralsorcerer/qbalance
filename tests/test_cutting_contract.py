@@ -547,6 +547,45 @@ def test_cut_sampler_validates_classical_writes_to_the_qpd_register(
         run_cutting_experiment(experiment, compiled, backend, shots=8, seed=1)
 
 
+@pytest.mark.parametrize(
+    ("clear_flag", "measure", "expected"),
+    [(False, False, None), (True, False, 1.0), (False, True, -1.0)],
+)
+def test_cut_sampler_requires_readout_for_a_nonzero_classical_qpd_flag(
+    clear_flag, measure, expected
+):
+    pytest.importorskip("qiskit_addon_cutting")
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister
+    from qiskit.quantum_info import PauliList
+    from qiskit_addon_cutting.qpd import WeightType
+
+    circuit = QuantumCircuit(1)
+    observable = ClassicalRegister(1, "observable_measurements")
+    qpd = ClassicalRegister(1, "qpd_measurements")
+    circuit.add_register(observable, qpd)
+    circuit.store(qpd[0], True)
+    if clear_flag:
+        circuit.store(qpd[0], False)
+    if measure:
+        # Aer now supplies memory. The identity observable ignores this bit.
+        circuit.measure(0, observable[0])
+    partitions = {0: [circuit]}
+    experiment = CuttingExperiment(
+        partitions, [(1.0, WeightType.EXACT)], {0: PauliList(["I"])}, [0]
+    )
+    backend = aer.AerSimulator(max_parallel_threads=1)
+
+    if expected is None:
+        with pytest.raises(ValueError, match="potentially nonzero classical QPD flag"):
+            run_cutting_experiment(experiment, partitions, backend, shots=4, seed=0)
+    else:
+        assert (
+            run_cutting_experiment(experiment, partitions, backend, shots=4, seed=0)
+            == expected
+        )
+
+
 @pytest.mark.parametrize("options_style", ["explicit", "ignores_memory", "mapping"])
 def test_cut_sampler_reconstructs_joint_counts_without_shot_memory(options_style):
     pytest.importorskip("qiskit_addon_cutting")
@@ -1816,13 +1855,17 @@ def test_cut_shot_total_uses_executed_subexperiment_count(metadata):
     assert result["cut_parity_expval"] == pytest.approx(1.0)
 
 
-def test_cut_ignores_store_to_an_unmeasured_bit():
+@pytest.mark.parametrize("store_name", ["store", "hardware_store"])
+def test_cut_ignores_store_to_an_unmeasured_bit(store_name):
     pytest.importorskip("qiskit_addon_cutting")
     circuit = QuantumCircuit(2, 2)
     circuit.x(0)
     circuit.x(1)
     circuit.measure(0, 0)
     circuit.store(circuit.clbits[1], True)
+    entry = circuit.data[-1]
+    entry.operation.name = store_name
+    circuit.data[-1] = entry
 
     experiment = prepare_cutting_experiment(circuit, 1)
 
@@ -1830,6 +1873,7 @@ def test_cut_ignores_store_to_an_unmeasured_bit():
     assert run_cutting_experiment(
         experiment, experiment.subexperiments, BasicSimulator(), shots=4, seed=5
     ) == pytest.approx(-1.0)
+    assert circuit.data[-1].operation.name == store_name
 
 
 @pytest.mark.parametrize(
@@ -1883,12 +1927,16 @@ def test_cut_ignores_a_classical_write_in_an_inactive_block(branch):
     ) == pytest.approx(-1.0)
 
 
-def test_cut_rejects_store_overwriting_a_measurement():
+@pytest.mark.parametrize("store_name", ["store", "hardware_store"])
+def test_cut_rejects_store_overwriting_a_measurement(store_name):
     pytest.importorskip("qiskit_addon_cutting")
     circuit = QuantumCircuit(2, 2)
     circuit.x(0)
     circuit.measure(0, 0)
-    circuit.store(circuit.clbits[0], True)
+    circuit.store(circuit.clbits[0], False)
+    entry = circuit.data[-1]
+    entry.operation.name = store_name
+    circuit.data[-1] = entry
 
     with pytest.raises(ValueError, match="only terminal measurements"):
         prepare_cutting_experiment(circuit, 1)

@@ -341,7 +341,7 @@ def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
     independent classical stores are dropped, and wider gates are unrolled.
     """
     from qiskit import QuantumCircuit
-    from qiskit.circuit import ControlFlowOp, Measure
+    from qiskit.circuit import ControlFlowOp, Measure, Store
     from qiskit.transpiler import PassManager
     from qiskit.transpiler.passes import Unroll3qOrMore
 
@@ -349,17 +349,25 @@ def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
         return any(isinstance(entry.operation, Measure) for entry in block.data)
 
     circuit, _ = _expose_defined_operations(circuit, has_measurement)
-    active = [
-        entry
-        for entry in circuit.data
-        if not (
-            isinstance(entry.operation, ControlFlowOp)
-            and _is_inactive_control_flow(entry.operation)
-        )
-    ]
-    if len(active) != len(circuit.data):
-        # Dead blocks can contain opaque instructions. Drop them before
-        # trying to resolve any collisions in their definitions.
+    active = []
+    changed = False
+    for entry in circuit.data:
+        operation = entry.operation
+        if isinstance(operation, ControlFlowOp) and _is_inactive_control_flow(
+            operation
+        ):
+            # Dead blocks can contain opaque instructions with conflicting names.
+            changed = True
+            continue
+        if isinstance(operation, Store) and operation.name != "store":
+            # Qiskit's DAG can reorder renamed stores across the measurements
+            # they overwrite. Restore the name before checking terminality.
+            store = operation.to_mutable()
+            store.name = "store"
+            entry = entry.replace(operation=store)
+            changed = True
+        active.append(entry)
+    if changed:
         circuit = circuit.copy_empty_like()
         for entry in active:
             circuit.append(entry, copy=False)
@@ -381,7 +389,7 @@ def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
             continue
         if (
             name in SCHEDULING_DIRECTIVES
-            or name == "store"
+            or isinstance(inst, Store)
             or _is_inactive_control_flow(inst)
         ):
             continue
@@ -1357,6 +1365,12 @@ def _sampler_readout(result: Any, circuits: Sequence[Any], shots: int) -> Any:
                     "Backend returned neither shot memory nor counts for a measured "
                     "cut subexperiment."
                 )
+            qpd = _reconstruction_readouts(circuit).get("qpd_measurements", ())
+            if any(classical_one for _, classical_one in qpd):
+                raise ValueError(
+                    "Backend returned neither shot memory nor counts for a cut "
+                    "subexperiment with a potentially nonzero classical QPD flag."
+                )
             continue
         counts = _count_outcomes(raw_counts, circuit.num_clbits)
         if sum(counts.values()) != shots:
@@ -1460,8 +1474,9 @@ def run_cutting_experiment(
     Raises:
         ValueError: If the original circuit measured nothing, compiled
             partitions or reconstruction readouts do not match the experiment,
-            compiled registers overlap, an execution failed, or a measured
-            subexperiment has no complete and valid readout.
+            compiled registers overlap, an execution failed, or a subexperiment
+            with measurements or a potentially nonzero classical QPD flag has
+            no complete and valid readout.
     """
     if not experiment.measured_qubits:
         raise ValueError(
