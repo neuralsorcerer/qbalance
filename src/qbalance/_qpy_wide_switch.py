@@ -4,7 +4,7 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Preserve register conditions and switch labels beyond QPY's signed integers."""
+"""Preserve register conditions and switch labels limited by QPY wire formats."""
 
 from __future__ import annotations
 
@@ -104,6 +104,39 @@ def decode_wide_condition(predicate: Any, value: Any) -> tuple[Any, int]:
     ):
         raise ValueError("Invalid QBalance QPY register predicate")
     return register, value
+
+
+def ambiguous_legacy_register_name(name: str) -> bool:
+    return not name or name.startswith("\x00")
+
+
+def decode_legacy_register_condition(predicate: Any, value: Any) -> tuple[Any, int]:
+    from qiskit.circuit.classical import expr
+
+    register = _predicate_register(predicate)
+    if (
+        type(value) is not int
+        or not 0 <= value < _WIDE_CASE
+        or register is None
+        or not ambiguous_legacy_register_name(register.name)
+        or predicate != expr.lift_legacy_condition((register, value))
+    ):
+        raise ValueError("Invalid QBalance QPY register predicate")
+    return register, value
+
+
+def decode_legacy_register_reference(target: Any) -> Any:
+    from qiskit.circuit import ClassicalRegister
+    from qiskit.circuit.classical import expr
+
+    if (
+        not isinstance(target, expr.Var)
+        or not isinstance(target.var, ClassicalRegister)
+        or not ambiguous_legacy_register_name(target.var.name)
+        or target != expr.lift(target.var)
+    ):
+        raise ValueError("Invalid QBalance QPY register reference")
+    return target.var
 
 
 def _register_switch(

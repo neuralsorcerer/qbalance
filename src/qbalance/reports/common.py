@@ -11,17 +11,19 @@ import shutil
 from contextlib import suppress
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from math import floor, isfinite, lcm, log10
+from math import isfinite, lcm
 from numbers import Rational
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, Iterator, List, Mapping, cast
 
 import numpy as np
+from pydantic import TypeAdapter, ValidationError
 
 from qbalance._decimal_values import (
     _decimal_integer,
     _decimal_ratio,
+    _format_mean,
     _parse_finite_decimal,
 )
 from qbalance.strategies import StrategySpec
@@ -182,6 +184,18 @@ def write_report_pair(
     return [markdown_path, html_path]
 
 
+_BOOLEAN_OPTION: TypeAdapter[bool] = TypeAdapter(bool)
+_INTEGER_OPTION: TypeAdapter[int] = TypeAdapter(int)
+
+
+def _strategy_flag(value: Any) -> bool:
+    """Interpret supported legacy Boolean spellings the way StrategySpec does."""
+    if isinstance(value, str):
+        with suppress(ValidationError):
+            return cast(bool, _BOOLEAN_OPTION.validate_python(value))
+    return bool(value)
+
+
 def matrix_results(data: Mapping[str, Any]) -> List[Dict[str, Any]]:
     """Validate and return the result rows of a matrix payload.
 
@@ -220,7 +234,7 @@ def matrix_results(data: Mapping[str, Any]) -> List[Dict[str, Any]]:
             )
         factors = strategy.get("zne_factors")
         if (
-            strategy.get("zne")
+            _strategy_flag(strategy.get("zne"))
             and factors is not None
             and not isinstance(factors, (list, tuple))
         ):
@@ -259,6 +273,17 @@ def _format_zne_factors(factors: Any) -> str:
         return str(factors)
 
 
+def _matches_default_zne_factor(factor: Any, default: float) -> bool:
+    if isinstance(factor, str):
+        try:
+            factor = _parse_finite_decimal(factor)
+        except (InvalidOperation, ValueError):
+            return False
+    if isinstance(factor, Decimal):
+        return factor.is_finite() and factor == Decimal.from_float(default)
+    return bool(factor == default)
+
+
 def strategy_key(spec: Dict[str, Any]) -> str:
     """Return the report row label for one strategy.
 
@@ -275,8 +300,28 @@ def strategy_key(spec: Dict[str, Any]) -> str:
         A comma-separated label such as
         ``"opt2,route=sabre,twirl4,mthree"``.
     """
+
+    def integer_option(key: str, default: Any = None) -> Any:
+        value = spec.get(key, default)
+        if isinstance(value, Decimal):
+            # Matrix JSON keeps decimal tokens exact. Equivalent integer
+            # spellings must share a report row. Compare Decimals to avoid
+            # pure Python Decimal's bounded integer string conversion.
+            if value.is_finite() and isfinite(float(value)):
+                integral = value.to_integral_value()
+                if value == integral:
+                    return int(integral)
+            return str(value)
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        if isinstance(value, str):
+            with suppress(ValidationError):
+                return _INTEGER_OPTION.validate_python(value)
+        return value
+
     parts = []
-    parts.append(f"opt{spec.get('optimization_level')}")
+    default_level = StrategySpec.model_fields["optimization_level"].default
+    parts.append(f"opt{integer_option('optimization_level', default_level)}")
     lm = spec.get("layout_method")
     rm = spec.get("routing_method")
     tm = spec.get("translation_method")
@@ -286,41 +331,50 @@ def strategy_key(spec: Dict[str, Any]) -> str:
         parts.append(f"route={rm}")
     if tm:
         parts.append(f"xlate={tm}")
-    seed_transpiler = spec.get("seed_transpiler", 0)
+    seed_transpiler = integer_option("seed_transpiler", 0)
     if seed_transpiler != 0:
         parts.append(f"seedt={seed_transpiler}")
-    if spec.get("pauli_twirling"):
-        parts.append(f"twirl{spec.get('num_twirls',1)}")
-    if spec.get("dynamical_decoupling"):
-        parts.append(f"dd={spec.get('dd_sequence','XY4')}")
-    if spec.get("measurement_twirling"):
+    pauli_twirling = _strategy_flag(spec.get("pauli_twirling"))
+    measurement_twirling = _strategy_flag(spec.get("measurement_twirling"))
+    if pauli_twirling:
+        parts.append(f"twirl{integer_option('num_twirls', 1)}")
+    if _strategy_flag(spec.get("dynamical_decoupling")):
+        sequence = spec.get("dd_sequence", "XY4")
+        with suppress(ValueError):
+            sequence = StrategySpec._normalize_dd_sequence(sequence)
+        parts.append(f"dd={sequence}")
+    if measurement_twirling:
         # num_twirls sets the number of flip patterns too; with Pauli twirling
         # on, the twirl label above already carries it.
-        num_twirls = spec.get("num_twirls", 1)
-        if not spec.get("pauli_twirling") and num_twirls != 1:
+        num_twirls = integer_option("num_twirls", 1)
+        if not pauli_twirling and num_twirls != 1:
             parts.append(f"meas_twirl{num_twirls}")
         else:
             parts.append("meas_twirl")
-    if spec.get("pauli_twirling") or spec.get("measurement_twirling"):
-        seed_suppression = spec.get("seed_suppression", 0)
+    if pauli_twirling or measurement_twirling:
+        seed_suppression = integer_option("seed_suppression", 0)
         if seed_suppression != 0:
             parts.append(f"seeds={seed_suppression}")
-    if spec.get("mthree"):
+    if _strategy_flag(spec.get("mthree")):
         parts.append("mthree")
-    if spec.get("zne"):
+    if _strategy_flag(spec.get("zne")):
         parts.append("zne")
-        zne_degree = spec.get("zne_degree", 1)
+        zne_degree = integer_option("zne_degree", 1)
         if zne_degree != 1:
             parts.append(f"zdeg={zne_degree}")
         # Normalize once: the comparison and the label must agree, or a null
         # factor list compares as "not the default" and then renders through
         # _format_zne_factors' fallback as the literal string "None".
         zne_factors = tuple(spec.get("zne_factors", _DEFAULT_ZNE_FACTORS) or ())
-        if zne_factors != _DEFAULT_ZNE_FACTORS:
+        default_factors = len(zne_factors) == len(_DEFAULT_ZNE_FACTORS) and all(
+            _matches_default_zne_factor(factor, default)
+            for factor, default in zip(zne_factors, _DEFAULT_ZNE_FACTORS)
+        )
+        if not default_factors:
             parts.append(f"zf={_format_zne_factors(zne_factors)}")
-    if spec.get("cutting"):
-        parts.append(f"cut{spec.get('max_subcircuit_qubits')}")
-    resilience_level = spec.get("resilience_level")
+    if _strategy_flag(spec.get("cutting")):
+        parts.append(f"cut{integer_option('max_subcircuit_qubits')}")
+    resilience_level = integer_option("resilience_level")
     if resilience_level is not None:
         parts.append(f"res={resilience_level}")
     # A method name may itself contain the separator for the next field.
@@ -456,42 +510,6 @@ def _display_means(means: Mapping[str, Fraction | None]) -> Dict[str, float]:
         except OverflowError:
             displayed[key] = float("inf") if value > 0 else float("-inf")
     return displayed
-
-
-def _format_mean(value: Fraction | None) -> str:
-    if value is None:
-        return "nan"
-    if not value:
-        return "0"
-    try:
-        return f"{value:.4g}"
-    except ValueError:
-        # Fraction formatting converts the numerator and denominator to text,
-        # so Python's integer-string digit limit can reject a short result.
-        # Find the decimal exponent by scaling the exact ratio into [1, 10).
-        numerator, denominator = abs(value.numerator), value.denominator
-        exponent = floor((numerator.bit_length() - denominator.bit_length()) * log10(2))
-        if exponent < 0:
-            numerator *= 10**-exponent
-        else:
-            denominator *= 10**exponent
-        while numerator < denominator:
-            numerator *= 10
-            exponent -= 1
-        while numerator >= 10 * denominator:
-            denominator *= 10
-            exponent += 1
-
-        coefficient = round(Fraction(1000 * numerator, denominator))
-        if coefficient == 10_000:
-            coefficient = 1000
-            exponent += 1
-        digits = tuple(map(int, str(coefficient).rstrip("0")))
-        rounded = Decimal((int(value < 0), digits, exponent + 1 - len(digits)))
-        if -4 <= exponent < 4:
-            return f"{rounded:f}"
-        significand, _ = f"{rounded:e}".split("e")
-        return f"{significand}e{exponent:+03d}"
 
 
 def _report_tables(

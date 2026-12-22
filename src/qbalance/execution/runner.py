@@ -9,13 +9,14 @@ from __future__ import annotations
 import inspect
 import re
 import warnings
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import reduce
 from numbers import Integral
+from operator import and_, or_, xor
 from typing import Any, Dict, Optional, Self
 
 import numpy as np
-from qiskit.circuit import ControlFlowOp, ForLoopOp, Parameter
+from qiskit.circuit import Clbit, ControlFlowOp, ForLoopOp, Parameter
 
 from qbalance._warnings import warning_filter_lock
 from qbalance.errors import OptionalDependencyError
@@ -49,6 +50,7 @@ _AER_TRUNCATION_ERRORS = (
     "ERROR: Failed to load circuits: unordered_map::at: key not found",
     "ERROR: Failed to load circuits: invalid unordered_map<K, T> key",
 )
+_AER_UINT_REGISTER_READ_BITS = 32
 _COUNT_DIGITS = re.compile(r"[01]+|0[bB][01]+|0[xX][0-9a-fA-F]+")
 # The odd 64-bit golden-ratio increment spaces nearby stream indices far
 # apart while visiting every seed in Aer's signed 64-bit interval.
@@ -423,7 +425,8 @@ def _aer_classical_requirements(
             or _has_repeated_aer_loop_indices(operation)
             or _is_aer_uint_switch_expression(operation)
             or (nested and _aer_needs_initialize_expansion(operation))
-            or _aer_wide_literal_store(operation) is not None
+            or _aer_wide_register_store(operation) is not None
+            or _aer_indexed_register_store(operation) is not None
             or _lower_aer_classical_operation(operation) is not operation
         )
         physical_clbits = tuple(clbit_map.get(bit, bit) for bit in clbits)
@@ -457,24 +460,139 @@ def _aer_needs_initialize_expansion(operation: Any) -> bool:
     )
 
 
-def _aer_wide_literal_store(operation: Any) -> tuple[Any, int] | None:
-    """Find register stores whose literals exceed Aer's native uint64 range."""
+def _aer_register_copy_stores(
+    destination: Iterable[Clbit], source: Iterable[tuple[Clbit | None, bool]]
+) -> Iterator[tuple[Clbit, Any]]:
+    """Emit Boolean stores that read the original bits even for aliased views."""
+    from qiskit.circuit.classical import expr
+
+    pending = dict(zip(destination, source, strict=True))
+    destinations = tuple(pending)
+    sources = {bit for bit, _ in pending.values()}
+    # Bits are unique within each register. A bit absent from the source
+    # starts a chain whose destinations can be overwritten in dependency order.
+    for start in destinations:
+        if start in sources:
+            continue
+        current = start
+        while current in pending:
+            next_bit, complement = pending.pop(current)
+            if next_bit is None:
+                yield current, complement
+                break
+            yield current, expr.logic_not(next_bit) if complement else next_bit
+            current = next_bit
+
+    # The remaining components are cycles. Adjacent XOR swaps rotate the
+    # original values without adding a temporary bit to the readout memory.
+    for start in destinations:
+        current = start
+        while current in pending:
+            next_bit, complement = pending.pop(current)
+            assert next_bit is not None  # Chains ending in constants are exhausted.
+            if next_bit != start:
+                swap = expr.bit_xor(current, next_bit)
+                yield current, swap
+                yield next_bit, swap
+                yield current, swap
+            if complement:
+                yield current, expr.logic_not(current)
+            current = next_bit
+
+
+def _aer_uint_store_source(
+    value: Any, output_width: int
+) -> list[tuple[Clbit | None, bool]] | None:
+    """Resolve register stores with a constant or single-bit source per bit."""
+    from qiskit.circuit import ClassicalRegister
+    from qiskit.circuit.classical import expr, types
+
+    if _has_aer_literal_shift(value):
+        return _aer_projected_store_source(value, output_width)
+    transformations = []
+    widest = output_width
+    source = value
+    while isinstance(source.type, types.Uint):
+        widest = max(widest, source.type.width)
+        complement = (
+            isinstance(source, expr.Unary) and source.op == expr.Unary.Op.BIT_NOT
+        )
+        if not (isinstance(source, expr.Cast) or complement):
+            break
+        transformations.append((min(output_width, source.type.width), complement))
+        source = source.operand
+
+    # Aer can corrupt wide register reads through its 32-bit intermediates.
+    if (
+        isinstance(source, expr.Binary)
+        and source.op
+        in (
+            expr.Binary.Op.BIT_AND,
+            expr.Binary.Op.BIT_OR,
+            expr.Binary.Op.BIT_XOR,
+        )
+        and (
+            widest > _AER_UINT_REGISTER_READ_BITS
+            or any(
+                isinstance(variable.var, ClassicalRegister)
+                and len(variable.var) > _AER_UINT_REGISTER_READ_BITS
+                for variable in expr.iter_vars(source)
+            )
+        )
+    ):
+        return _aer_projected_store_source(value, output_width)
+    if not (
+        widest > _AER_UINT_REGISTER_READ_BITS
+        and isinstance(source, expr.Var)
+        and isinstance(source.var, ClassicalRegister)
+        and isinstance(source.type, types.Uint)
+        and source.type.width == len(source.var)
+    ):
+        return None
+    bits: list[tuple[Clbit | None, bool]] = [
+        (bit, False) for bit in source.var[:output_width]
+    ]
+    for width, complement in reversed(transformations):
+        if complement:
+            bits = [(bit, not inverted) for bit, inverted in bits]
+        else:
+            # Only bits that can survive to the destination need storage.
+            del bits[width:]
+            bits.extend([(None, False)] * (width - len(bits)))
+    return bits
+
+
+def _aer_wide_register_store(operation: Any) -> Iterable[tuple[Clbit, Any]] | None:
+    """Describe register stores that Aer can execute one bit at a time."""
     from qiskit.circuit import ClassicalRegister, Store
     from qiskit.circuit.classical import expr, types
 
-    if type(operation) is Store:
-        target, value = operation.lvalue, operation.rvalue
-        if (
-            isinstance(target, expr.Var)
-            and isinstance(target.var, ClassicalRegister)
-            and isinstance(value, expr.Value)
-            and isinstance(value.type, types.Uint)
-            and isinstance(value.value, int)
-            and value.value >= 0
-            and 64 < value.value.bit_length() <= min(value.type.width, len(target.var))
-        ):
-            return target.var, value.value
-    return None
+    if type(operation) is not Store:
+        return None
+    target, value = operation.lvalue, operation.rvalue
+    if not (
+        isinstance(target, expr.Var)
+        and isinstance(target.var, ClassicalRegister)
+        and isinstance(target.type, types.Uint)
+    ):
+        return None
+    register = target.var
+    if (
+        isinstance(value, expr.Value)
+        and isinstance(value.type, types.Uint)
+        and isinstance(value.value, int)
+        and value.value >= 0
+        and 64 < value.value.bit_length() <= min(value.type.width, len(register))
+    ):
+        digits = reversed(f"{value.value:0{len(register)}b}")
+        return (
+            (bit, digit == "1") for bit, digit in zip(register, digits, strict=True)
+        )
+
+    source = _aer_uint_store_source(value, len(register))
+    if source is None or len(source) != len(register):
+        return None
+    return _aer_register_copy_stores(register, source)
 
 
 def _lower_aer_out_of_range_condition(operation: Any) -> Any:
@@ -514,59 +632,287 @@ def _reduce_aer_comparison_tree(
     return terms[0]
 
 
+def _aer_literal_shift_amount(operand: Any) -> int | None:
+    """Read an unsigned literal shift count from a supported expression."""
+    from qiskit.circuit.classical import expr, types
+
+    if not isinstance(operand, expr.Binary) or operand.op not in (
+        expr.Binary.Op.SHIFT_LEFT,
+        expr.Binary.Op.SHIFT_RIGHT,
+    ):
+        return None
+    amount = operand.right
+    if isinstance(amount, expr.Value) and isinstance(amount.type, types.Uint):
+        value = amount.value
+        if (
+            isinstance(value, int)
+            and value >= 0
+            and value.bit_length() <= amount.type.width
+        ):
+            return value
+    return None
+
+
+def _has_aer_literal_shift(operand: Any) -> bool:
+    """Detect shifts in a computed operand that require Boolean lowering."""
+    from qiskit.circuit.classical import expr
+
+    if isinstance(operand, (expr.Cast, expr.Unary)):
+        return _has_aer_literal_shift(operand.operand)
+    if isinstance(operand, expr.Binary):
+        return (
+            _aer_literal_shift_amount(operand) is not None
+            or _has_aer_literal_shift(operand.left)
+            or _has_aer_literal_shift(operand.right)
+        )
+    return False
+
+
+def _aer_uint_comparison_bits(
+    operand: Any, width: int, *, start: int = 0
+) -> list[Any] | None:
+    """Expose a window of unsigned register bits as Boolean operands."""
+    from qiskit.circuit import ClassicalRegister
+    from qiskit.circuit.classical import expr, types
+
+    if not isinstance(operand.type, types.Uint):
+        return None
+    width = max(0, min(width, operand.type.width - start))
+    if width == 0:
+        return [] if _aer_uint_significant_width(operand) is not None else None
+    if isinstance(operand, expr.Var) and isinstance(operand.var, ClassicalRegister):
+        return [expr.lift(bit) for bit in operand.var[start : start + width]]
+    if isinstance(operand, expr.Value):
+        value = operand.value
+        if (
+            not isinstance(value, int)
+            or value < 0
+            or value.bit_length() > operand.type.width
+        ):
+            return None
+        low = (value >> start) & ((1 << width) - 1)
+        return [expr.lift(digit == "1") for digit in reversed(f"{low:0{width}b}")]
+    if isinstance(operand, (expr.Cast, expr.Unary)):
+        bits = _aer_uint_comparison_bits(operand.operand, width, start=start)
+        if bits is None:
+            return None
+        if isinstance(operand, expr.Cast):
+            return bits + [expr.lift(False)] * (width - len(bits))
+        if operand.op == expr.Unary.Op.BIT_NOT:
+            return [expr.logic_not(bit) for bit in bits]
+    elif isinstance(operand, expr.Binary):
+        shift = _aer_literal_shift_amount(operand)
+        if shift is not None:
+            left_shift = operand.op == expr.Binary.Op.SHIFT_LEFT
+            padding = min(width, max(0, shift - start)) if left_shift else 0
+            source_start = max(0, start - shift) if left_shift else start + shift
+            bits = _aer_uint_comparison_bits(
+                operand.left, width - padding, start=source_start
+            )
+            if bits is None:
+                return None
+            zero = expr.lift(False)
+            return [zero] * padding + bits + [zero] * (width - padding - len(bits))
+        bitwise = {
+            expr.Binary.Op.BIT_AND: expr.bit_and,
+            expr.Binary.Op.BIT_OR: expr.bit_or,
+            expr.Binary.Op.BIT_XOR: expr.bit_xor,
+        }.get(operand.op)
+        if bitwise is not None:
+            left = _aer_uint_comparison_bits(operand.left, width, start=start)
+            right = _aer_uint_comparison_bits(operand.right, width, start=start)
+            if left is not None and right is not None and len(left) == len(right):
+                return [bitwise(a, b) for a, b in zip(left, right, strict=True)]
+    return None
+
+
+def _aer_store_bit_source(bit: Any) -> tuple[Clbit | None, bool] | None:
+    """Represent a Boolean value as a constant or one optionally inverted bit."""
+    from qiskit.circuit.classical import expr, types
+
+    if isinstance(bit, expr.Var) and isinstance(bit.var, Clbit):
+        return bit.var, False
+    if isinstance(bit, expr.Value) and isinstance(bit.type, types.Bool):
+        return None, bool(bit.value)
+    if isinstance(bit, expr.Unary) and bit.op == expr.Unary.Op.LOGIC_NOT:
+        operand = _aer_store_bit_source(bit.operand)
+        return None if operand is None else (operand[0], not operand[1])
+    if not isinstance(bit, expr.Binary):
+        return None
+    combine = {
+        expr.Binary.Op.BIT_AND: and_,
+        expr.Binary.Op.BIT_OR: or_,
+        expr.Binary.Op.BIT_XOR: xor,
+    }.get(bit.op)
+    if combine is None:
+        return None
+    left = _aer_store_bit_source(bit.left)
+    right = _aer_store_bit_source(bit.right)
+    if left is None or right is None:
+        return None
+    left_bit, left_zero = left
+    right_bit, right_zero = right
+    if left_bit is not None and right_bit is not None and left_bit != right_bit:
+        return None
+    # Evaluate the two values of the shared source bit. Equal results make
+    # a constant, and a true result at zero represents an inversion.
+    zero = combine(left_zero, right_zero)
+    one = combine(
+        left_zero ^ (left_bit is not None), right_zero ^ (right_bit is not None)
+    )
+    source = left_bit if left_bit is not None else right_bit
+    return source if zero != one else None, zero
+
+
+def _aer_projected_store_source(
+    value: Any, width: int
+) -> list[tuple[Clbit | None, bool]] | None:
+    """Resolve projected bits into an injective source map for safe stores."""
+    projected = _aer_uint_comparison_bits(value, width)
+    if projected is None:
+        return None
+    sources: list[tuple[Clbit | None, bool]] = []
+    used: set[Clbit] = set()
+    for bit in projected:
+        source = _aer_store_bit_source(bit)
+        if source is None or source[0] in used:
+            return None
+        if source[0] is not None:
+            used.add(source[0])
+        sources.append(source)
+    return sources
+
+
+def _aer_uint_significant_width(operand: Any) -> int | None:
+    """Bound the number of non-padding bits in a register-backed expression."""
+    from qiskit.circuit import ClassicalRegister
+    from qiskit.circuit.classical import expr, types
+
+    if not isinstance(operand.type, types.Uint):
+        return None
+    width = int(operand.type.width)
+    if isinstance(operand, expr.Var) and isinstance(operand.var, ClassicalRegister):
+        return width if len(operand.var) == width else None
+    if isinstance(operand, expr.Value):
+        value = operand.value
+        if isinstance(value, int) and value >= 0 and value.bit_length() <= width:
+            return value.bit_length()
+    elif isinstance(operand, (expr.Cast, expr.Unary)):
+        child_width = _aer_uint_significant_width(operand.operand)
+        if child_width is not None:
+            if isinstance(operand, expr.Cast):
+                return min(width, child_width)
+            if operand.op == expr.Unary.Op.BIT_NOT:
+                return width
+    elif (shift := _aer_literal_shift_amount(operand)) is not None:
+        child_width = _aer_uint_significant_width(operand.left)
+        if child_width is not None:
+            if operand.op == expr.Binary.Op.SHIFT_LEFT:
+                return (
+                    min(width, child_width + shift)
+                    if child_width and shift < width
+                    else 0
+                )
+            return max(0, min(width, child_width - shift))
+    elif isinstance(operand, expr.Binary) and operand.op in (
+        expr.Binary.Op.BIT_AND,
+        expr.Binary.Op.BIT_OR,
+        expr.Binary.Op.BIT_XOR,
+    ):
+        left = _aer_uint_significant_width(operand.left)
+        right = _aer_uint_significant_width(operand.right)
+        if left is not None and right is not None:
+            if operand.op == expr.Binary.Op.BIT_AND:
+                return min(width, left, right)
+            return min(width, max(left, right))
+    return None
+
+
 def _lower_aer_wide_register_comparison(expression: Any) -> Any:
-    """Compare large registers without routing their bits through Aer Uint values."""
+    """Compare wide register-backed operands without reading them as Aer Uints."""
     from qiskit.circuit import ClassicalRegister
     from qiskit.circuit.classical import expr, types
 
     op = expression.op
-    reverse_ordering = {
-        expr.Binary.Op.LESS: expr.Binary.Op.GREATER,
-        expr.Binary.Op.LESS_EQUAL: expr.Binary.Op.GREATER_EQUAL,
-        expr.Binary.Op.GREATER: expr.Binary.Op.LESS,
-        expr.Binary.Op.GREATER_EQUAL: expr.Binary.Op.LESS_EQUAL,
-    }
-    if (
-        op not in (expr.Binary.Op.EQUAL, expr.Binary.Op.NOT_EQUAL)
-        and op not in reverse_ordering
-    ):
-        return expression
-    register, literal = expression.left, expression.right
-    if isinstance(register, expr.Value):
-        register, literal = literal, register
-        op = reverse_ordering.get(op, op)
-    if not (
-        isinstance(register, expr.Var)
-        and isinstance(register.var, ClassicalRegister)
-        and len(register.var) > 64
-        and isinstance(literal, expr.Value)
-        and isinstance(literal.type, types.Uint)
-        and literal.type == register.type
-        and isinstance(literal.value, int)
-        and literal.value >= 0
-        and literal.value.bit_length() <= len(register.var)
-    ):
-        return expression
-
-    bits = register.var
-    negate = op in (
-        expr.Binary.Op.NOT_EQUAL,
+    ordering = (
+        expr.Binary.Op.LESS,
+        expr.Binary.Op.LESS_EQUAL,
         expr.Binary.Op.GREATER,
         expr.Binary.Op.GREATER_EQUAL,
     )
-    boundary = literal.value + (
-        op in (expr.Binary.Op.LESS_EQUAL, expr.Binary.Op.GREATER)
+    if op not in (expr.Binary.Op.EQUAL, expr.Binary.Op.NOT_EQUAL, *ordering):
+        return expression
+    left, right = expression.left, expression.right
+    if not isinstance(left.type, types.Uint) or left.type != right.type:
+        return expression
+    width = left.type.width
+    register_width = max(
+        (
+            len(variable.var)
+            for operand in (left, right)
+            for variable in expr.iter_vars(operand)
+            if isinstance(variable.var, ClassicalRegister)
+        ),
+        default=0,
     )
-    if boundary.bit_length() > len(bits):
-        return expr.lift(not negate)
-    digits = f"{boundary:0{len(bits)}b}"[::-1]
-    matches = [
-        expr.lift(bit) if digit == "1" else expr.logic_not(bit)
-        for bit, digit in zip(bits, digits, strict=True)
-    ]
-    if op in reverse_ordering:
+    if not register_width or width <= 0:
+        return expression
+    has_literal_shift = _has_aer_literal_shift(left) or _has_aer_literal_shift(right)
+    if (
+        max(width, register_width) <= _AER_UINT_REGISTER_READ_BITS
+        and not has_literal_shift
+    ):
+        return expression
+    if width > register_width:
+        left_width = _aer_uint_significant_width(left)
+        right_width = _aer_uint_significant_width(right)
+        if left_width is None or right_width is None:
+            return expression
+        # A larger literal is ordered ahead of every possible value of a
+        # zero-extended operand without evaluating any of its padding bits.
+        if isinstance(left, expr.Value) and left_width > right_width:
+            return expr.lift(
+                op
+                in (
+                    expr.Binary.Op.NOT_EQUAL,
+                    expr.Binary.Op.GREATER,
+                    expr.Binary.Op.GREATER_EQUAL,
+                )
+            )
+        if isinstance(right, expr.Value) and right_width > left_width:
+            return expr.lift(
+                op
+                in (
+                    expr.Binary.Op.NOT_EQUAL,
+                    expr.Binary.Op.LESS,
+                    expr.Binary.Op.LESS_EQUAL,
+                )
+            )
+        # Literal shifts can introduce significant bits in an ordinary scalar
+        # width above the register. Larger projections remain physically bounded.
+        width = max(1, left_width, right_width)
+        projection_width = (
+            max(register_width, _AER_UINT_REGISTER_READ_BITS)
+            if has_literal_shift
+            else register_width
+        )
+        if width > projection_width:
+            return expression
+    left_bits = _aer_uint_comparison_bits(left, width)
+    right_bits = _aer_uint_comparison_bits(right, width)
+    if (
+        left_bits is None
+        or right_bits is None
+        or len(left_bits) != width
+        or len(right_bits) != width
+    ):
+        return expression
+    if op in (expr.Binary.Op.GREATER, expr.Binary.Op.LESS_EQUAL):
+        left_bits, right_bits = right_bits, left_bits
+    pairs = list(zip(left_bits, right_bits, strict=True))
+    if op in ordering:
         # In an ordered comparison the high bits decide unless they match.
-        # Compare with a strict upper bound and invert for the greater tests.
+        # Compare using strict less-than and invert for the inclusive tests.
         def combine(low: Any, high: Any) -> tuple[Any, Any]:
             low_equal, low_less = low
             high_equal, high_less = high
@@ -577,18 +923,105 @@ def _lower_aer_wide_register_comparison(expression: Any) -> Any:
 
         _, result = _reduce_aer_comparison_tree(
             [
-                (match, expr.logic_not(match) if digit == "1" else expr.lift(False))
-                for digit, match in zip(digits, matches, strict=True)
+                (expr.equal(a, b), expr.logic_and(expr.logic_not(a), b))
+                for a, b in pairs
             ],
             combine,
         )
     else:
-        result = _reduce_aer_comparison_tree(matches, expr.logic_and)
+        result = _reduce_aer_comparison_tree(
+            [expr.equal(a, b) for a, b in pairs], expr.logic_and
+        )
+    negate = op in (
+        expr.Binary.Op.NOT_EQUAL,
+        expr.Binary.Op.LESS_EQUAL,
+        expr.Binary.Op.GREATER_EQUAL,
+    )
     return expr.logic_not(result) if negate else result
 
 
-def _lower_aer_classical_expressions(expression: Any) -> Any:
-    """Rewrite unsigned truth tests and wide comparisons for Aer."""
+def _aer_register_index_parts(
+    target: Any, index: Any
+) -> tuple[list[Clbit], list[Any]] | None:
+    """Get the register bits and Boolean selector for a proven in-range index."""
+    from qiskit.circuit import ClassicalRegister
+    from qiskit.circuit.classical import expr
+
+    if not isinstance(target, expr.Var) or not isinstance(
+        target.var, ClassicalRegister
+    ):
+        return None
+    register = target.var
+    width = _aer_uint_significant_width(index)
+    if width is None or width >= len(register).bit_length():
+        return None
+    selector = _aer_uint_comparison_bits(index, width)
+    if selector is None or len(selector) != width:
+        return None
+    return list(register[: 1 << width]), selector
+
+
+def _lower_aer_register_index(target: Any, index: Any) -> Any | None:
+    """Read a runtime-selected register bit through supported Boolean logic."""
+    from qiskit.circuit.classical import expr
+
+    parts = _aer_register_index_parts(target, index)
+    if parts is None:
+        return None
+    register, selector = parts
+    choices = [expr.lift(bit) for bit in register]
+    # Each selector bit chooses within pairs of increasingly large groups.
+    for bit in selector:
+        zero = expr.logic_not(bit)
+        choices = [
+            expr.logic_or(expr.logic_and(zero, low), expr.logic_and(bit, high))
+            for low, high in zip(choices[::2], choices[1::2], strict=True)
+        ]
+    return choices[0]
+
+
+def _aer_indexed_register_store(operation: Any) -> tuple[list[Clbit], list[Any]] | None:
+    """Identify native stores with an in-range computed register destination."""
+    from qiskit.circuit import Store
+    from qiskit.circuit.classical import expr
+
+    if type(operation) is not Store:
+        return None
+    target = operation.lvalue
+    if not isinstance(target, expr.Index) or isinstance(target.index, expr.Value):
+        return None
+    return _aer_register_index_parts(target.target, target.index)
+
+
+def _append_aer_indexed_store(
+    circuit: Any, destinations: list[Clbit], selector: list[Any], value: Any
+) -> None:
+    """Choose the store destination before applying any classical writes."""
+    from qiskit.circuit import Qubit
+
+    if not selector:
+        circuit.store(destinations[0], value)
+        return
+    if not circuit.qubits:
+        circuit.add_bits([Qubit()])
+    anchor = circuit.qubits[0]
+
+    def append_choice(level: int, offset: int) -> None:
+        if level < 0:
+            circuit.store(destinations[offset], value)
+            # Aer needs a qubit in a control-flow body even for a store.
+            circuit.barrier(anchor)
+            return
+        with circuit.if_test(selector[level]) as otherwise:
+            append_choice(level - 1, offset | (1 << level))
+        with otherwise:
+            append_choice(level - 1, offset)
+
+    append_choice(len(selector) - 1, 0)
+
+
+def _lower_aer_classical_expressions(expression: Any, *, lvalue: bool = False) -> Any:
+    """Rewrite classical reads into expressions supported by Aer."""
     from qiskit.circuit.classical import expr, types
 
     if isinstance(expression, (expr.Cast, expr.Unary)):
@@ -613,6 +1046,11 @@ def _lower_aer_classical_expressions(expression: Any) -> Any:
     elif isinstance(expression, expr.Index):
         target = _lower_aer_classical_expressions(expression.target)
         index = _lower_aer_classical_expressions(expression.index)
+        if (
+            not lvalue
+            and (read := _lower_aer_register_index(target, index)) is not None
+        ):
+            return read
         if target is not expression.target or index is not expression.index:
             return expr.Index(target, index, expression.type)
     return expression
@@ -630,15 +1068,15 @@ def _lower_aer_classical_operation(operation: Any) -> Any:
     from qiskit.circuit.classical import expr, types
     from qiskit.circuit.controlflow import CASE_DEFAULT
 
-    def lower(expression: Any) -> Any:
+    def lower(expression: Any, *, lvalue: bool = False) -> Any:
         return _lower_aer_classical_expressions(
-            _lower_literal_clbit_indices(expression)
+            _lower_literal_clbit_indices(expression), lvalue=lvalue
         )
 
     store = _classical_store_operation(operation)
     if store is not None:
         target, value = store.lvalue, store.rvalue
-        lowered_target, lowered_value = lower(target), lower(value)
+        lowered_target, lowered_value = lower(target, lvalue=True), lower(value)
         if lowered_target is not target or lowered_value is not value:
             lowered_store = Store(lowered_target, lowered_value)
             if store is operation:
@@ -665,10 +1103,10 @@ def _lower_aer_classical_operation(operation: Any) -> Any:
             and isinstance(target.var, ClassicalRegister)
             and isinstance(target.type, types.Uint)
             and target.type.width == len(target.var)
-            and target.type.width > 64
+            and target.type.width > _AER_UINT_REGISTER_READ_BITS
         ):
             # Aer's direct register dispatch compares every bit. Dispatch
-            # through an expression instead builds a uint64 comparison.
+            # through an expression instead misreads wide register values.
             return SwitchCaseOp(
                 target.var, operation.cases_specifier(), label=operation.label
             )
@@ -739,7 +1177,9 @@ def _lower_aer_uint_switch(
             condition = reduce(
                 expr.logic_or,
                 (
-                    expr.equal(selector, expr.Value(label, selector.type))
+                    _lower_aer_wide_register_comparison(
+                        expr.equal(selector, expr.Value(label, selector.type))
+                    )
                     for label in labels
                 ),
                 expr.lift(False),
@@ -887,13 +1327,16 @@ def _copy_aer_classical_circuit(
                 operation.definition.decompose(), qubits, clbits, inplace=True
             )
             continue
-        if (wide_store := _aer_wide_literal_store(operation)) is not None:
-            register, value = wide_store
-            digits = reversed(f"{value:0{len(register)}b}")
-            # A whole-register literal write can use equivalent Bool stores,
-            # including zeros that clear bits left over from earlier writes.
-            for bit, digit in zip(register, digits, strict=True):
-                prepared.store(bit, digit == "1")
+        if (wide_store := _aer_wide_register_store(operation)) is not None:
+            for bit, value in wide_store:
+                prepared.store(bit, value)
+            continue
+        if (indexed_store := _aer_indexed_register_store(operation)) is not None:
+            destinations, selector = indexed_store
+            value = _lower_aer_classical_expressions(
+                _lower_literal_clbit_indices(operation.rvalue)
+            )
+            _append_aer_indexed_store(prepared, destinations, selector, value)
             continue
         store = _classical_store_operation(operation)
         if drop_vars and store is not None:
@@ -994,6 +1437,10 @@ def _submit_backend_job(
                     module=rf"{re.escape(module)}\Z",
                 )
                 return run(run_input, **options)
+        from qbalance.backends.aer import _ignore_unconfigured_generic_relaxation
+
+        with _ignore_unconfigured_generic_relaxation(getattr(run, "__self__", None)):
+            return run(run_input, **options)
     return run(run_input, **options)
 
 

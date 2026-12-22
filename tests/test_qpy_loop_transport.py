@@ -8,6 +8,7 @@ from io import BytesIO
 from types import SimpleNamespace
 from uuid import UUID
 
+import numpy as np
 import pytest
 from qiskit import QuantumCircuit, qpy
 from qiskit.circuit import (
@@ -72,6 +73,54 @@ def test_qpy_preserves_used_and_unused_vector_loop_parameters(use_index):
     assert set(loaded.parameters) == set(circuit.parameters)
     assert list(body.parameters) == ([index] if use_index else [])
     assert circuit.data[0].operation.params[1] == index
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_qpy_preserves_numpy_loop_indices_that_can_bind(legacy, mixed):
+    parameter = Parameter("iteration")
+    values = (
+        (np.int8(-2), 1, np.uint16(4)) if mixed else np.arange(-2, 5, 3, dtype=np.int64)
+    )
+
+    def program(indices):
+        iteration = QuantumCircuit(1, name="iteration")
+        iteration.ry(parameter, 0)
+        definition = QuantumCircuit(1, name="loop_definition")
+        definition.append(ForLoopOp(indices, parameter, iteration), [0])
+        wrapper = Instruction("loop_wrapper", 1, 0, list(definition.parameters))
+        wrapper.definition = definition
+        circuit = QuantumCircuit(1, name="numpy_loop")
+        circuit.append(wrapper, [0])
+        return circuit
+
+    def bound_angles(circuit):
+        definition = circuit.data[0].operation.definition
+        unrolled = PassManager(UnrollForLoops()).run(definition)
+        return [entry.operation.params[0] for entry in unrolled.data]
+
+    source = program(values)
+    stream = BytesIO()
+    if legacy:
+        qpy.dump(source, stream, version=14)
+    else:
+        dump_qpy(qpy, source, stream)
+        stream.seek(0)
+        (stock,) = qpy.load(stream)
+        stock_indices = stock.data[0].operation.definition.data[0].operation.params[0]
+        assert all(type(index) is int for index in stock_indices)
+        assert bound_angles(stock) == [-2.0, 1.0, 4.0]
+
+    stream.seek(0)
+    (restored,) = load_qpy(qpy, stream)
+    indices = restored.data[0].operation.definition.data[0].operation.params[0]
+    assert indices == tuple(values)
+    assert [type(value) for value in indices] == [type(value) for value in values]
+    assert bound_angles(restored) == bound_angles(source) == [-2.0, 1.0, 4.0]
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(program(tuple(map(int, values)))) != fingerprint_circuit(
+        source
+    )
 
 
 @pytest.mark.parametrize("retained", [False, True])
@@ -158,7 +207,7 @@ def test_qpy_preserves_shadowed_and_inherited_vector_binder_sizes(shadow, retain
         assert [entry.operation.params[0] for entry in unrolled.data] == expected
 
 
-@pytest.mark.parametrize("exponent", [0.5, (1 << 53) + 1])
+@pytest.mark.parametrize("exponent", [0.5, 3, (1 << 53) + 1])
 def test_qpy_fingerprint_preserves_retained_annotated_loop(exponent):
     vector = ParameterVector("index", 4)
     index = vector[3]
@@ -178,6 +227,7 @@ def test_qpy_fingerprint_preserves_retained_annotated_loop(exponent):
     body = _assert_loop(loop, index, None)
     annotation = body.data[0].operation
     assert annotation.modifiers == [PowerModifier(exponent)]
+    assert type(annotation.modifiers[0].power) is type(exponent)
     assert annotation.base_op.params == [index]
     assert annotation.base_op.label == "rotation"
     assert body.assign_parameters({index: 0.32}).data[0].operation.base_op.params == [
@@ -189,12 +239,8 @@ def test_qpy_fingerprint_preserves_retained_annotated_loop(exponent):
     assert fingerprint_circuit(_round_trip(restored)) == expected
     assert fingerprint_circuit(program(stop=4)) != expected
     assert fingerprint_circuit(program(gate=RYGate)) != expected
-    if not _uses_rust_qpy(qpy):
-        assert body.name == "calibrated-body"
-        assert (
-            fingerprint_circuit(program(body_name="calibrated-body-120-121"))
-            != expected
-        )
+    assert body.name == "calibrated-body"
+    assert fingerprint_circuit(program(body_name="calibrated-body-120-121")) != expected
 
 
 @pytest.mark.skipif(not _uses_rust_qpy(qpy), reason="requires lexical loop binders")

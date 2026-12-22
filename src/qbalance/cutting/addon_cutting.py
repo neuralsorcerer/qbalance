@@ -6,13 +6,16 @@
 
 from __future__ import annotations
 
+import sys
 from collections import Counter, deque
+from contextlib import suppress
 from copy import copy
 from dataclasses import dataclass, field
+from decimal import Decimal
 from fractions import Fraction
 from itertools import count, groupby, product, repeat
 from math import isfinite, prod
-from numbers import Integral
+from numbers import Integral, Real
 from types import SimpleNamespace
 from typing import (
     Any,
@@ -38,10 +41,12 @@ from qbalance.utils import (
     _contains_measurement,
     _is_inactive_control_flow,
     bit_index,
+    finite_float_or_none,
     instruction_parts,
     is_terminal_measurement,
     measured_clbits,
     restore_circuit_schedule,
+    validate_flag,
     validate_integral,
 )
 
@@ -113,10 +118,28 @@ def _restore_cut_search_gates(circuit: Any, originals: Mapping[int, Any]) -> Any
     return restored
 
 
+def _validate_cut_search_limits(
+    max_backjumps: int | None, max_gamma: float
+) -> int | None:
+    """Validate the search limits and normalize the backjump count."""
+    if max_backjumps is not None:
+        max_backjumps = validate_integral(
+            "max_backjumps", max_backjumps, non_negative=True
+        )
+    if (
+        not isinstance(max_gamma, (Real, Decimal))
+        or isinstance(max_gamma, (bool, np.bool_, np.timedelta64))
+        or (isinstance(max_gamma, Decimal) and max_gamma.is_nan())
+        or not (max_gamma >= 1)
+    ):
+        raise ValueError("max_gamma must be a real number at least 1")
+    return max_backjumps
+
+
 def find_cuts_best_effort(
     circuit: Any,
     max_subcircuit_qubits: int,
-    max_backjumps: int = 10_000,
+    max_backjumps: int | None = 10_000,
     max_gamma: float = 1e6,
 ) -> Tuple[Any, Dict[str, Any]]:
     """Find gate and wire cuts that fit ``circuit`` into narrower subcircuits.
@@ -130,18 +153,20 @@ def find_cuts_best_effort(
     Args:
         circuit: Circuit to cut; it must carry no classical bits.
         max_subcircuit_qubits: Widest subcircuit allowed.
-        max_backjumps (default: 10000): Search budget of the cut finder.
+        max_backjumps (default: 10000): Non-negative search budget of the cut
+            finder, or ``None`` for no backjump limit.
         max_gamma (default: 1000000.0): Search cutoff in gamma, the square
-            root of sampling overhead. The add-on may return a greedy cut
-            with a higher cost when the search stops.
+            root of sampling overhead. It must be at least 1. Positive infinity
+            removes the cutoff. The add-on may return a greedy cut with a higher
+            cost when the search stops.
 
     Returns:
         ``(cut_circuit, metadata)``: the circuit with its cut instructions,
         and the finder's metadata (``cuts``, ``sampling_overhead``, ...).
 
     Raises:
-        ValueError: If the subcircuit width is not a positive integer or the
-            circuit contains classical registers or bits.
+        ValueError: If the subcircuit width or search limits are invalid, or
+            the circuit contains classical registers or bits.
         OptionalDependencyError: If qiskit-addon-cutting is not installed.
         QBalanceError: If the installed qiskit-addon-cutting does not
             expose the automated cut finder.
@@ -149,6 +174,7 @@ def find_cuts_best_effort(
     subcircuit_qubits = validate_integral(
         "max_subcircuit_qubits", max_subcircuit_qubits, positive=True
     )
+    max_backjumps = _validate_cut_search_limits(max_backjumps, max_gamma)
     try:
         import qiskit_addon_cutting
     except Exception as e:
@@ -205,7 +231,7 @@ def find_cuts_best_effort(
             raise ValueError(
                 "Cut planning requires a circuit with no classical registers or bits."
             )
-        circuit, _ = _expose_defined_operations(circuit, _has_explicit_cuts)
+        circuit, _ = _prepare_explicit_cuts(circuit)
         circuit = PassManager(_cutting_name_pass()).run(circuit)
         circuit = _split_cut_finder_loops(circuit, subcircuit_qubits)
         planned, metadata = _plan_cuts(circuit, subcircuit_qubits, search)
@@ -345,10 +371,12 @@ def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
     from qiskit.transpiler import PassManager
     from qiskit.transpiler.passes import Unroll3qOrMore
 
-    def has_measurement(block: Any) -> bool:
-        return any(isinstance(entry.operation, Measure) for entry in block.data)
+    def has_readout_or_store(block: Any) -> bool:
+        return any(
+            isinstance(entry.operation, (Measure, Store)) for entry in block.data
+        )
 
-    circuit, _ = _expose_defined_operations(circuit, has_measurement)
+    circuit, _ = _expose_defined_operations(circuit, has_readout_or_store)
     active = []
     changed = False
     for entry in circuit.data:
@@ -671,16 +699,30 @@ def _cut_marker_types(circuit: Any) -> dict[int, str]:
 
 def _has_explicit_cuts(circuit: Any) -> bool:
     """Recognize marked cuts without loading the add-on for ordinary circuits."""
-    get_instructions = getattr(circuit, "get_instructions", None)
-    if not callable(get_instructions) or not (
-        get_instructions("cut_wire") or get_instructions("qpd_2q")
-    ):
+    # A real marker can only be present once its add-on has been imported.
+    if "qiskit_addon_cutting" not in sys.modules or not hasattr(circuit, "data"):
         return False
     try:
         return bool(_cut_marker_types(circuit))
     except ImportError:
-        # A custom gate can share one of the reserved names without the add-on.
         return False
+
+
+def _prepare_explicit_cuts(circuit: Any) -> tuple[Any, bool]:
+    """Expose typed cut markers and give them the names the add-on expects."""
+    exposed, marked = _expose_defined_operations(circuit, _has_explicit_cuts)
+    if not marked:
+        return exposed, marked
+    normalized = exposed
+    for index, kind in _cut_marker_types(exposed).items():
+        entry = exposed.data[index]
+        operation = entry.operation
+        name = "cut_wire" if kind == "Wire Cut" else "qpd_2q"
+        if operation.name != name:
+            if normalized is exposed:
+                normalized = exposed.copy()
+            normalized.data[index] = entry.replace(operation=operation.copy(name))
+    return normalized, marked
 
 
 def _expose_defined_operations(
@@ -1001,7 +1043,7 @@ def _generate_exact_subexperiments(problem: Any, terms: int) -> tuple[Any, Any]:
 def prepare_cutting_experiment(
     circuit: Any,
     max_subcircuit_qubits: int,
-    max_backjumps: int = 10_000,
+    max_backjumps: int | None = 10_000,
     max_gamma: float = 1e6,
     max_subexperiments: int = MAX_SUBEXPERIMENTS,
 ) -> Optional[CuttingExperiment]:
@@ -1015,9 +1057,11 @@ def prepare_cutting_experiment(
         circuit: Circuit to cut. If it exceeds the width limit or contains
             explicit cut markers, every measurement must be terminal.
         max_subcircuit_qubits: Width limit for each subcircuit.
-        max_backjumps (default: 10000): Cut-finder search budget.
+        max_backjumps (default: 10000): Non-negative cut-finder search budget,
+            or ``None`` for no backjump limit.
         max_gamma (default: 1e6): Cut-finder cutoff in gamma, the square root
-            of sampling overhead. A greedy fallback may exceed it.
+            of sampling overhead. It must be at least 1. Positive infinity
+            removes the cutoff. A greedy fallback may exceed it.
         max_subexperiments (default: MAX_SUBEXPERIMENTS): Positive integer
             limit on the number of subexperiments.
 
@@ -1033,19 +1077,20 @@ def prepare_cutting_experiment(
     Raises:
         OptionalDependencyError: If the circuit exceeds the width limit and
             qiskit-addon-cutting is not installed.
-        ValueError: If the width or subexperiment limit is invalid, a circuit
-            to be cut has non-terminal measurements or classically controlled
-            operations, or no cut fits the width or subexperiment limit.
+        ValueError: If a width, search, or subexperiment limit is invalid, a
+            circuit to be cut has non-terminal measurements or classically
+            controlled operations, or no cut fits the width or subexperiment limit.
     """
     width_limit = validate_integral(
         "max_subcircuit_qubits", max_subcircuit_qubits, positive=True
     )
-    circuit, marked = _expose_defined_operations(circuit, _has_explicit_cuts)
-    if circuit.num_qubits <= width_limit and not marked:
-        return None
     max_subexperiments = validate_integral(
         "max_subexperiments", max_subexperiments, positive=True
     )
+    max_backjumps = _validate_cut_search_limits(max_backjumps, max_gamma)
+    circuit, marked = _prepare_explicit_cuts(circuit)
+    if circuit.num_qubits <= width_limit and not marked:
+        return None
 
     try:
         import qiskit_addon_cutting as addon
@@ -1142,10 +1187,10 @@ def combine_subexperiment_metrics(
     """Describe a cut candidate by its compiled subexperiments.
 
     Every subexperiment is an independent circuit on the device, so per-shot
-    quality is that of the worst one: structural metrics and
-    ``estimated_error`` are the maxima.  ``compile_time_s`` is the total, and
-    the cut's own description -- notably ``sampling_overhead``, the factor by
-    which shots must grow for the same precision -- is merged in.
+    quality is that of the worst one. Structural metrics use their maxima,
+    and ``estimated_error`` is the largest finite estimate or ``None``.
+    ``compile_time_s`` is the total, and the cut's description is merged in,
+    including ``sampling_overhead`` for the shot cost at equal precision.
 
     Args:
         metrics: Compile metrics of every subexperiment.
@@ -1160,9 +1205,9 @@ def combine_subexperiment_metrics(
     if not metrics:
         raise ValueError("a cutting experiment needs at least one subexperiment")
     errors = [
-        float(m["estimated_error"])
+        error
         for m in metrics
-        if isinstance(m.get("estimated_error"), (int, float))
+        if (error := finite_float_or_none(m.get("estimated_error"))) is not None
     ]
     combined: Dict[str, Any] = {
         "compile_time_s": float(
@@ -1465,8 +1510,10 @@ def run_cutting_experiment(
             ``experiment.subexperiments``, with disjoint classical registers.
         backend: Backend to run on.
         shots: Shots per subexperiment.
-        seed (default: None): Non-negative base simulator seed. Each backend job
-            uses a separate deterministic seed when the backend supports seeding.
+        seed (default: None): Non-negative base simulator seed. If omitted, use
+            a non-negative seed configured on the backend when available. Each
+            backend job uses a separate deterministic seed when the backend
+            supports seeding and a base seed was supplied or configured.
 
     Returns:
         The reconstructed Z-parity over the final measured classical slots.
@@ -1474,15 +1521,19 @@ def run_cutting_experiment(
     Raises:
         ValueError: If the original circuit measured nothing, compiled
             partitions or reconstruction readouts do not match the experiment,
-            compiled registers overlap, an execution failed, or a subexperiment
-            with measurements or a potentially nonzero classical QPD flag has
-            no complete and valid readout.
+            compiled registers overlap, shots or seed are invalid, an execution
+            failed, or a subexperiment with measurements or a potentially
+            nonzero classical QPD flag has no complete and valid readout.
     """
     if not experiment.measured_qubits:
         raise ValueError(
             "Circuit has no measurements, so a cut execution has nothing to "
             "reconstruct."
         )
+    shots = validate_integral("shots", shots, positive=True)
+    base_seed = (
+        None if seed is None else validate_integral("seed", seed, non_negative=True)
+    )
     _validate_compiled_subexperiments(experiment, compiled)
     from qiskit.primitives import BackendSamplerV2
     from qiskit.providers import BackendV2, Options
@@ -1505,15 +1556,24 @@ def run_cutting_experiment(
         ]
         for label in experiment.subexperiments
     }
-    shots = validate_integral("shots", shots, positive=True)
     options = {"default_shots": shots}
-    base_seed = (
-        None if seed is None else validate_integral("seed", seed, non_negative=True)
-    )
     original_run = runnable.run
     optional_kwargs = {"seed_simulator": base_seed, "memory": True}
     supported_kwargs = _prepare_run_kwargs(original_run, optional_kwargs)
     unsupported_kwargs = optional_kwargs.keys() - supported_kwargs.keys()
+    if base_seed is None and "seed_simulator" in supported_kwargs:
+        backend_options = getattr(runnable, "options", None)
+        configured_seed = (
+            backend_options.get("seed_simulator")
+            if isinstance(backend_options, Mapping)
+            else getattr(backend_options, "seed_simulator", None)
+        )
+        if configured_seed is not None:
+            # Some providers use a negative seed to request random seeding.
+            with suppress(ValueError):
+                base_seed = validate_integral(
+                    "seed_simulator", configured_seed, non_negative=True
+                )
     backend_jobs = count()
 
     class SamplerBackend(BackendV2):
@@ -1590,9 +1650,13 @@ def evaluate_cutting_experiment(
     Returns:
         The metrics of ``combine_subexperiment_metrics``, plus
         ``cut_parity_expval`` and ``cut_shots_total`` after a run or
-        ``exec_error`` when the run failed.  When a subexperiment cannot be
-        compiled, ``compile_error`` together with the cut's description.
+        ``exec_error`` when the run failed. Compilation or metric aggregation
+        failures return ``compile_error`` together with the cut's description.
+
+    Raises:
+        ValueError: If ``execute`` is not a boolean.
     """
+    execute = validate_flag("execute", execute)
     compiled: Dict[Hashable, List[Any]] = {}
     sub_metrics: List[Mapping[str, Any]] = []
     try:
@@ -1602,10 +1666,10 @@ def evaluate_cutting_experiment(
                 sub_instances, sub_m = compile_subexperiment(sub)
                 compiled[label].append(sub_instances[0])
                 sub_metrics.append(sub_m)
+        m = combine_subexperiment_metrics(sub_metrics, experiment)
     except Exception as e:
         return {"compile_error": error_message(e), **experiment.metadata}
 
-    m = combine_subexperiment_metrics(sub_metrics, experiment)
     if execute:
         try:
             m["cut_parity_expval"] = run_cutting_experiment(

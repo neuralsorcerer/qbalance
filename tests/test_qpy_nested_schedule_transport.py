@@ -7,12 +7,15 @@
 import pytest
 from qiskit import QuantumCircuit, transpile
 from qiskit.circuit import (
+    CASE_DEFAULT,
     AnnotatedOperation,
+    BoxOp,
     Delay,
     Gate,
     Instruction,
     Measure,
     PowerModifier,
+    SwitchCaseOp,
 )
 from qiskit.circuit.library import HGate, XGate
 from qiskit.providers.fake_provider import GenericBackendV2
@@ -89,9 +92,39 @@ def test_qpy_preserves_a_nested_compiler_schedule(tmp_path, placement):
     restored_child = _embedded(restored, placement)
     assert _circuit_schedule(restored_child) == expected
     assert _circuit_schedule(_embedded(source, placement)) == expected
-    if placement in ("definition", "power", "nested_power"):
-        assert restored_child.name == child.name
+    assert restored_child.name == child.name
     assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+
+
+@pytest.mark.parametrize("width", [1, 72])
+def test_qpy_preserves_names_across_nested_switch_blocks(tmp_path, width):
+    value = 1 << (width - 1)
+    default = QuantumCircuit(1)
+    default.x(0)
+
+    def program(case_name, nested_name):
+        body = QuantumCircuit(1, name=nested_name)
+        body.h(0)
+        first = QuantumCircuit(1, name=case_name)
+        first.append(BoxOp(body), [0])
+        circuit = QuantumCircuit(1, width, name="switch_program")
+        operation = SwitchCaseOp(
+            circuit.cregs[0], [(value, first), (CASE_DEFAULT, default)]
+        )
+        circuit.append(operation, [0], [])
+        return circuit
+
+    source = program("circuit-317", "inside-box")
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+    cases = restored.data[0].operation.cases()
+    assert cases[value].name == "circuit-317"
+    assert cases[value].data[0].operation.blocks[0].name == "inside-box"
+    assert cases[CASE_DEFAULT].name == default.name
+    expected = fingerprint_circuit(source)
+    assert fingerprint_circuit(restored) == expected
+    assert fingerprint_circuit(program("circuit-318", "inside-box")) != expected
+    assert fingerprint_circuit(program("circuit-317", "other-box")) != expected
 
 
 def test_qpy_omits_a_stale_nested_schedule(tmp_path):

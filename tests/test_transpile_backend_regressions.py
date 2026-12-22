@@ -2932,6 +2932,151 @@ class _AlapScheduledBackend(BackendV2):
         return "alap"
 
 
+@pytest.mark.parametrize("local_override", [False, True])
+def test_compile_globally_timed_target_with_local_duration_precedence(local_override):
+    target = Target(num_qubits=2, dt=1e-9)
+    x_properties = {None: InstructionProperties(duration=8e-9, error=0.01)}
+    if local_override:
+        x_properties[(0,)] = InstructionProperties(duration=4e-9, error=0.02)
+    target.add_instruction(XGate(), x_properties)
+    target.add_instruction(
+        CXGate(), {None: InstructionProperties(duration=24e-9, error=0.03)}
+    )
+    target.add_instruction(
+        Measure(), {None: InstructionProperties(duration=16e-9, error=0)}
+    )
+    target.add_instruction(Delay(Parameter("duration")), {None: None})
+    circuit = QuantumCircuit(2, 1, global_phase=0.23)
+    circuit.x(0)
+    circuit.cx(0, 1)
+    circuit.x(1)
+    circuit.measure(1, 0)
+    spec = StrategySpec(optimization_level=0, layout_method="trivial")
+    ideal = Operator(without_final_measurements(circuit)).data
+
+    unscheduled, _ = pipeline.compile_one(circuit, SimpleNamespace(target=target), spec)
+    assert getattr(unscheduled, "op_start_times", None) is None
+    assert Operator(without_final_measurements(unscheduled)).data == pytest.approx(
+        ideal, abs=1e-14
+    )
+
+    backend = _AlapScheduledBackend(target)
+    for global_ticks in (8, 12):
+        target.update_instruction_properties(
+            "x", None, InstructionProperties(duration=global_ticks * 1e-9, error=0.01)
+        )
+        compiled, metrics = pipeline.compile_one(circuit, backend, spec)
+        starts = [
+            start
+            for entry, start in zip(compiled.data, compiled.op_start_times, strict=True)
+            if not isinstance(entry.operation, Delay)
+        ]
+        first = 4 if local_override else global_ticks
+        assert starts == [0, first, first + 24, first + 24 + global_ticks]
+        assert compiled._unit == "dt"
+        assert compiled._duration == first + 24 + global_ticks + 16
+        assert metrics["estimated_error"] == pytest.approx(
+            1 - (0.98 if local_override else 0.99) * 0.97 * 0.99
+        )
+        assert target.durations().get("x", [0]) == first
+        assert target.durations().get("x", [1]) == global_ticks
+        assert Operator(without_final_measurements(compiled)).data == pytest.approx(
+            ideal, abs=1e-14
+        )
+
+
+@pytest.mark.parametrize("measurement_twirling", [False, True])
+def test_preset_and_rescheduling_use_a_globally_timed_alias(measurement_twirling):
+    target = Target(num_qubits=2, dt=1e-9)
+    target.add_instruction(XGate(), {None: None})
+    target.add_instruction(
+        XGate(),
+        {None: InstructionProperties(duration=8e-9, error=0.01)},
+        name="native_x",
+    )
+    target.add_instruction(
+        Measure(), {(1,): InstructionProperties(duration=16e-9, error=0)}
+    )
+    target.add_instruction(Delay(Parameter("duration")), {None: None})
+    circuit = QuantumCircuit(2, 1)
+    circuit.x(1)
+    circuit.measure(1, 0)
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        _AlapScheduledBackend(target),
+        StrategySpec(
+            optimization_level=0,
+            layout_method="trivial",
+            measurement_twirling=measurement_twirling,
+            seed_suppression=0,
+        ),
+    )
+
+    operations = [
+        (entry.operation.name, start)
+        for entry, start in zip(compiled.data, compiled.op_start_times, strict=True)
+        if not isinstance(entry.operation, Delay)
+    ]
+    assert operations == (
+        [("native_x", 0), ("native_x", 8), ("measure", 16)]
+        if measurement_twirling
+        else [("native_x", 0), ("measure", 8)]
+    )
+    assert compiled._unit == "dt"
+    assert compiled._duration == (32 if measurement_twirling else 24)
+    assert metrics["estimated_error"] == pytest.approx(
+        1 - 0.99 ** (2 if measurement_twirling else 1)
+    )
+
+
+@pytest.mark.parametrize(
+    ("with_dd", "dt"),
+    [
+        pytest.param(False, None, id="seconds"),
+        pytest.param(False, 1e-9, id="ticks"),
+        pytest.param(True, 1e-9, id="dd"),
+    ],
+)
+def test_suppression_schedules_global_durations(with_dd, dt):
+    target = Target(num_qubits=2, dt=dt, pulse_alignment=4, acquire_alignment=8)
+    target.add_instruction(XGate(), {None: InstructionProperties(duration=8e-9)})
+    target.add_instruction(Measure(), {None: InstructionProperties(duration=16e-9)})
+    target.add_instruction(Delay(Parameter("duration")), {None: None})
+    circuit = QuantumCircuit(2, 1, global_phase=0.37)
+    circuit.x(1)
+    circuit.delay(64, 1, unit="ns")
+    circuit.measure(1, 0)
+    manager = (
+        build_dd_pass_manager(SimpleNamespace(target=target), "XX")
+        if with_dd
+        else build_timing_pass_manager(target)
+    )
+
+    compiled = manager.run(circuit)
+
+    operations = [
+        (entry.operation.name, start)
+        for entry, start in zip(compiled.data, compiled.op_start_times, strict=True)
+        if not isinstance(entry.operation, Delay)
+    ]
+    expected = (
+        [("x", 0), ("x", 20), ("x", 52), ("measure", 72)]
+        if with_dd
+        else [("x", 0), ("measure", 72)]
+    )
+    scale = 1e-9 if dt is None else 1
+    assert [name for name, _ in operations] == [name for name, _ in expected]
+    assert [start for _, start in operations] == pytest.approx(
+        [start * scale for _, start in expected], abs=1e-22
+    )
+    assert compiled._unit == ("s" if dt is None else "dt")
+    assert compiled._duration == pytest.approx(88 * scale, abs=1e-22)
+    assert Operator(without_final_measurements(compiled)).data == pytest.approx(
+        Operator(without_final_measurements(circuit)).data, abs=1e-14
+    )
+
+
 class _BackendWithDurationOverride(_AlapScheduledBackend):
     def __init__(self, target, x_duration):
         super().__init__(target)
@@ -2954,7 +3099,11 @@ class _ProviderASAPScheduleAnalysis(ASAPScheduleAnalysis):
 
 
 def _install_backend_duration_scheduler(
-    monkeypatch, *, use_override, override_scheduler=ALAPScheduleAnalysis
+    monkeypatch,
+    *,
+    use_override,
+    override_scheduler=ALAPScheduleAnalysis,
+    pad_with_target=False,
 ):
     from qiskit.passmanager import ConditionalController
     from qiskit.transpiler.preset_passmanagers.builtin_plugins import (
@@ -2974,13 +3123,135 @@ def _install_backend_duration_scheduler(
                 ),
                 (
                     PadDelay(durations=config.instruction_durations)
-                    if use_override
+                    if use_override and not pad_with_target
                     else PadDelay(target=config.target)
                 ),
             ]
         )
 
     monkeypatch.setattr(AlapSchedulingPassManager, "pass_manager", scheduling)
+
+
+@pytest.mark.parametrize("wires", [None, (0,)], ids=["global", "local"])
+@pytest.mark.parametrize("target_ticks, scheduler_ticks", [(20, 4), (4, 12)])
+def test_target_padding_uses_the_selected_provider_duration(
+    monkeypatch, wires, target_ticks, scheduler_ticks
+):
+    target = Target(num_qubits=1, dt=1e-9)
+    target.add_instruction(
+        XGate(), {wires: InstructionProperties(duration=target_ticks * 1e-9)}
+    )
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8e-9)})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    _install_backend_duration_scheduler(
+        monkeypatch, use_override=True, pad_with_target=True
+    )
+
+    compiled, _ = pipeline.compile_one(
+        circuit,
+        _BackendWithDurationOverride(target, scheduler_ticks),
+        StrategySpec(optimization_level=0),
+    )
+
+    assert [entry.operation.name for entry in compiled.data] == ["x", "measure"]
+    assert compiled.op_start_times == [0, scheduler_ticks]
+    assert compiled._unit == "dt"
+    assert compiled._duration == scheduler_ticks + 8
+    assert target.durations().get("x", [0]) == target_ticks
+    assert BasicSimulator().run(compiled, shots=8).result().get_counts() == {"1": 8}
+
+
+@pytest.mark.parametrize("scheduler", [ALAPScheduleAnalysis, ASAPScheduleAnalysis])
+@pytest.mark.parametrize("time_alias", [False, True])
+def test_schedule_uses_a_supported_gate_timed_by_the_active_provider(
+    monkeypatch, scheduler, time_alias
+):
+    from qiskit.passmanager import ConditionalController
+    from qiskit.transpiler.preset_passmanagers.builtin_plugins import (
+        AlapSchedulingPassManager,
+    )
+
+    target = Target(num_qubits=1, dt=1e-9)
+    target.add_instruction(XGate(), {(0,): InstructionProperties(error=0.03)})
+    target.add_instruction(
+        XGate(),
+        {(0,): InstructionProperties(duration=12e-9, error=0.17)},
+        name="native_x",
+    )
+    target.add_instruction(
+        Measure(), {(0,): InstructionProperties(duration=8e-9, error=0)}
+    )
+    native = InstructionDurations(
+        [("x", (0,), 4, "dt"), ("measure", (0,), 8, "dt")], dt=1e-9
+    )
+    aliased = InstructionDurations(native, dt=native.dt)
+    aliased.update([("native_x", (0,), 12, "dt")])
+
+    def scheduling(plugin, config, optimization_level=None):
+        return PassManager(
+            [
+                ConditionalController(
+                    scheduler(native), condition=lambda _: not time_alias
+                ),
+                ConditionalController(
+                    scheduler(aliased), condition=lambda _: time_alias
+                ),
+                PadDelay(target=target),
+            ]
+        )
+
+    monkeypatch.setattr(AlapSchedulingPassManager, "pass_manager", scheduling)
+    circuit = QuantumCircuit(1, 1, global_phase=0.37)
+    circuit.x(0, label="logical pulse")
+    circuit.measure(0, 0)
+
+    compiled, metrics = pipeline.compile_one(
+        circuit, _AlapScheduledBackend(target), StrategySpec(optimization_level=0)
+    )
+
+    pulse, measurement = compiled.data
+    assert pulse.operation.name == ("native_x" if time_alias else "x")
+    assert pulse.operation.label == "logical pulse"
+    assert isinstance(measurement.operation, Measure)
+    assert compiled.op_start_times == [0, 12 if time_alias else 4]
+    assert compiled._duration == (20 if time_alias else 12)
+    assert metrics["estimated_error"] == pytest.approx(0.17 if time_alias else 0.03)
+    assert Operator(without_final_measurements(compiled)).data == pytest.approx(
+        Operator(without_final_measurements(circuit)).data, abs=1e-14
+    )
+
+
+def test_schedule_does_not_restore_an_unsupported_native_name(monkeypatch):
+    from qiskit.transpiler.preset_passmanagers.builtin_plugins import (
+        AlapSchedulingPassManager,
+    )
+
+    target = Target(num_qubits=1, dt=1e-9)
+    target.add_instruction(
+        XGate(),
+        {(0,): InstructionProperties(duration=12e-9)},
+        name="native_x",
+    )
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8e-9)})
+    durations = InstructionDurations(
+        [("x", (0,), 4, "dt"), ("measure", (0,), 8, "dt")], dt=1e-9
+    )
+
+    def scheduling(plugin, config, optimization_level=None):
+        return PassManager([ALAPScheduleAnalysis(durations), PadDelay(target=target)])
+
+    monkeypatch.setattr(AlapSchedulingPassManager, "pass_manager", scheduling)
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+
+    with pytest.raises(TranspilerError, match="Duration of native_x"):
+        pipeline.compile_one(
+            circuit, _AlapScheduledBackend(target), StrategySpec(optimization_level=0)
+        )
 
 
 @pytest.mark.parametrize(
@@ -3098,6 +3369,246 @@ def test_scheduler_preserves_target_durations_for_newly_inserted_pulses(monkeypa
     assert compiled._duration == 20
 
 
+@pytest.mark.parametrize("custom_table", ["preset", "target"])
+@pytest.mark.parametrize("suppression_mode", ["measurement-twirl", "dd"])
+def test_suppression_combines_custom_scheduler_and_target_lookups(
+    monkeypatch, custom_table, suppression_mode
+):
+    from qiskit.transpiler.preset_passmanagers.builtin_plugins import (
+        AlapSchedulingPassManager,
+    )
+
+    class ProviderDurations(InstructionDurations):
+        def get(self, inst, qubits, unit="dt", parameters=None):
+            name = getattr(inst, "name", inst)
+            if name == customized_name:
+                return calibrated.get(name, qubits, unit=unit)
+            return super().get(inst, qubits, unit=unit, parameters=parameters)
+
+    class ProviderTarget(Target):
+        def durations(self):
+            return target_durations
+
+    dt = 1e-9
+    customized_name, customized_ticks = (
+        ("measure", 20) if custom_table == "preset" else ("x", 8)
+    )
+    calibrated = InstructionDurations(
+        [(customized_name, (0,), customized_ticks, "dt")], dt=dt
+    )
+    if custom_table == "preset":
+        target = Target(num_qubits=1, dt=dt)
+        selected_durations = ProviderDurations([("measure", (0,), 12, "dt")], dt=dt)
+    else:
+        target = ProviderTarget(num_qubits=1, dt=dt)
+        target_durations = ProviderDurations([("x", (0,), 4, "dt")], dt=dt)
+        selected_durations = InstructionDurations([("measure", (0,), 20, "dt")], dt=dt)
+    target.add_instruction(XGate(), {(0,): InstructionProperties(duration=8e-9)})
+    target.add_instruction(ZGate(), {(0,): InstructionProperties(duration=8e-9)})
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=16e-9)})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+
+    def scheduling(plugin, config, optimization_level=None):
+        return PassManager(
+            [ALAPScheduleAnalysis(selected_durations), PadDelay(target=target)]
+        )
+
+    monkeypatch.setattr(AlapSchedulingPassManager, "pass_manager", scheduling)
+    dd = suppression_mode == "dd"
+    circuit = QuantumCircuit(1, 1, global_phase=0.37)
+    if dd:
+        selected_durations.update([("z", (0,), 8, "dt")])
+        circuit.z(0)
+        circuit.delay(64, 0)
+    circuit.measure(0, 0)
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        _AlapScheduledBackend(target),
+        StrategySpec(
+            optimization_level=0,
+            measurement_twirling=not dd,
+            seed_suppression=0,
+            dynamical_decoupling=dd,
+            dd_sequence="XX",
+        ),
+    )
+
+    operations = [
+        (entry.operation.name, start)
+        for entry, start in zip(compiled.data, compiled.op_start_times, strict=True)
+        if not isinstance(entry.operation, Delay)
+    ]
+    assert operations == (
+        [("z", 0), ("x", 20), ("x", 52), ("measure", 72)]
+        if dd
+        else [("x", 0), ("measure", 8)]
+    )
+    assert compiled._duration == (92 if dd else 28)
+    assert compiled._unit == "dt"
+    assert metrics["dd_applied"] is dd
+    assert metrics["measurement_flip_map"] == ({} if dd else {0: 1})
+    counts = BasicSimulator().run(compiled, shots=8).result().get_counts()
+    assert apply_measurement_untwirl_counts(
+        counts, metrics["measurement_flip_map"]
+    ) == {"0": 8}
+
+
+@pytest.mark.parametrize("mode", ["keep-preset", "repair", "twirl", "twirl-with-delay"])
+def test_schedule_validation_and_rebuild_match_the_stock_duration_lookup(
+    monkeypatch, mode
+):
+    from qiskit.transpiler.preset_passmanagers.builtin_plugins import (
+        AlapSchedulingPassManager,
+    )
+
+    class ProviderDurations(InstructionDurations):
+        def get(self, inst, qubits, unit="dt", parameters=None):
+            # Providers can offer a separate instruction-specific lookup.
+            if isinstance(inst, XGate):
+                return target.durations().get(inst, qubits, unit=unit)
+            return super().get(inst, qubits, unit=unit, parameters=parameters)
+
+    keep_preset = mode == "keep-preset"
+    target = Target(
+        num_qubits=1,
+        dt=1e-9,
+        pulse_alignment=1 if keep_preset else 4,
+        acquire_alignment=1 if keep_preset else 8,
+    )
+    target.add_instruction(XGate(), {(0,): InstructionProperties(duration=20e-9)})
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8e-9)})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    durations = ProviderDurations(
+        [("x", (0,), 4, "dt"), ("measure", (0,), 8, "dt")], dt=target.dt
+    )
+
+    def scheduling(plugin, config, optimization_level=None):
+        return PassManager([ALAPScheduleAnalysis(durations), PadDelay(target=target)])
+
+    monkeypatch.setattr(AlapSchedulingPassManager, "pass_manager", scheduling)
+    if keep_preset:
+
+        def unexpected_rebuild(*args, **kwargs):
+            pytest.fail("duration validation rejected a valid named schedule")
+
+        monkeypatch.setattr(pipeline, "build_timing_pass_manager", unexpected_rebuild)
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    with_delay = mode == "twirl-with-delay"
+    if with_delay:
+        hold = Parameter("hold")
+        circuit.delay(hold + 2, 0, unit="ns")
+        circuit.assign_parameters({hold: 6}, inplace=True)
+    circuit.measure(0, 0)
+    twirl = mode in ("twirl", "twirl-with-delay")
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        _AlapScheduledBackend(target),
+        StrategySpec(
+            optimization_level=0, measurement_twirling=twirl, seed_suppression=0
+        ),
+    )
+
+    expected_operations = {
+        "keep-preset": ["x", "measure"],
+        "repair": ["x", "delay", "measure"],
+        "twirl": ["x", "x", "measure"],
+        "twirl-with-delay": ["x", "delay", "x", "measure"],
+    }
+    assert [entry.operation.name for entry in compiled.data] == expected_operations[
+        mode
+    ]
+    expected_starts = [0, 4] if keep_preset else [0, 4, 8]
+    if with_delay:
+        expected_starts = [0, 4, 12, 16]
+    assert compiled.op_start_times == expected_starts
+    assert compiled._unit == "dt"
+    assert compiled._duration == expected_starts[-1] + 8
+    if mode == "repair" or with_delay:
+        delay = compiled.data[1].operation
+        assert delay.unit == "dt"
+        assert delay.duration == (8 if with_delay else 4)
+    assert durations.get("x", 0) == 4
+    assert durations.get(XGate(), 0) == target.durations().get("x", 0) == 20
+    counts = BasicSimulator().run(compiled, shots=8).result().get_counts()
+    assert apply_measurement_untwirl_counts(
+        counts, metrics["measurement_flip_map"]
+    ) == {"1": 8}
+
+
+@pytest.mark.parametrize("measurement_twirl", [False, True], ids=["manager", "twirl"])
+@pytest.mark.parametrize("unit", ["dt", "s"])
+def test_timing_rebuild_resolves_bound_provider_durations(
+    monkeypatch, unit, measurement_twirl
+):
+    from qiskit.transpiler.preset_passmanagers.builtin_plugins import (
+        AlapSchedulingPassManager,
+    )
+
+    class ProviderDurations(InstructionDurations):
+        def get(self, inst, qubits, unit="dt", parameters=None):
+            if getattr(inst, "name", inst) == "x" and unit == "s":
+                return bound_duration
+            return super().get(inst, qubits, unit=unit, parameters=parameters)
+
+    dt = 1e-9
+    scale = 1 if unit == "dt" else dt
+    offset = Parameter("calibration_offset")
+    bound_duration = (offset + 3 * scale).bind({offset: scale})
+    durations = (
+        InstructionDurations(
+            [("x", (0,), bound_duration, "dt"), ("measure", (0,), 8, "dt")], dt=dt
+        )
+        if unit == "dt"
+        else ProviderDurations([("x", (0,), 40e-9, "s"), ("measure", (0,), 8e-9, "s")])
+    )
+    target = Target(num_qubits=1, dt=dt, pulse_alignment=4, acquire_alignment=8)
+    target.add_instruction(XGate(), {(0,): InstructionProperties(duration=12e-9)})
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8e-9)})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    circuit = QuantumCircuit(1, 1)
+
+    if measurement_twirl:
+
+        def scheduling(plugin, config, optimization_level=None):
+            return PassManager(
+                [ALAPScheduleAnalysis(durations), PadDelay(target=target)]
+            )
+
+        monkeypatch.setattr(AlapSchedulingPassManager, "pass_manager", scheduling)
+        circuit.measure(0, 0)
+        compiled, metrics = pipeline.compile_one(
+            circuit,
+            _AlapScheduledBackend(target),
+            StrategySpec(
+                optimization_level=0, measurement_twirling=True, seed_suppression=0
+            ),
+        )
+        assert metrics["measurement_flip_map"] == {0: 1}
+    else:
+        circuit.x(0)
+        circuit.measure(0, 0)
+        compiled = build_timing_pass_manager(target, durations=durations).run(circuit)
+
+    assert [entry.operation.name for entry in compiled.data] == [
+        "x",
+        "delay",
+        "measure",
+    ]
+    assert compiled.op_start_times == pytest.approx(
+        [0, 4 * scale, 8 * scale], abs=1e-22
+    )
+    assert compiled._duration == pytest.approx(16 * scale, abs=1e-22)
+    assert compiled._unit == unit
+    delay = compiled.data[1].operation
+    assert delay.unit == unit
+    assert delay.duration == pytest.approx(4 * scale, abs=1e-22)
+    assert durations.get("x", 0, unit=unit) is bound_duration
+    assert BasicSimulator().run(compiled, shots=8).result().get_counts() == {"1": 8}
+
+
 def test_suppression_respects_a_provider_scheduler_with_custom_duration_lookup(
     monkeypatch,
 ):
@@ -3137,6 +3648,251 @@ def test_suppression_respects_a_provider_scheduler_with_custom_duration_lookup(
     assert metrics["measurement_flip_map"] == {0: 1}
     assert compiled.op_start_times == [0, 12, 24]
     assert compiled._duration == 32
+
+
+@pytest.mark.parametrize("target_clock", [True, False], ids=["target-dt", "table-dt"])
+@pytest.mark.parametrize("mode", ["timing", "dd", "preset", "preset-dd", "twirl"])
+@pytest.mark.parametrize(
+    "untimed_alias", [False, True], ids=["native", "untimed-alias"]
+)
+def test_suppression_pads_with_the_provider_targets_effective_table(
+    target_clock, mode, untimed_alias
+):
+    class ProviderTarget(Target):
+        def durations(self):
+            return durations
+
+    dt = 1e-9
+    durations = InstructionDurations(
+        [("x", (0,), 8, "dt"), ("measure", (0,), 8, "dt")], dt=dt
+    )
+    target = ProviderTarget(
+        num_qubits=1,
+        dt=dt if target_clock else None,
+        pulse_alignment=4,
+        acquire_alignment=8,
+    )
+    calibration = InstructionProperties(duration=4e-9)
+    target.add_instruction(XGate(), {(0,): None if untimed_alias else calibration})
+    if untimed_alias:
+        target.add_instruction(XGate(), {(0,): calibration}, name="x_fast")
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8e-9)})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    backend = _AlapScheduledBackend(target)
+    circuit = QuantumCircuit(1, 1, global_phase=0.37)
+    circuit.x(0)
+    use_dd = mode in {"dd", "preset-dd"}
+    if use_dd:
+        circuit.delay(64, 0)
+    circuit.measure(0, 0)
+
+    if mode == "timing":
+        compiled = build_timing_pass_manager(target).run(circuit)
+    elif mode == "dd":
+        compiled = build_dd_pass_manager(backend, "XX").run(circuit)
+    else:
+        compiled, metrics = pipeline.compile_one(
+            circuit,
+            backend,
+            StrategySpec(
+                optimization_level=0,
+                dynamical_decoupling=use_dd,
+                dd_sequence="XX",
+                measurement_twirling=mode == "twirl",
+                seed_suppression=0,
+            ),
+        )
+        assert metrics["dd_applied"] is use_dd
+        assert metrics["measurement_flip_map"] == ({0: 1} if mode == "twirl" else {})
+        if mode == "twirl":
+            counts = BasicSimulator().run(compiled, shots=8).result().get_counts()
+            assert apply_measurement_untwirl_counts(
+                counts, metrics["measurement_flip_map"]
+            ) == {"1": 8}
+
+    if use_dd:
+        expected_names = ["x", "delay", "x", "delay", "x", "delay", "measure"]
+        expected_starts = [0, 8, 20, 28, 52, 60, 72]
+        expected_delays = [12, 24, 12]
+    elif mode == "twirl":
+        expected_names = ["x", "x", "measure"]
+        expected_starts = [0, 8, 16]
+        expected_delays = []
+    else:
+        expected_names = ["x", "measure"]
+        expected_starts = [0, 8]
+        expected_delays = []
+    assert [entry.operation.name for entry in compiled.data] == expected_names
+    assert compiled.op_start_times == expected_starts
+    assert compiled._unit == "dt"
+    assert compiled._duration == expected_starts[-1] + 8
+    assert [
+        entry.operation.duration
+        for entry in compiled.data
+        if isinstance(entry.operation, Delay)
+    ] == expected_delays
+    assert target.durations() is durations
+    assert durations.get("x", 0) == 8
+    if untimed_alias:
+        assert target["x"][(0,)] is None
+        assert target["x_fast"][(0,)].duration == 4e-9
+    else:
+        assert target["x"][(0,)].duration == 4e-9
+    if mode != "twirl":
+        assert Operator(without_final_measurements(compiled)).data == pytest.approx(
+            Operator(without_final_measurements(circuit)).data, abs=1e-14
+        )
+
+
+@pytest.mark.parametrize("source", ["preset", "target", "target-clock-in-table"])
+@pytest.mark.parametrize("backing_ticks", [4, 40], ids=["short-row", "long-row"])
+def test_dd_uses_provider_pulse_lengths_instead_of_their_backing_rows(
+    monkeypatch, source, backing_ticks
+):
+    from qiskit.transpiler.preset_passmanagers.builtin_plugins import (
+        AlapSchedulingPassManager,
+    )
+
+    class ProviderDurations(InstructionDurations):
+        def get(self, inst, qubits, unit="dt", parameters=None):
+            if getattr(inst, "name", inst) == "x":
+                return calibrated.get("x", qubits, unit=unit)
+            return super().get(inst, qubits, unit=unit, parameters=parameters)
+
+    class ProviderTarget(Target):
+        def durations(self):
+            return durations
+
+    dt = 1e-9
+    calibrated = InstructionDurations([("x", (0,), 8, "dt")], dt=dt)
+    durations = ProviderDurations(
+        [("x", (0,), backing_ticks, "dt"), ("measure", (0,), 8, "dt")], dt=dt
+    )
+    target_type = Target if source == "preset" else ProviderTarget
+    target = target_type(
+        num_qubits=1,
+        dt=None if source == "target-clock-in-table" else dt,
+        pulse_alignment=4,
+        acquire_alignment=8,
+    )
+    target.add_instruction(XGate(), {(0,): InstructionProperties(duration=16e-9)})
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8e-9)})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    circuit = QuantumCircuit(1, 1, global_phase=0.37)
+    circuit.x(0)
+    circuit.delay(64, 0)
+    circuit.measure(0, 0)
+    backend = _AlapScheduledBackend(target)
+
+    if source == "preset":
+
+        def scheduling(plugin, config, optimization_level=None):
+            return PassManager(
+                [ALAPScheduleAnalysis(durations), PadDelay(target=target)]
+            )
+
+        monkeypatch.setattr(AlapSchedulingPassManager, "pass_manager", scheduling)
+        compiled, metrics = pipeline.compile_one(
+            circuit,
+            backend,
+            StrategySpec(
+                optimization_level=0, dynamical_decoupling=True, dd_sequence="XX"
+            ),
+        )
+        assert metrics["dd_applied"] is True
+        assert metrics["dd_sequence_applied"] == "XX"
+    else:
+        compiled = build_dd_pass_manager(backend, "XX").run(circuit)
+
+    assert [entry.operation.name for entry in compiled.data] == [
+        "x",
+        "delay",
+        "x",
+        "delay",
+        "x",
+        "delay",
+        "measure",
+    ]
+    assert compiled.op_start_times == [0, 8, 20, 28, 52, 60, 72]
+    assert [entry.operation.duration for entry in compiled.data[1:6:2]] == [12, 24, 12]
+    assert compiled._duration == 80
+    assert compiled._unit == "dt"
+    assert durations.duration_by_name_qubits["x", (0,)] == (backing_ticks, "dt")
+    assert target["x"][(0,)].duration == 16e-9
+    assert Operator(without_final_measurements(compiled)).data == pytest.approx(
+        Operator(without_final_measurements(circuit)).data, abs=1e-14
+    )
+
+
+@pytest.mark.parametrize("schedule_preset", [False, True], ids=["manager", "preset"])
+@pytest.mark.parametrize("bound", [True, False], ids=["bound", "unbound"])
+def test_dd_uses_only_bound_pulse_duration_expressions(
+    monkeypatch, schedule_preset, bound
+):
+    from qiskit.transpiler.preset_passmanagers.builtin_plugins import (
+        AlapSchedulingPassManager,
+    )
+
+    ticks = Parameter("ticks")
+    x_duration = ticks + 3
+    if bound:
+        x_duration = x_duration.bind({ticks: 1})
+    dt = 1e-9
+    durations = InstructionDurations(
+        [
+            ("x", (0,), x_duration, "dt"),
+            ("y", (0,), 4, "dt"),
+            ("z", (0,), 8, "dt"),
+            ("measure", (0,), 8, "dt"),
+        ],
+        dt=dt,
+    )
+    target = Target(num_qubits=1, dt=dt, pulse_alignment=4, acquire_alignment=8)
+    for pulse in (XGate(), YGate()):
+        target.add_instruction(pulse, {(0,): InstructionProperties(duration=4e-9)})
+    target.add_instruction(ZGate(), {(0,): InstructionProperties(duration=8e-9)})
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8e-9)})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    circuit = QuantumCircuit(1, 1, global_phase=0.37)
+    circuit.z(0)
+    circuit.delay(64, 0)
+    circuit.measure(0, 0)
+    backend = _AlapScheduledBackend(target)
+    expected_pulse = "x" if bound else "y"
+
+    if schedule_preset:
+
+        def scheduling(plugin, config, optimization_level=None):
+            return PassManager(
+                [ALAPScheduleAnalysis(durations), PadDelay(target=target)]
+            )
+
+        monkeypatch.setattr(AlapSchedulingPassManager, "pass_manager", scheduling)
+        compiled, metrics = pipeline.compile_one(
+            circuit,
+            backend,
+            StrategySpec(
+                optimization_level=0, dynamical_decoupling=True, dd_sequence="XX"
+            ),
+        )
+        assert metrics["dd_applied"] is True
+        assert metrics["dd_sequence_applied"] == expected_pulse.upper() * 2
+    else:
+        compiled = build_dd_pass_manager(backend, "XX", durations=durations).run(
+            circuit
+        )
+
+    assert [
+        (entry.operation.name, start)
+        for entry, start in zip(compiled.data, compiled.op_start_times, strict=True)
+        if not isinstance(entry.operation, Delay)
+    ] == [("z", 0), (expected_pulse, 20), (expected_pulse, 56), ("measure", 72)]
+    assert compiled._duration == 80
+    assert compiled._unit == "dt"
+    assert durations.get("x", 0) is x_duration
+    assert Operator(without_final_measurements(compiled)).data == pytest.approx(
+        Operator(without_final_measurements(circuit)).data, abs=1e-14
+    )
 
 
 @pytest.mark.parametrize("native_name", ["z", "drive_z"], ids=["canonical", "alias"])
@@ -3678,6 +4434,70 @@ def test_dd_keeps_off_grid_idle_windows_as_plain_delays():
     assert found_short_delay
     assert measurement_starts == [128, 128]
     assert BasicSimulator().run(compiled, shots=8).result().get_counts() == {"01": 8}
+
+
+@pytest.mark.parametrize("schedule_preset", [False, True], ids=["manager", "preset"])
+@pytest.mark.parametrize("window", ["room-for-echo", "short", "after-reset"])
+def test_dd_uses_the_aligned_interior_of_an_idle_window(schedule_preset, window):
+    target = Target(num_qubits=1, dt=1e-9, pulse_alignment=16, acquire_alignment=8)
+    target.add_instruction(XGate(), {(0,): InstructionProperties(duration=16e-9)})
+    for instruction in (ZGate(), Reset(), Measure()):
+        target.add_instruction(
+            instruction, {(0,): InstructionProperties(duration=8e-9)}
+        )
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    circuit = QuantumCircuit(1, 1, global_phase=0.37)
+    first = "reset" if window == "after-reset" else "z"
+    if first == "reset":
+        circuit.reset(0)
+    else:
+        circuit.z(0)
+    idle_ticks = 48 if window == "short" else 64
+    circuit.delay(idle_ticks, 0)
+    circuit.measure(0, 0)
+    expect_echo = window == "room-for-echo"
+    backend = _AlapScheduledBackend(target)
+
+    if schedule_preset:
+        compiled, metrics = pipeline.compile_one(
+            circuit,
+            backend,
+            StrategySpec(
+                optimization_level=0, dynamical_decoupling=True, dd_sequence="XX"
+            ),
+        )
+        assert metrics["dd_applied"] is expect_echo
+    else:
+        compiled = build_dd_pass_manager(backend, "XX").run(circuit)
+
+    assert [
+        (entry.operation.name, start)
+        for entry, start in zip(compiled.data, compiled.op_start_times, strict=True)
+    ] == (
+        [
+            (first, 0),
+            ("delay", 8),
+            ("x", 16),
+            ("delay", 32),
+            ("x", 48),
+            ("delay", 64),
+            ("measure", 72),
+        ]
+        if expect_echo
+        else [(first, 0), ("delay", 8), ("measure", idle_ticks + 8)]
+    )
+    assert [
+        entry.operation.duration
+        for entry in compiled.data
+        if isinstance(entry.operation, Delay)
+    ] == ([8, 16, 8] if expect_echo else [idle_ticks])
+    assert compiled._duration == idle_ticks + 16
+    assert compiled._unit == "dt"
+    if first == "z":
+        assert Operator(without_final_measurements(compiled)).data == pytest.approx(
+            Operator(without_final_measurements(circuit)).data, abs=1e-14
+        )
+    assert BasicSimulator().run(compiled, shots=8).result().get_counts() == {"0": 8}
 
 
 @pytest.mark.parametrize("dd", [False, True])
@@ -7265,6 +8085,137 @@ def test_public_pauli_twirl_preserves_routed_layout(target_aware):
         assert Operator.from_circuit(instance).data == pytest.approx(
             expected, abs=1e-14
         )
+
+
+def test_noop_pauli_twirls_keep_the_original_provider_schedule(monkeypatch):
+    from qiskit.transpiler.preset_passmanagers.builtin_plugins import (
+        AlapSchedulingPassManager,
+    )
+
+    target = Target(num_qubits=2, dt=1e-9)
+    pulse = InstructionProperties(duration=8e-9)
+    target.add_instruction(XGate(), {(0,): pulse, (1,): pulse})
+    target.add_instruction(Measure(), {(0,): pulse, (1,): pulse})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None, (1,): None})
+
+    def scheduling(plugin, config, optimization_level=None):
+        return PassManager(
+            [
+                ASAPScheduleAnalysis(target=target),
+                PadDelay(fill_very_end=False, target=target),
+            ]
+        )
+
+    monkeypatch.setattr(AlapSchedulingPassManager, "pass_manager", scheduling)
+    circuit = QuantumCircuit(2, 2, global_phase=0.37)
+    circuit.x(0)
+    circuit.delay(64, 0)
+    circuit.measure(range(2), range(2))
+    backend = _AlapScheduledBackend(target)
+
+    def unexpected_rebuild(*args, **kwargs):
+        pytest.fail("a no-op twirl replaced the provider's valid schedule")
+
+    monkeypatch.setattr(pipeline, "build_timing_pass_manager", unexpected_rebuild)
+    instances, metrics = pipeline.compile_ensemble(
+        circuit,
+        backend,
+        StrategySpec(
+            optimization_level=0, pauli_twirling=True, num_twirls=3, seed_suppression=42
+        ),
+    )
+
+    assert metrics["twirl_instances"] == len(instances) == 3
+    assert len({id(instance) for instance in instances}) == 3
+    for instance in instances:
+        assert [
+            (
+                entry.operation.name,
+                instance.find_bit(entry.qubits[0]).index,
+                start,
+            )
+            for entry, start in zip(instance.data, instance.op_start_times, strict=True)
+        ] == [("x", 0, 0), ("delay", 0, 8), ("measure", 0, 72), ("measure", 1, 0)]
+        assert instance._unit == "dt"
+        assert instance._duration == 80
+        assert instance.global_phase == circuit.global_phase
+        assert instance.layout.final_index_layout() == [0, 1]
+        assert BasicSimulator().run(instance, shots=8).result().get_counts() == {
+            "01": 8
+        }
+
+
+def test_pauli_twirl_clears_the_schedule_when_it_inserts_pulses():
+    target = Target(num_qubits=2, dt=1e-9)
+    target.add_instruction(CXGate(), {(0, 1): InstructionProperties(duration=16e-9)})
+    circuit = QuantumCircuit(2, global_phase=0.37)
+    circuit.cx(0, 1)
+    scheduled = build_timing_pass_manager(target).run(circuit)
+    original_starts = scheduled.op_start_times.copy()
+
+    (twirled,) = apply_pauli_twirling(scheduled, seed=42)
+
+    assert twirled.count_ops() != scheduled.count_ops()
+    assert getattr(twirled, "op_start_times", None) is None
+    assert twirled._duration is None
+    assert scheduled.op_start_times == original_starts
+    assert Operator(twirled).data == pytest.approx(Operator(circuit).data, abs=1e-14)
+
+
+@pytest.mark.parametrize("mode", ["direct", "target-aware", "compiled"])
+def test_pauli_twirl_preserves_nested_switch_labels(mode):
+    from qiskit.circuit import SwitchCaseOp
+    from qiskit.circuit.library import IGate
+
+    target = Target(num_qubits=2)
+    for gate in (IGate(), XGate(), YGate(), ZGate(), CXGate()):
+        target.add_instruction(gate)
+    target.add_instruction(SwitchCaseOp, name="switch_case")
+    leaf = QuantumCircuit(2, 1, global_phase=0.41)
+    leaf.cx(0, 1)
+    body = QuantumCircuit(2, 1)
+    body.append(SwitchCaseOp(body.clbits[0], [(0, leaf)], label="inner"), [1, 0], [0])
+    circuit = QuantumCircuit(2, 1, global_phase=0.37)
+    circuit.append(
+        SwitchCaseOp(circuit.clbits[0], [(0, body)], label="outer"), [0, 1], [0]
+    )
+
+    if mode == "compiled":
+        instances, _ = pipeline.compile_ensemble(
+            circuit,
+            SimpleNamespace(target=target),
+            StrategySpec(
+                optimization_level=0,
+                pauli_twirling=True,
+                num_twirls=3,
+                seed_suppression=15,
+            ),
+        )
+    else:
+        instances = apply_pauli_twirling(
+            circuit,
+            num_twirls=3,
+            seed=15,
+            target=target if mode == "target-aware" else None,
+        )
+
+    for instance in instances:
+        (outer,) = instance.data
+        (inner,) = outer.operation.blocks[0].data
+        assert outer.operation.label == "outer"
+        assert inner.operation.label == "inner"
+        assert outer.operation.target == instance.clbits[0]
+        assert inner.operation.target == outer.operation.blocks[0].clbits[0]
+        assert inner.qubits == tuple(reversed(outer.operation.blocks[0].qubits))
+        assert "replace_blocks" not in vars(outer.operation)
+        assert "replace_blocks" not in vars(inner.operation)
+        twirled_leaf = inner.operation.blocks[0]
+        assert len(twirled_leaf.data) > len(leaf.data)
+        assert Operator(twirled_leaf).data == pytest.approx(
+            Operator(leaf).data, abs=1e-14
+        )
+    assert circuit.data[0].operation.label == "outer"
+    assert body.data[0].operation.label == "inner"
 
 
 @pytest.mark.parametrize("h_qubits", [[], [1]])

@@ -20,7 +20,8 @@ from qbalance._decimal_values import _decimal_ratio, _parse_finite_decimal
 from qbalance.utils import _has_numpy_mask
 
 _FLOAT_DTYPE = np.dtype(float)
-_FLOAT_SIGNIFICAND_BITS = np.finfo(float).nmant + 1
+_FLOAT_SIGNIFICAND_BITS = int(np.finfo(float).nmant) + 1
+_LOW_SIGNIFICAND_BITS = (_FLOAT_SIGNIFICAND_BITS + 1) // 2
 
 
 def _normalized_cumsum(weights: np.ndarray) -> np.ndarray:
@@ -451,19 +452,76 @@ def _integer_masses(
     return result
 
 
-def _binary_coordinate_widths(grid: np.ndarray) -> tuple[np.ndarray, int]:
-    """Return exact integer widths and their common denominator."""
-    mantissas, exponents = np.frexp(grid)
-    units = np.ldexp(mantissas, _FLOAT_SIGNIFICAND_BITS).astype(np.int64)
-    floor = int(np.min(exponents, initial=_FLOAT_SIGNIFICAND_BITS))
-    shifts = exponents - floor
-    # Box the significands before shifting so the entire binary64 exponent
-    # range fits, including intervals that are wider than a finite float.
-    coordinates = np.asarray(
-        [unit << shift for unit, shift in zip(units.tolist(), shifts.tolist())],
-        dtype=object,
+def _binary_area_by_exponent(
+    units: np.ndarray, shifts: np.ndarray, heights: np.ndarray, power: int
+) -> int | None:
+    """Accumulate the integral on a binary grid in bounded integer arrays."""
+    if int(np.max(heights)) ** power >= 2**63:
+        return None
+
+    # Summation by parts moves the difference from the coordinates to the
+    # interval heights. Every coordinate is used once at its own exponent.
+    values = heights**2 if power == 2 else heights
+    change = np.empty_like(units)
+    change[0] = -values[0]
+    change[-1] = values[-1]
+    change[1:-1] = values[:-1] - values[1:]
+
+    # Split the signed significand into two pieces. Bound the absolute sum
+    # even if all coordinates share one exponent, so neither product nor
+    # addition can overflow int64 inside a bin.
+    split = 1 << _LOW_SIGNIFICAND_BITS
+    if int(np.max(np.abs(change))) * units.size * split >= 2**63:
+        return None
+    lower = np.zeros(int(np.max(shifts)) + 1, dtype=np.int64)
+    upper = np.zeros_like(lower)
+    np.add.at(lower, shifts, change * (units & (split - 1)))
+    np.add.at(upper, shifts, change * (units >> _LOW_SIGNIFICAND_BITS))
+    lower_totals: list[int] = lower.tolist()
+    upper_totals: list[int] = upper.tolist()
+    return sum(
+        (low + split * high) << shift
+        for shift, (low, high) in enumerate(
+            zip(lower_totals, upper_totals, strict=True)
+        )
     )
-    return np.diff(coordinates), 1 << (_FLOAT_SIGNIFICAND_BITS - floor)
+
+
+def _binary_area_ratio(
+    grid: np.ndarray, heights: np.ndarray, denominator: int, *, squared: bool
+) -> tuple[int, int]:
+    """Integrate exact binary64 interval widths against integer CDF gaps."""
+    power = 2 if squared else 1
+    denominator **= power
+    if np.all(np.abs(grid) < 2**62) and np.array_equal(grid, np.trunc(grid)):
+        # Integral coordinates in this range have differences that fit int64.
+        widths, coord_scale = np.diff(grid.astype(np.int64)), 1
+    else:
+        mantissas, exponents = np.frexp(grid)
+        units = np.ldexp(mantissas, _FLOAT_SIGNIFICAND_BITS).astype(np.int64)
+        floor = int(np.min(exponents, initial=_FLOAT_SIGNIFICAND_BITS))
+        shifts = exponents - floor
+        coord_scale = 1 << (_FLOAT_SIGNIFICAND_BITS - floor)
+        if heights.dtype == np.dtype(np.int64) and heights.size:
+            area = _binary_area_by_exponent(units, shifts, heights, power)
+            if area is not None:
+                return area, coord_scale * denominator
+        # Box coordinates when the exact products exceed the bin capacity.
+        widths = np.diff(units.astype(object) << shifts.astype(object))
+
+    if widths.dtype == heights.dtype == np.dtype(np.int64):
+        # Bound the nonnegative dot product by the largest term times the
+        # interval count. The bound also protects squaring the heights.
+        max_width = max(1, int(np.max(widths, initial=0)))
+        max_height = int(np.max(heights, initial=0))
+        if max_width * max(1, widths.size) * max_height**power < 2**63:
+            terms = heights**2 if squared else heights
+            return int(np.dot(widths, terms)), denominator
+
+    terms = heights.astype(object, copy=False) ** power if squared else heights
+    if widths.dtype.kind != "O" and terms.dtype.kind != "O":
+        widths = widths.astype(object)
+    return int(np.dot(widths, terms)), coord_scale * denominator
 
 
 def _binary_distance_ratio(
@@ -496,10 +554,9 @@ def _binary_distance_ratio(
     if metric == "ks":
         return int(np.max(np.abs(delta))), denominator
 
-    widths, coord_scale = _binary_coordinate_widths(grid)
-    if metric == "cvm":
-        return int(np.dot(widths, delta[:-1] ** 2)), coord_scale * denominator**2
-    return int(np.dot(widths, np.abs(delta[:-1]))), coord_scale * denominator
+    return _binary_area_ratio(
+        grid, np.abs(delta[:-1]), denominator, squared=metric == "cvm"
+    )
 
 
 def _rational_distance_ratio(
@@ -618,19 +675,10 @@ def _distance(
         area = width * (gap**2 if metric == "cvm" else gap)
         return _distance_as_float(area.numerator, area.denominator)
 
-    delta = numerator / denominator
-    float_info = np.finfo(float)
-    try:
-        result = _integrate_piecewise_constant(delta, grid, squared=metric == "cvm")
-    except ValueError:
-        # A rounded CDF can push an area just beyond float range even when
-        # the exact statistic fits. Validation already ran on these inputs.
-        return _exact_distance(a, b, wa, wb, metric)
-    # Round once from the exact integral near either limit of the float range.
-    # Integrating rounded CDFs can hide an overflow or round a small area to zero.
-    if result >= float_info.max / 2 or result < float_info.tiny:
-        return _exact_distance(a, b, wa, wb, metric)
-    return result
+    area_numerator, area_denominator = _binary_area_ratio(
+        grid, numerator[:-1], denominator, squared=metric == "cvm"
+    )
+    return _distance_as_float(area_numerator, area_denominator)
 
 
 def ks_1d(

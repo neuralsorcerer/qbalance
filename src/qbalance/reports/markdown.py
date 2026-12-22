@@ -23,9 +23,11 @@ def _code_span(value: str) -> str:
     text = " ".join(value.splitlines())
     longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
     fence = "`" * (longest + 1)
-    # Padding prevents a backtick at either end from extending the delimiter.
-    padding = " " if longest or (text.startswith(" ") and text.endswith(" ")) else ""
-    return f"{fence}{padding}{text}{padding}{fence}"
+    # CommonMark trims one surrounding space unless the span is all spaces.
+    # Padding also separates an embedded backtick from either delimiter.
+    if longest or (text.startswith(" ") and text.endswith(" ") and text.strip(" ")):
+        text = f" {text} "
+    return f"{fence}{text}{fence}"
 
 
 def _table_cell(value: str) -> str:

@@ -91,21 +91,23 @@ def decode_annotated_controls(operation: Any, records: Any) -> Any:
     return AnnotatedOperation(operation.base_op, modifiers)
 
 
-def encode_annotated_powers(operation: Any) -> tuple[Any, dict[str, int]]:
+def encode_annotated_powers(
+    operation: Any,
+) -> tuple[Any, dict[str, int], dict[str, int]]:
     from qiskit import QuantumCircuit
     from qiskit.circuit import AnnotatedOperation, Instruction, PowerModifier
 
     if type(operation) is not AnnotatedOperation:
-        return operation, {}
+        return operation, {}, {}
     records = {
         str(index): int(modifier.power)
         for index, modifier in enumerate(operation.modifiers)
-        if type(modifier) is PowerModifier
-        and isinstance(modifier.power, int)
-        and abs(modifier.power) >= _LARGE_POWER
+        if type(modifier) is PowerModifier and isinstance(modifier.power, int)
     }
-    if not records:
-        return operation, {}
+    if not any(abs(power) >= _LARGE_POWER for power in records.values()):
+        # Even an exactly representable float selects a different power
+        # algorithm in Qiskit. Save the source type for the QBalance reader.
+        return operation, {}, records
 
     modifiers = [
         PowerModifier(1.0) if str(index) in records else modifier
@@ -125,52 +127,55 @@ def encode_annotated_powers(operation: Any) -> tuple[Any, dict[str, int]]:
     return (
         Instruction(_POWER_CARRIER, body.num_qubits, body.num_clbits, [(body,)]),
         records,
+        {},
     )
 
 
-def decode_annotated_powers(carrier: Any, records: Any) -> Any:
+def decode_annotated_powers(carrier: Any, records: Any, *, opaque: bool = True) -> Any:
     from qiskit import QuantumCircuit
     from qiskit.circuit import AnnotatedOperation, Instruction, PowerModifier
 
+    annotation = carrier
+    if opaque:
+        if (
+            type(carrier) is not Instruction
+            or carrier.name != _POWER_CARRIER
+            or carrier._definition is not None
+            or len(carrier.params) != 1
+            or not isinstance(items := carrier.params[0], tuple)
+            or len(items) != 1
+            or not isinstance(body := items[0], QuantumCircuit)
+            or len(body.data) != 1
+            or body.num_qubits != carrier.num_qubits
+            or body.num_clbits != carrier.num_clbits
+        ):
+            raise ValueError(_INVALID_POWER)
+        entry = body.data[0]
+        if entry.qubits != tuple(body.qubits) or entry.clbits != tuple(body.clbits):
+            raise ValueError(_INVALID_POWER)
+        annotation = entry.operation
     if (
-        type(carrier) is not Instruction
-        or carrier.name != _POWER_CARRIER
-        or carrier._definition is not None
-        or len(carrier.params) != 1
-        or not isinstance(items := carrier.params[0], tuple)
-        or len(items) != 1
-        or not isinstance(body := items[0], QuantumCircuit)
-        or len(body.data) != 1
-        or body.num_qubits != carrier.num_qubits
-        or body.num_clbits != carrier.num_clbits
+        type(annotation) is not AnnotatedOperation
         or not isinstance(records, dict)
         or not records
     ):
         raise ValueError(_INVALID_POWER)
-    entry = body.data[0]
-    annotation = entry.operation
-    if (
-        type(annotation) is not AnnotatedOperation
-        or entry.qubits != tuple(body.qubits)
-        or entry.clbits != tuple(body.clbits)
-    ):
-        raise ValueError(_INVALID_POWER)
     modifiers = annotation.modifiers.copy()
     unrestored = set(records)
+    has_large_power = False
     for index, modifier in enumerate(modifiers):
         key = str(index)
         if key not in records:
             continue
         value = records[key]
-        if (
-            type(value) is not int
-            or abs(value) < _LARGE_POWER
-            or modifier != PowerModifier(1.0)
+        if type(value) is not int or modifier != PowerModifier(
+            1.0 if opaque else value
         ):
             raise ValueError(_INVALID_POWER)
+        has_large_power |= abs(value) >= _LARGE_POWER
         modifiers[index] = PowerModifier(value)
         unrestored.remove(key)
-    if unrestored:
+    if unrestored or has_large_power != opaque:
         raise ValueError(_INVALID_POWER)
     return AnnotatedOperation(annotation.base_op, modifiers)
 

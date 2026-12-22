@@ -298,6 +298,55 @@ def test_renamed_loop_jump_preserves_metrics_and_readouts(iterations):
     assert measurement_parity_slots(circuit) == ((0,), ())
 
 
+@pytest.mark.parametrize("iterations", [0, 3])
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
+def test_renamed_static_loop_metrics_match_expanded_execution(iterations, nested):
+    from qiskit.circuit import BreakLoopOp, ContinueLoopOp, ForLoopOp
+
+    body = QuantumCircuit(2)
+    body.x(0)
+    body.t(0)
+    body.cx(0, 1)
+    expanded = QuantumCircuit(2, 2)
+    for _ in range(iterations):
+        expanded.compose(body, [0, 1], inplace=True)
+    expanded.measure([0, 1], [0, 1])
+
+    if nested:
+        body.append(ContinueLoopOp(2, 0), [0, 1])
+    loop = ForLoopOp(range(iterations), None, body)
+    loop.name = "native_static_loop"
+    circuit = QuantumCircuit(2, 2)
+    if nested:
+        outer = QuantumCircuit(2)
+        outer.append(loop, [0, 1])
+        outer.append(BreakLoopOp(2, 0), [0, 1])
+        circuit.for_loop(range(4), None, outer, [0, 1], [])
+    else:
+        circuit.append(loop, [0, 1])
+    circuit.measure([0, 1], [0, 1])
+
+    assert extract_circuit_metrics(circuit) == extract_circuit_metrics(expanded)
+
+
+def test_renamed_static_loop_does_not_keep_a_definitely_overwritten_readout():
+    from qbalance.utils import measured_output_clbits
+
+    circuit = QuantumCircuit(1, 2)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    with circuit.for_loop(range(3)):
+        circuit.id(0)
+        circuit.store(circuit.clbits[0], False)
+    entry = circuit.data[-1]
+    loop = entry.operation
+    loop.name = "native_static_loop"
+    circuit.data[-1] = entry.replace(operation=loop)
+    circuit.measure(0, 1)
+
+    assert measured_output_clbits(circuit) == (1,)
+
+
 @pytest.mark.parametrize("iterations", [3, 2**53 + 1])
 def test_static_loop_depth_allows_layers_to_overlap_between_iterations(iterations):
     body = QuantumCircuit(2)
@@ -449,7 +498,8 @@ def test_decisive_boolean_operand_removes_unreachable_metric_cost(logical_op):
     assert extract_circuit_metrics(circuit) == extract_circuit_metrics(expanded)
 
 
-def test_box_depth_synchronizes_its_idle_qubits():
+@pytest.mark.parametrize("name", ["box", "native_box"])
+def test_box_depth_synchronizes_its_idle_qubits(name):
     from qiskit.circuit.controlflow import BoxOp
 
     circuit = QuantumCircuit(2)
@@ -459,7 +509,9 @@ def test_box_depth_synchronizes_its_idle_qubits():
 
     body = QuantumCircuit(2)
     body.h(1)
-    circuit.append(BoxOp(body), [0, 1])
+    operation = BoxOp(body)
+    operation.name = name
+    circuit.append(operation, [0, 1])
     expanded.barrier()
     expanded.h(1)
     expanded.barrier()
@@ -650,6 +702,24 @@ def test_pareto_distinguishes_decimals_below_float_range(keys):
         assert not context.flags[FloatOperation]
 
 
+@pytest.mark.parametrize("keys", [("depth",), ("depth", "error")])
+def test_pareto_orders_long_pure_decimal_metrics(keys, monkeypatch):
+    from _pydecimal import Decimal as PureDecimal
+
+    import qbalance.search.pareto as pareto
+
+    monkeypatch.setattr(pareto, "Decimal", PureDecimal)
+    digits = (1,) + (0,) * 4500 + (1,)
+    larger = PureDecimal((0, digits, 1 - len(digits)))
+    distant = PureDecimal((0, digits, 10**9))
+    values = [larger, 1, Fraction(1), PureDecimal("1"), 1.0, distant, None]
+    items = [
+        (index, {"depth": value, "error": 1}) for index, value in enumerate(values)
+    ]
+
+    assert pareto_front(items, keys) == [1, 2, 3, 4]
+
+
 def test_pareto_distinguishes_extended_numpy_float_metrics():
     if np.finfo(np.longdouble).nmant == np.finfo(float).nmant:
         pytest.skip("longdouble has the same precision as float")
@@ -701,6 +771,29 @@ def test_bandit_posterior_with_finite_extreme_observations():
     assert mean[0] == 0.0
     assert mean[1] == pytest.approx(5e-309, rel=1e-12, abs=0.0)
     assert np.all(np.isfinite(precision))
+
+
+@pytest.mark.parametrize("variance", [1.0, 2.0, 1e-24])
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_bandit_keeps_deviations_from_equal_large_means(variance, direction):
+    both = StrategySpec(optimization_level=0, mthree=True, zne=True)
+    mthree = StrategySpec(optimization_level=0, mthree=True)
+    zne = StrategySpec(optimization_level=0, zne=True)
+    searcher = BanditSearcher(sigma2=variance)
+    searcher.observe(both, 1e17)
+
+    class FixedDraw:
+        def standard_normal(self, size):
+            draw = np.zeros(size)
+            draw[9] = direction  # M3 feature
+            return draw
+
+    # Both weights have the same posterior mean. The sign of the drawn
+    # difference must therefore decide the proposal, regardless of pool order.
+    expected = mthree if direction < 0 else zne
+    with np.errstate(all="raise"):
+        for candidates in ((mthree, zne), (zne, mthree)):
+            assert searcher.propose(candidates, rng=FixedDraw()) is expected
 
 
 @pytest.mark.parametrize(

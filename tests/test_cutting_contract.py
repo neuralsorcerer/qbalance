@@ -9,6 +9,7 @@ from dataclasses import replace
 from math import pi, sqrt
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from qiskit import QuantumCircuit
 from qiskit.providers import Options
@@ -802,6 +803,40 @@ def test_cut_sampler_seeds_each_backend_batch_separately():
     assert backend.seeds == before * 2
 
 
+@pytest.mark.parametrize("seed", [None, 7], ids=["backend-default", "explicit"])
+def test_cut_sampler_respects_configured_backend_seed(seed):
+    pytest.importorskip("qiskit_addon_cutting")
+
+    class RecordingSimulator(BasicSimulator):
+        def run(self, circuits, **options):
+            result = super().run(circuits, **options).result()
+            seeds.append(result.results[0].seed_simulator)
+            memories.append(result.get_memory())
+            return SimpleNamespace(result=lambda: result)
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.h([0, 1])
+    circuit.measure([0, 1], [0, 1])
+    experiment = prepare_cutting_experiment(circuit, 1)
+    backend = RecordingSimulator(seed_simulator=112)
+    seeds = []
+    memories = []
+
+    first = run_cutting_experiment(
+        experiment, experiment.subexperiments, backend, shots=32, seed=seed
+    )
+    second = run_cutting_experiment(
+        experiment, experiment.subexperiments, backend, shots=32, seed=seed
+    )
+
+    assert seeds[0] == (112 if seed is None else seed)
+    assert len(set(seeds[:2])) == 2
+    assert seeds[:2] == seeds[2:]
+    assert memories[:2] == memories[2:]
+    assert first == second
+    assert backend.options.seed_simulator == 112
+
+
 def test_cut_sampler_rejects_missing_readout(partially_measured_cut):
     from qiskit.result.models import ExperimentResultData
 
@@ -924,8 +959,43 @@ def test_cutting_requires_a_positive_integral_width(prepare, width):
         prepare(QuantumCircuit(1), width)
 
 
+@pytest.mark.parametrize("prepare", [prepare_cutting_experiment, find_cuts_best_effort])
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("max_backjumps", True),
+        ("max_backjumps", 0.5),
+        ("max_backjumps", -1),
+        ("max_gamma", np.bool_(True)),
+        ("max_gamma", float("nan")),
+        ("max_gamma", 0.5),
+        ("max_gamma", "2"),
+    ],
+)
+def test_cutting_validates_search_limits_even_when_no_search_is_needed(
+    prepare, option, value
+):
+    with pytest.raises(ValueError, match=rf"{option} must be"):
+        prepare(QuantumCircuit(1), 1, **{option: value})
+
+
+@pytest.mark.parametrize("prepare", [prepare_cutting_experiment, find_cuts_best_effort])
+@pytest.mark.parametrize(("backjumps", "gamma"), [(0, 1.25), (None, float("inf"))])
+def test_cutting_retains_valid_search_limits(prepare, backjumps, gamma):
+    pytest.importorskip("qiskit_addon_cutting")
+    circuit = QuantumCircuit(2)
+    circuit.h(0)
+    circuit.cx(0, 1)
+
+    result = prepare(circuit, 1, max_backjumps=backjumps, max_gamma=gamma)
+
+    metadata = result[1] if isinstance(result, tuple) else result.metadata
+    assert metadata["sampling_overhead"] == pytest.approx(9.0)
+
+
 @pytest.mark.parametrize("limit", [0, False, 1.5, float("nan"), float("inf")])
-def test_cutting_requires_a_positive_integral_subexperiment_limit(limit):
+@pytest.mark.parametrize("width", [1, 2])
+def test_cutting_requires_a_positive_integral_subexperiment_limit(limit, width):
     circuit = QuantumCircuit(2, 2)
     circuit.cx(0, 1)
     circuit.measure([0, 1], [0, 1])
@@ -933,7 +1003,7 @@ def test_cutting_requires_a_positive_integral_subexperiment_limit(limit):
     with pytest.raises(
         ValueError, match="max_subexperiments must be a positive integer"
     ):
-        prepare_cutting_experiment(circuit, 1, max_subexperiments=limit)
+        prepare_cutting_experiment(circuit, width, max_subexperiments=limit)
 
 
 @pytest.mark.parametrize("inside_definition", [False, True])
@@ -1212,6 +1282,7 @@ def test_automatic_cut_search_respects_existing_partition_boundaries(
     assert experiment.metadata["num_subexperiments"] == subexperiments
 
 
+@pytest.mark.parametrize("renamed", [False, True])
 @pytest.mark.parametrize(
     ("kind", "extra", "overhead"),
     [
@@ -1221,7 +1292,7 @@ def test_automatic_cut_search_respects_existing_partition_boundaries(
         ("Wire Cut", True, 144.0),
     ],
 )
-def test_find_cuts_accounts_for_preexisting_markers(kind, extra, overhead):
+def test_find_cuts_accounts_for_preexisting_markers(kind, extra, overhead, renamed):
     addon = pytest.importorskip("qiskit_addon_cutting")
     from qiskit.circuit.library import CXGate
     from qiskit_addon_cutting.instructions import CutWire
@@ -1230,12 +1301,14 @@ def test_find_cuts_accounts_for_preexisting_markers(kind, extra, overhead):
     circuit = QuantumCircuit(5 if extra else 3)
     circuit.x(0)
     circuit.cx(0, 1)
-    if kind == "Gate Cut":
-        marker = TwoQubitQPDGate.from_instruction(CXGate())
-        marker.label = "explicit"
-        circuit.append(marker, [1, 2])
-    else:
-        circuit.append(CutWire(label="explicit"), [1])
+    gate_cut = kind == "Gate Cut"
+    marker = TwoQubitQPDGate.from_instruction(CXGate()) if gate_cut else CutWire()
+    marker.label = "explicit"
+    if renamed:
+        marker.name = "explicit_marker"
+    authored_name = marker.name
+    circuit.append(marker, [1, 2] if gate_cut else [1])
+    if not gate_cut:
         circuit.cx(1, 2)
     if extra:
         circuit.cx(2, 3)
@@ -1252,6 +1325,7 @@ def test_find_cuts_accounts_for_preexisting_markers(kind, extra, overhead):
     ]
     assert planned.data[metadata["cuts"][0][1]].operation.label == "explicit"
     assert metadata["sampling_overhead"] == overhead
+    assert circuit.data[2].operation.name == authored_name
     problem = addon.partition_problem(addon.cut_wires(planned))
     assert all(circuit.num_qubits <= 2 for circuit in problem.subcircuits.values())
 
@@ -1288,24 +1362,28 @@ def test_find_cuts_splits_only_barriers_crossing_a_partition(wire_cut):
 
 
 @pytest.mark.parametrize("kind", ["Gate Cut", "Wire Cut"])
-def test_cutting_honors_explicit_markers_when_original_width_fits(kind):
+@pytest.mark.parametrize("renamed", [False, True])
+def test_cutting_honors_explicit_markers_when_original_width_fits(kind, renamed):
     pytest.importorskip("qiskit_addon_cutting")
     from qiskit.circuit.library import CXGate
     from qiskit_addon_cutting.instructions import CutWire
     from qiskit_addon_cutting.qpd import TwoQubitQPDGate
 
-    circuit = QuantumCircuit(2 if kind == "Gate Cut" else 1, 1)
+    gate_cut = kind == "Gate Cut"
+    circuit = QuantumCircuit(2 if gate_cut else 1, 1)
     circuit.x(0)
-    if kind == "Gate Cut":
-        circuit.append(TwoQubitQPDGate.from_instruction(CXGate()), [0, 1])
-    else:
-        circuit.append(CutWire(), [0])
+    marker = TwoQubitQPDGate.from_instruction(CXGate()) if gate_cut else CutWire()
+    if renamed:
+        marker.name = "explicit_marker"
+    authored_name = marker.name
+    circuit.append(marker, [0, 1] if gate_cut else [0])
     circuit.measure(0, 0)
 
     experiment = prepare_cutting_experiment(circuit, circuit.num_qubits)
 
     assert experiment.metadata["cut_types"] == [kind]
     assert experiment.metadata["subcircuit_widths"] == [1, 1]
+    assert circuit.data[1].operation.name == authored_name
     assert run_cutting_experiment(
         experiment, experiment.subexperiments, BasicSimulator(), shots=256, seed=2
     ) == pytest.approx(-1.0, abs=0.2)
@@ -1340,14 +1418,18 @@ def test_cutting_keeps_the_fixed_map_of_an_explicit_gate_cut(basis_id, expected)
 
 
 @pytest.mark.parametrize("width", [1, 3])
-def test_cutting_finds_explicit_markers_in_nested_instructions(width):
+@pytest.mark.parametrize("renamed", [False, True])
+def test_cutting_finds_explicit_markers_in_nested_instructions(width, renamed):
     pytest.importorskip("qiskit_addon_cutting")
     from qiskit.circuit.library import XGate
     from qiskit_addon_cutting.qpd import QPDBasis, TwoQubitQPDGate
 
     basis = QPDBasis([((), ()), ((XGate(),), ())], [0.25, 0.75])
     inner = QuantumCircuit(2, name="cut_body", global_phase=0.37)
-    inner.append(TwoQubitQPDGate(basis, basis_id=1), [0, 1])
+    marker = TwoQubitQPDGate(basis, basis_id=1)
+    if renamed:
+        marker.name = "explicit_marker"
+    inner.append(marker, [0, 1])
     outer = QuantumCircuit(2, name="cut_wrapper")
     outer.append(inner.to_instruction(), [1, 0])
     circuit = QuantumCircuit(3)
@@ -1855,6 +1937,73 @@ def test_cut_shot_total_uses_executed_subexperiment_count(metadata):
     assert result["cut_parity_expval"] == pytest.approx(1.0)
 
 
+def test_cut_evaluation_rejects_a_text_flag_before_compiling(partially_measured_cut):
+    def compile_subexperiment(circuit):
+        pytest.fail("an invalid execution flag must be rejected before compilation")
+
+    with pytest.raises(ValueError, match="execute must be a boolean"):
+        evaluate_cutting_experiment(
+            partially_measured_cut,
+            BasicSimulator(),
+            compile_subexperiment,
+            execute="false",
+            shots=4,
+        )
+
+
+@pytest.mark.parametrize(
+    ("shots", "seed", "option"), [(0, None, "shots"), (4, -1, "seed")]
+)
+def test_cut_execution_validates_budget_before_using_backend(
+    partially_measured_cut, monkeypatch, shots, seed, option
+):
+    from qbalance.execution import runner
+
+    def unexpected_backend(backend):
+        pytest.fail("an invalid execution budget must be rejected before backend setup")
+
+    monkeypatch.setattr(runner, "_ensure_backend", unexpected_backend)
+    with pytest.raises(ValueError, match=f"{option} must be"):
+        run_cutting_experiment(
+            partially_measured_cut,
+            partially_measured_cut.subexperiments,
+            BasicSimulator(),
+            shots=shots,
+            seed=seed,
+        )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cut_uses_the_largest_finite_subexperiment_error(reverse):
+    errors = [float("nan"), np.float32(0.25), 0.125, float("inf")]
+    if reverse:
+        errors.reverse()
+    subexperiments = [QuantumCircuit(1) for _ in errors]
+    estimates = iter(errors)
+    experiment = CuttingExperiment(
+        subexperiments={0: subexperiments},
+        coefficients=[],
+        subobservables={},
+        measured_qubits=[],
+        metadata={},
+    )
+
+    def compile_subexperiment(circuit):
+        return [circuit], {
+            "depth": 1,
+            "size": 1,
+            "width": 1,
+            "two_qubit_ops": 0,
+            "estimated_error": next(estimates),
+        }
+
+    result = evaluate_cutting_experiment(
+        experiment, BasicSimulator(), compile_subexperiment, execute=False, shots=4
+    )
+
+    assert result["estimated_error"] == 0.25
+
+
 @pytest.mark.parametrize("store_name", ["store", "hardware_store"])
 def test_cut_ignores_store_to_an_unmeasured_bit(store_name):
     pytest.importorskip("qiskit_addon_cutting")
@@ -1940,6 +2089,35 @@ def test_cut_rejects_store_overwriting_a_measurement(store_name):
 
     with pytest.raises(ValueError, match="only terminal measurements"):
         prepare_cutting_experiment(circuit, 1)
+
+
+@pytest.mark.parametrize("destination", [0, 1])
+def test_cut_checks_classical_writes_inside_instruction_definitions(destination):
+    pytest.importorskip("qiskit_addon_cutting")
+    body = QuantumCircuit(1, 1, name="write_and_flip")
+    body.store(body.clbits[0], False)
+    body.x(0)
+    instruction = body.to_instruction()
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    circuit.append(instruction, [1], [destination])
+
+    if destination == 0:
+        with pytest.raises(ValueError, match="only terminal measurements"):
+            prepare_cutting_experiment(circuit, 1)
+        return
+
+    experiment = prepare_cutting_experiment(circuit, 1)
+
+    assert experiment.measured_qubits == [0]
+    assert (
+        run_cutting_experiment(
+            experiment, experiment.subexperiments, BasicSimulator(), shots=8, seed=0
+        )
+        == -1.0
+    )
+    assert circuit.data[-1].operation == instruction
 
 
 @pytest.mark.parametrize("in_loop", [False, True])

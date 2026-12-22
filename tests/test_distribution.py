@@ -506,6 +506,95 @@ def test_unweighted_distance_rounds_a_constant_gap_once(
     assert actual == expected
 
 
+@pytest.mark.parametrize(
+    ("distance", "power", "samples"),
+    [
+        (
+            emd_1d,
+            1,
+            (
+                (np.nextafter(1.0, 0.0),) * 2 + (1.0,),
+                (0.0, np.nextafter(1.0, 0.0), 2.0),
+            ),
+        ),
+        (
+            cvm_1d,
+            2,
+            (
+                (1.0, np.nextafter(1.0, np.inf), 5.0),
+                (0.0, np.nextafter(3.0, np.inf), np.nextafter(4.0, 0.0)),
+            ),
+        ),
+    ],
+)
+def test_unweighted_distance_preserves_order_across_different_cdf_heights(
+    distance, power, samples
+):
+    expected = []
+    actual = []
+    for sample in samples:
+        coordinates = [Fraction(float(value)) for value in (0.0, *sample)]
+        area = sum(
+            (upper - lower) * Fraction(3 - index, 3) ** power
+            for index, (lower, upper) in enumerate(zip(coordinates, coordinates[1:]))
+        )
+        expected.append(float(area))
+        with np.errstate(all="raise"):
+            actual.append(distance([0.0, 0.0, 0.0], sample))
+            assert actual[-1] == distance([0.0, 0.0, 0.0], sample, [1, 1, 1])
+
+    assert expected[0] < expected[1]
+    assert actual == expected
+
+
+@pytest.mark.parametrize(("distance", "power"), [(emd_1d, 1), (cvm_1d, 2)])
+def test_unweighted_integral_allows_integer_area_above_int64(distance, power):
+    start, end = -(2**61), 2**61
+    sample = [start + 512, end, end + 512]
+    exact_area = sum(
+        (upper - lower) * Fraction(3 - index, 3) ** power
+        for index, (lower, upper) in enumerate(
+            zip((start, *sample[:-1]), sample, strict=True)
+        )
+    )
+
+    with np.errstate(all="raise"):
+        assert distance([float(start)] * 3, list(map(float, sample))) == float(
+            exact_area
+        )
+
+
+@pytest.mark.parametrize(("distance", "power"), [(emd_1d, 1), (cvm_1d, 2)])
+def test_unweighted_integral_handles_signed_coordinates_across_binary_exponents(
+    distance, power
+):
+    largest = float(np.finfo(float).max)
+    smallest = float(np.finfo(float).smallest_subnormal)
+    first = [-largest, -0.5, smallest, 1.0, largest]
+    second = [-largest, -0.125, 0.75, float(np.nextafter(1.0, 2.0)), largest]
+    grid = sorted(set(first) | set(second))
+    exact_area = Fraction()
+    for lower, upper in zip(grid, grid[1:]):
+        count1 = sum(x <= lower for x in first)
+        count2 = sum(x <= lower for x in second)
+        gap = Fraction(abs(count1 - count2), len(first))
+        exact_area += (Fraction(upper) - Fraction(lower)) * gap**power
+
+    with np.errstate(all="raise"):
+        assert distance(first, second) == float(exact_area)
+
+
+@pytest.mark.parametrize(("n1", "n2"), [(509, 521), (55_221, 56_327)])
+def test_unweighted_cvm_integral_allows_gaps_above_exponent_bin_capacity(n1, n2):
+    first = np.repeat([-0.5, 0.0], [n1 - 1, 1])
+    second = np.repeat([1.0, 1.75], [1, n2 - 1])
+    exact_area = Fraction(1, 2) * Fraction(n1 - 1, n1) ** 2 + 1
+    exact_area += Fraction(3, 4) * Fraction(n2 - 1, n2) ** 2
+
+    with np.errstate(all="raise"):
+        assert cvm_1d(first, second) == float(exact_area)
+
+
 @pytest.mark.parametrize(("distance", "expected"), [(emd_1d, 1.0), (cvm_1d, 0.5)])
 def test_unweighted_distance_excludes_the_zero_gap_between_equal_height_intervals(
     distance, expected

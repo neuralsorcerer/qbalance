@@ -9,14 +9,14 @@ from __future__ import annotations
 from collections import Counter
 from decimal import Decimal
 from fractions import Fraction
-from math import ceil, fsum, gcd, isfinite, lcm, pi, prod
+from math import ceil, gcd, lcm, pi, prod
 from numbers import Integral
 from sys import maxsize
 from typing import Any, Dict, Mapping, Sequence
 
 import numpy as np
 
-from qbalance._decimal_values import _decimal_ratio
+from qbalance._decimal_values import _decimal_ratio, _parse_finite_decimal
 from qbalance.errors import QBalanceError
 from qbalance.execution.runner import (
     _complete_readout_counts,
@@ -25,10 +25,12 @@ from qbalance.execution.runner import (
 )
 from qbalance.utils import (
     _classical_store_operation,
+    _is_identity_store,
     _is_inactive_control_flow,
     _is_operation,
     _is_scheduling_directive,
     _replace_control_flow_blocks,
+    _statically_reachable_blocks,
     bit_index,
     executed_operation_count,
     finite_float_or_none,
@@ -47,6 +49,17 @@ _NON_TERMINAL_MEASUREMENT_ERROR = (
 _FitScale = float | Fraction
 
 
+def _replace_fold_blocks(operation: Any, blocks: Sequence[Any]) -> Any:
+    """Keep control-flow names and labels when folding rebuilds a block."""
+    from qiskit.circuit.controlflow import ControlFlowOp
+
+    replacement = _replace_control_flow_blocks(operation, blocks)
+    if isinstance(operation, ControlFlowOp):
+        replacement.name = operation.name
+        replacement.label = operation.label
+    return replacement
+
+
 def _drop_inactive_control_flow(circuit: Any) -> Any:
     """Remove instructions with no executable block before computing an inverse."""
     entries = []
@@ -60,9 +73,7 @@ def _drop_inactive_control_flow(circuit: Any) -> Any:
         if blocks:
             live = [_drop_inactive_control_flow(block) for block in blocks]
             if any(new is not old for new, old in zip(live, blocks, strict=True)):
-                entry = entry.replace(
-                    operation=_replace_control_flow_blocks(operation, live)
-                )
+                entry = entry.replace(operation=_replace_fold_blocks(operation, live))
                 changed = True
         entries.append(entry)
     if not changed:
@@ -158,11 +169,11 @@ def _split_terminal_suffix(
 
 
 def _finite_scale_or_none(scale: Any) -> _FitScale | None:
-    """Convert an unmasked real scale, excluding Booleans."""
+    """Convert an unmasked real scale, preserving the precision used for folding."""
     if (
         isinstance(scale, np.ndarray)
         and scale.ndim == 0
-        and scale.dtype.kind in "biufO"
+        and scale.dtype.kind in "biufOSTU"
         and not np.ma.is_masked(scale)
     ):
         scale = scale.item()
@@ -173,6 +184,11 @@ def _finite_scale_or_none(scale: Any) -> _FitScale | None:
         return None
     if isinstance(scale, Integral):
         return int(scale)
+    if value >= 1 and isinstance(scale, (str, bytes, bytearray)):
+        # The float conversion checks the range. Use the original digits for
+        # comparisons at the folding boundary and for distinguishing fit scales.
+        text = scale if isinstance(scale, str) else scale.decode("ascii")
+        return Fraction(*_decimal_ratio(_parse_finite_decimal(text)))
     if isinstance(scale, Decimal):
         # Keep comparisons and rounding exact for admitted scales without
         # materializing the denominator of a tiny, already invalid factor.
@@ -462,15 +478,16 @@ def _target_inverse_source(operation: Any, qubits: tuple[int, ...], target: Any)
 def _inverse_fold_segment(
     circuit: Any, target: Any = None, physical: tuple[int, ...] | None = None
 ) -> Any:
-    """Invert a folding segment, preserving reversible static loops."""
+    """Invert a folding segment, preserving statically determined control flow."""
     copy_empty_like = getattr(circuit, "copy_empty_like", None)
     if not callable(copy_empty_like):
         return circuit.inverse()
 
-    from qiskit.circuit import ForLoopOp, Gate
+    from qiskit.circuit import ForLoopOp, Gate, IfElseOp, SwitchCaseOp
     from qiskit.circuit.library import CXGate, SwapGate, XGate
 
     data = [instruction_parts(entry) for entry in circuit.data]
+    control_flow = (ForLoopOp, IfElseOp, SwitchCaseOp)
     named_sources: dict[int, Gate] = {}
     if target is not None:
         if physical is None:
@@ -482,10 +499,19 @@ def _inverse_fold_segment(
             native = _target_inverse_source(operation, physical_qubits, target)
             if native is not operation:
                 named_sources[index] = native
-    if not named_sources and not any(
-        isinstance(operation, ForLoopOp)
-        or (isinstance(operation, Gate) and operation.label is not None)
-        for operation, _, _ in data
+    # Copy the existing scope when Qiskit's inverse would discard captures,
+    # declarations, or metadata from the block.
+    if not (
+        getattr(circuit, "metadata", None)
+        or getattr(circuit, "num_vars", 0)
+        or getattr(circuit, "num_stretches", 0)
+        or named_sources
+        or any(
+            isinstance(operation, control_flow)
+            or (isinstance(operation, Gate) and operation.label is not None)
+            or _is_identity_store(operation)
+            for operation, _, _ in data
+        )
     ):
         return circuit.inverse()
 
@@ -493,23 +519,40 @@ def _inverse_fold_segment(
     inverse.global_phase = -circuit.global_phase
     for index in range(len(data) - 1, -1, -1):
         operation, qubits, clbits = data[index]
-        if isinstance(operation, ForLoopOp):
-            indices, parameter, body = operation.params
-            if not indices:
-                continue
-            # Iterations can apply different unitaries through a loop
-            # parameter. U† reverses both the iterations and each body.
+        if isinstance(operation, control_flow):
             body_physical = (
                 tuple(physical[bit_index(circuit, bit)] for bit in qubits)
                 if physical is not None
                 else None
             )
-            inverse_operation = ForLoopOp(
-                indices[::-1],
-                parameter,
-                _inverse_fold_segment(body, target, body_physical),
-                label=operation.label,
-            )
+            if isinstance(operation, ForLoopOp):
+                indices, parameter, body = operation.params
+                if not indices:
+                    continue
+                # Iterations can apply different unitaries through a loop
+                # parameter. U† reverses both the iterations and each body.
+                inverse_operation = ForLoopOp(
+                    indices[::-1],
+                    parameter,
+                    _inverse_fold_segment(body, target, body_physical),
+                    label=operation.label,
+                )
+            else:
+                reachable, known = _statically_reachable_blocks(operation)
+                if not known or len(reachable) != 1:
+                    inverse_operation = operation.inverse()
+                else:
+                    active = reachable[0]
+                    reversed_body = _inverse_fold_segment(active, target, body_physical)
+                    inverse_operation = _replace_fold_blocks(
+                        operation,
+                        [
+                            reversed_body if block is active else block
+                            for block in operation.blocks
+                        ],
+                    )
+        elif _is_identity_store(operation):
+            inverse_operation = operation
         elif (native := named_sources.get(index)) is not None:
             if native.base_class in (XGate, SwapGate, CXGate):
                 # These gates are self-inverse, so reuse the target's named operation.
@@ -559,7 +602,8 @@ def fold_global(circuit: Any, scale: float) -> Any:
         circuit: QuantumCircuit to fold. Every measurement must be terminal.
             Resets and native initializations must precede gates on their
             qubits. Delays before a leading preparation run once. Reversible
-            static loops are inverted without unrolling them.
+            static loops and statically selected branches are inverted within
+            their original control-flow structure.
         scale: Requested noise scale factor, ``>= 1.0``; it is rounded up to the
             odd factor reported by :func:`realized_fold_factor`.
 
@@ -659,7 +703,7 @@ def _rebase_rx_rotations(circuit: Any, target: Any, names: list[str]) -> Any:
                     new is not old for new, old in zip(children, blocks, strict=True)
                 ):
                     entry = entry.replace(
-                        operation=_replace_control_flow_blocks(operation, children)
+                        operation=_replace_fold_blocks(operation, children)
                     )
                     changed = True
             instructions.append(entry)
@@ -923,8 +967,9 @@ def parity_expectation_value(
     total weight.  It is the observable ZNE extrapolates, so it is also what
     uncut, mitigated and cut executions report for comparison.
 
-    Decimal weights keep their supplied precision within the supported
-    floating-point magnitude range.
+    Weights are combined exactly before rounding the expectation. Decimal
+    weights keep their supplied precision within the supported floating-point
+    magnitude range.
 
     Args:
         distribution: Counts or (quasi-)probabilities keyed by Qiskit bitstrings.
@@ -941,53 +986,28 @@ def parity_expectation_value(
     """
     clbits = _validated_clbits(clbits)
     distribution = _complete_readout_counts(distribution)
-    weights = []
-    signed_weights = []
-    nonzero_parities = set()
-    requires_exact_sum = False
+    masses: tuple[dict[int, int], dict[int, int]] = ({}, {})
     for bitstr, weight in distribution.items():
         value = _parity_weight(weight)
         if value is None:
             raise ValueError("distribution weights must be finite real numbers")
-        # Converting precise weights to floats before subtracting parity
-        # classes can erase a difference that fits in the final result.
-        requires_exact_sum |= isinstance(value, Fraction) or (
-            isinstance(value, int) and abs(value) > 2**53
-        )
         _validate_bitstring(bitstr)
-        parity = _parity(bitstr, clbits)
-        if value:
-            nonzero_parities.add(parity)
-        weights.append(value)
-        signed_weights.append(value if parity == 0 else -value)
+        group = masses[_parity(bitstr, clbits)]
+        numerator, denominator = value.as_integer_ratio()
+        group[denominator] = group.get(denominator, 0) + numerator
 
-    if not requires_exact_sum:
-        try:
-            total_float = fsum(weights)
-            signed_float = fsum(signed_weights)
-        except OverflowError:
-            # The ratio can be finite even when either sum overflows.
-            pass
-        else:
-            if total_float <= 0.0:
-                raise ValueError("distribution must carry a positive total weight")
-            expectation = signed_float / total_float
-            # Rounding the sums separately can erase a rare parity class
-            # or push a representable ratio over the floating-point limit.
-            at_boundary = len(nonzero_parities) > 1 and abs(signed_float) == total_float
-            if isfinite(expectation) and not at_boundary:
-                return expectation
-
-    total = sum(
-        (Fraction(*weight.as_integer_ratio()) for weight in weights), Fraction()
+    # The common denominator cancels from the expectation. Comparing the
+    # integer masses also avoids rounding each parity class before division.
+    scale = lcm(*masses[0], *masses[1])
+    even, odd = (
+        sum(mass * (scale // denominator) for denominator, mass in group.items())
+        for group in masses
     )
+    total = even + odd
     if total <= 0:
         raise ValueError("distribution must carry a positive total weight")
-    signed = sum(
-        (Fraction(*weight.as_integer_ratio()) for weight in signed_weights), Fraction()
-    )
     try:
-        return float(signed / total)
+        return (even - odd) / total
     except OverflowError as exc:
         raise ValueError("parity expectation exceeds floating-point range") from exc
 
@@ -1054,8 +1074,8 @@ def zne_extrapolate_counts(
             bit 0 on the right. The default includes every bit in the keys.
 
     Returns:
-        Probabilities summing to 1, using the first count format at the
-        factor closest to 1.
+        Probabilities rounded from the fitted unit-mass distribution, using
+        the first count format at the factor closest to 1.
 
     Raises:
         ValueError: If ``degree`` is not a non-negative integer, the lengths
@@ -1118,6 +1138,6 @@ def zne_extrapolate_counts(
         for key, count in weights.items():
             probs[key] = float(target * Fraction(count, mass))
 
-    # renormalize against roundoff and degenerate polynomial outputs.
-    s = fsum(probs.values()) or 1.0
-    return {_with_separators(key, template): value / s for key, value in probs.items()}
+    # The fitted masses and within-class shares already normalize exactly.
+    # Renormalizing the rounded probabilities would round each outcome twice.
+    return {_with_separators(key, template): value for key, value in probs.items()}

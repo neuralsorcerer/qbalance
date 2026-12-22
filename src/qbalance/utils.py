@@ -21,6 +21,7 @@ import time
 from collections.abc import Sized
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
+from fractions import Fraction
 from numbers import Integral
 from pathlib import Path
 from typing import (
@@ -43,9 +44,19 @@ from qiskit.circuit import (
     BreakLoopOp,
     ContinueLoopOp,
     Delay,
+    Duration,
+    ForLoopOp,
     Measure,
     Operation,
     Store,
+)
+from qiskit.circuit.classical import expr
+from qiskit.circuit.controlflow import (
+    BoxOp,
+    ControlFlowOp,
+    IfElseOp,
+    SwitchCaseOp,
+    WhileLoopOp,
 )
 
 # Concurrent replacements of the same destination can deny one another access
@@ -887,7 +898,7 @@ def _schedule_inputs(circuit: Any) -> tuple[Any, ...]:
             clbits,
             (
                 (operation.duration, operation.unit)
-                if isinstance(operation, Delay)
+                if isinstance(operation, (Delay, BoxOp))
                 else None
             ),
             (
@@ -1023,25 +1034,87 @@ def _is_schedule_time(value: Any) -> bool:
 
 
 _SECONDS_EXPONENT = {"s": 0, "ms": -3, "us": -6, "ns": -9, "ps": -12}
+_SCHEDULE_REL_TOLERANCE = 4 * sys.float_info.epsilon
 
 
-def _time_after(first: int | float, second: int | float) -> bool:
+def _time_after(first: int | float | Fraction, second: int | float) -> bool:
     if first <= second:
         return False
-    if isinstance(first, int) and isinstance(second, int):
+    if not isinstance(first, float) and second.is_integer():
         return True
     try:
-        return not math.isclose(first, second, rel_tol=4 * sys.float_info.epsilon)
+        return not math.isclose(first, second, rel_tol=_SCHEDULE_REL_TOLERANCE)
     except OverflowError:
-        # An integer outside the float range cannot differ by float roundoff.
+        # An exact time outside the float range cannot differ by float roundoff.
         return True
+
+
+def _schedule_instruction_end(
+    start: int | float, length: int | float, exponent: int
+) -> int | float | Fraction:
+    scale = int(10 ** abs(exponent))
+    if start.is_integer():
+        exact_start = int(start)
+        if length.is_integer():
+            whole_length = int(length)
+            if exponent < 0:
+                return exact_start + Fraction(whole_length, scale)
+            return exact_start + whole_length * scale
+        exact_scale = Fraction(1, scale) if exponent < 0 else scale
+        # Apply roundoff tolerance to the duration itself. The timestamp can be
+        # large enough to otherwise hide the entire duration.
+        exact_length = Fraction(length) * exact_scale
+        return exact_start + exact_length * (1 - Fraction(_SCHEDULE_REL_TOLERANCE))
+
+    with suppress(OverflowError):
+        end = start + length * (1 / scale if exponent < 0 else scale)
+        if math.isfinite(end):
+            return end
+    # An accepted integer timestamp or the sum of finite values may exceed
+    # binary64's range. Keep the terms exact for the consistency check.
+    exact_scale = Fraction(1, scale) if exponent < 0 else scale
+    return Fraction(start) + Fraction(length) * exact_scale
+
+
+def _schedule_instruction_duration(operation: Delay | BoxOp) -> tuple[Any, str]:
+    """Resolve a declared duration when its value is known without a backend."""
+    length = operation.duration
+    if isinstance(length, expr.Value) and isinstance(length.value, Duration):
+        return length.value.value(), length.value.unit()
+    if (
+        not isinstance(length, expr.Expr)
+        or next(expr.iter_identifiers(length), None) is not None
+    ):
+        return length, operation.unit
+
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    try:
+        from qiskit.transpiler.passes.scheduling.time_unit_conversion import (
+            _EvalDurationImpl,
+        )
+    except ImportError:
+        return length, operation.unit
+
+    evaluator = _EvalDurationImpl()
+    with suppress(
+        ArithmeticError, NotImplementedError, TranspilerError, TypeError, ValueError
+    ):
+        value = length.accept(evaluator)
+        if evaluator.in_cycles():
+            if isinstance(operation, Delay):
+                # Match Qiskit's delay rounding without its conversion warning.
+                value = round(value / 1.0)
+            return value, "dt"
+        return value, "s"
+    return length, operation.unit
 
 
 def _schedule_timing_conflicts(
     circuit: Any, starts: list[Any], duration: int | float | None, unit: str
 ) -> bool:
-    """Find impossible starts or explicit delays without estimating gate durations."""
-    delay_ends: dict[Any, int | float] = {}
+    """Find impossible starts and conflicts with declared durations."""
+    explicit_ends: dict[Any, int | float | Fraction] = {}
     last_starts: dict[Any, int | float] = {}
     for entry, start in zip(circuit.data, starts, strict=True):
         operation, qubits, _ = instruction_parts(entry)
@@ -1049,26 +1122,28 @@ def _schedule_timing_conflicts(
             return True
         if any(_time_after(last_starts.get(bit, 0), start) for bit in qubits):
             return True
-        if any(_time_after(delay_ends.get(bit, 0), start) for bit in qubits):
+        if any(_time_after(explicit_ends.get(bit, 0), start) for bit in qubits):
             return True
-        if isinstance(operation, Delay):
-            length = strict_json_value(operation.duration)
+        if isinstance(operation, (Delay, BoxOp)):
+            length, duration_unit = _schedule_instruction_duration(operation)
+            length = strict_json_value(length)
             if _is_schedule_time(length) and length > 0:
-                if operation.unit == unit:
-                    end = start + length
-                elif operation.unit in _SECONDS_EXPONENT and unit in _SECONDS_EXPONENT:
+                exponent: int | None
+                if duration_unit == unit:
+                    exponent = 0
+                elif duration_unit in _SECONDS_EXPONENT and unit in _SECONDS_EXPONENT:
                     exponent = (
-                        _SECONDS_EXPONENT[operation.unit] - _SECONDS_EXPONENT[unit]
+                        _SECONDS_EXPONENT[duration_unit] - _SECONDS_EXPONENT[unit]
                     )
-                    end = start + length * 10**exponent
                 else:
                     # Without a backend, device ticks cannot be converted to seconds.
-                    end = None
-                if end is not None:
+                    exponent = None
+                if exponent is not None:
+                    end = _schedule_instruction_end(start, length, exponent)
                     if duration is not None and _time_after(end, duration):
                         return True
                     for bit in qubits:
-                        delay_ends[bit] = end
+                        explicit_ends[bit] = end
         for bit in qubits:
             last_starts[bit] = max(start, last_starts.get(bit, 0))
     return False
@@ -1210,10 +1285,42 @@ def _is_measurement(operation: Any) -> bool:
     )
 
 
+_CONTROL_FLOW_TYPES = {
+    BoxOp: "box",
+    ForLoopOp: "for_loop",
+    IfElseOp: "if_else",
+    SwitchCaseOp: "switch_case",
+    WhileLoopOp: "while_loop",
+}
+_CONTROL_FLOW_NAMES = frozenset(_CONTROL_FLOW_TYPES.values())
+_CONDITIONAL_FLOW_NAMES = frozenset({"if_else", "while_loop", "switch_case"})
+
+
+def _control_flow_kind(operation: Any) -> str | None:
+    """Identify native control flow even when the instruction name changes."""
+    if isinstance(operation, ControlFlowOp):
+        return next(
+            (
+                name
+                for cls, name in _CONTROL_FLOW_TYPES.items()
+                if isinstance(operation, cls)
+            ),
+            None,
+        )
+    name = getattr(operation, "name", None)
+    if (
+        isinstance(name, str)
+        and name in _CONTROL_FLOW_NAMES
+        and not isinstance(operation, Operation)
+    ):
+        return name
+    return None
+
+
 def _is_zero_trip_loop(operation: Any) -> bool:
     """Whether a static loop has an empty iteration set."""
     return (
-        getattr(operation, "name", "") == "for_loop"
+        _control_flow_kind(operation) == "for_loop"
         and bool(getattr(operation, "blocks", ()))
         and not operation.params[0]
     )
@@ -1221,10 +1328,11 @@ def _is_zero_trip_loop(operation: Any) -> bool:
 
 def _is_inactive_control_flow(operation: Any) -> bool:
     """Whether a control-flow instruction provably executes no block."""
-    if getattr(operation, "name", "") in {"if_else", "while_loop", "switch_case"}:
+    kind = _control_flow_kind(operation)
+    if kind in _CONDITIONAL_FLOW_NAMES:
         blocks, known = _statically_reachable_blocks(operation)
         return known and not blocks
-    return _is_zero_trip_loop(operation)
+    return kind == "for_loop" and _is_zero_trip_loop(operation)
 
 
 def _classical_store_operation(operation: Any) -> Any | None:
@@ -1245,7 +1353,6 @@ def _classical_store_operation(operation: Any) -> Any | None:
 
 def _classical_operands(operation: Any, *, include_write_target: bool) -> Iterator[Any]:
     """Yield classical expressions read by an instruction and optionally written by it."""
-    name = getattr(operation, "name", "")
     condition = getattr(operation, "condition", None)
     if condition is not None:
         yield (
@@ -1253,7 +1360,10 @@ def _classical_operands(operation: Any, *, include_write_target: bool) -> Iterat
             if isinstance(condition, tuple)
             else _lower_literal_clbit_indices(condition)
         )
-    elif name == "switch_case" and getattr(operation, "blocks", ()):
+    elif (
+        getattr(operation, "blocks", ())
+        and _control_flow_kind(operation) == "switch_case"
+    ):
         yield _lower_literal_clbit_indices(operation.target)
     elif (store := _classical_store_operation(operation)) is not None:
         from qiskit.circuit.classical import expr
@@ -1296,7 +1406,7 @@ def is_terminal_measurement(
 
     A measurement is terminal only if no later instruction acts on the measured
     qubit or reads or overwrites its result. Scheduling directives, identity
-    stores, and control flow with no executable block preserve that result.
+    stores, and unreachable control-flow arms preserve that result.
 
     Args:
         data: Instruction parts ``(operation, qubits, clbits)`` in circuit order.
@@ -1311,20 +1421,55 @@ def is_terminal_measurement(
         None.
     """
     _, qargs, cargs = data[index]
-    for later_inst, later_qargs, later_cargs in data[index + 1 :]:
+    return not _uses_measured_wires(
+        data[index + 1 :], qargs, cargs, within_readout_group=within_readout_group
+    )
+
+
+def _uses_measured_wires(
+    data: Iterable[tuple[Any, tuple[Any, ...], tuple[Any, ...]]],
+    measured_qubits: tuple[Any, ...],
+    readout_bits: tuple[Any, ...],
+    *,
+    within_readout_group: bool = False,
+) -> bool:
+    """Check what a later instruction can do to the measurement or its wires."""
+    for operation, qubits, clbits in data:
         if (
-            _is_scheduling_directive(later_inst)
-            or _is_inactive_control_flow(later_inst)
-            or _is_identity_store(later_inst)
-            or (within_readout_group and _is_measurement(later_inst))
+            _is_scheduling_directive(operation)
+            or _is_identity_store(operation)
+            or (within_readout_group and _is_measurement(operation))
         ):
             continue
-        if shares_bit(qargs, later_qargs) or shares_bit(cargs, later_cargs):
-            return False
-        implicit_clbits, _ = _classical_resources(later_inst)
-        if shares_bit(cargs, implicit_clbits):
-            return False
-    return True
+        if isinstance(operation, (IfElseOp, SwitchCaseOp)):
+            blocks, known = _statically_reachable_blocks(operation)
+            if known:
+                if not blocks:
+                    continue
+                block = blocks[0]
+                measured_inside = tuple(
+                    inner
+                    for inner, outer in zip(block.qubits, qubits, strict=True)
+                    if shares_bit((outer,), measured_qubits)
+                )
+                readout_inside = tuple(
+                    inner
+                    for inner, outer in zip(block.clbits, clbits, strict=True)
+                    if shares_bit((outer,), readout_bits)
+                )
+                if (measured_inside or readout_inside) and _uses_measured_wires(
+                    map(instruction_parts, block.data), measured_inside, readout_inside
+                ):
+                    return True
+                continue
+        elif _is_inactive_control_flow(operation):
+            continue
+        if shares_bit(measured_qubits, qubits) or shares_bit(readout_bits, clbits):
+            return True
+        implicit_clbits, _ = _classical_resources(operation)
+        if shares_bit(readout_bits, implicit_clbits):
+            return True
+    return False
 
 
 def _is_operation(operation: Any) -> bool:
@@ -1359,23 +1504,7 @@ def _loop_jump_kind(operation: Any) -> str | None:
 def _statically_reachable_blocks(operation: Any) -> tuple[tuple[Any, ...], bool]:
     """Return reachable blocks and whether the branch outcome is known."""
     blocks, condition = _readout_blocks(operation, resolve_constants=True)
-    if condition is not None:
-        return blocks, True
-    if not blocks or getattr(operation, "name", "") != "switch_case":
-        return blocks, False
-
-    from qiskit.circuit.controlflow import CASE_DEFAULT
-
-    selector = _constant_classical_value(getattr(operation, "target", None))
-    if selector is None:
-        return blocks, False
-    default: tuple[Any, ...] = ()
-    for labels, block in operation.cases_specifier():
-        if selector in labels:
-            return (block,), True
-        if CASE_DEFAULT in labels:
-            default = (block,)
-    return default, True
+    return blocks, condition is not None
 
 
 def executable_instruction_parts(
@@ -1393,17 +1522,15 @@ def executable_instruction_parts(
     for entry in data:
         parts = instruction_parts(entry)
         operation = parts[0]
-        name = getattr(operation, "name", "")
         if _loop_jump_kind(operation) is not None:
             if include_loop_jump:
                 yield parts
             break
-        if _is_zero_trip_loop(operation):
-            continue
-        if resolve_literals and name in {"if_else", "while_loop", "switch_case"}:
-            blocks, known = _statically_reachable_blocks(operation)
-            if known and not blocks:
+        if resolve_literals:
+            if _is_inactive_control_flow(operation):
                 continue
+        elif _is_zero_trip_loop(operation):
+            continue
         yield parts
         if _exits_current_block(operation, resolve_literals=resolve_literals):
             break
@@ -1411,10 +1538,9 @@ def executable_instruction_parts(
 
 def _exits_current_block(operation: Any, *, resolve_literals: bool = False) -> bool:
     """Whether all paths through an instruction jump out of its block."""
-    name = getattr(operation, "name", "")
     if _loop_jump_kind(operation) is not None:
         return True
-    if name not in {"box", "if_else", "switch_case"}:
+    if _control_flow_kind(operation) not in {"box", "if_else", "switch_case"}:
         # A nested loop consumes its own break and continue instructions.
         return False
     blocks, known = (
@@ -1463,11 +1589,10 @@ def _loop_iterations(operation: Any) -> int:
 
 def _may_continue_loop(operation: Any) -> bool:
     """Whether an instruction may continue the loop that contains it."""
-    name = getattr(operation, "name", "")
     jump = _loop_jump_kind(operation)
     if jump is not None:
         return jump == "continue_loop"
-    if name in {"for_loop", "while_loop"}:
+    if _control_flow_kind(operation) in {"for_loop", "while_loop"}:
         return False
     blocks, _ = _statically_reachable_blocks(operation)
     return any(
@@ -1507,7 +1632,7 @@ def control_flow_cost(
     blocks = getattr(operation, "blocks", None)
     if not blocks:
         return None
-    if getattr(operation, "name", "") == "for_loop":
+    if _control_flow_kind(operation) == "for_loop":
         return repeat(block_cost(blocks[0]), _loop_iterations(operation))
     reachable, _ = _statically_reachable_blocks(operation)
     if not reachable:
@@ -1665,8 +1790,8 @@ def _depth_steps(circuit: Any) -> Iterator[_DepthTransfer]:
         getattr(circuit, "data", None) or (), resolve_literals=True
     ):
         blocks = getattr(operation, "blocks", ())
-        name = getattr(operation, "name", "")
-        if blocks and name == "for_loop":
+        kind = _control_flow_kind(operation) if blocks else None
+        if kind == "for_loop":
             yield _loop_depth_transfer(operation, circuit, qargs, cargs)
             continue
         implicit_clbits, variables = _classical_resources(operation)
@@ -1674,7 +1799,7 @@ def _depth_steps(circuit: Any) -> Iterator[_DepthTransfer]:
             weight = 1 if _is_operation(operation) else 0
         else:
             reachable, known = _statically_reachable_blocks(operation)
-            if known and name in {"if_else", "switch_case"}:
+            if known and kind in {"if_else", "switch_case"}:
                 if reachable:
                     yield _block_depth_transfer(reachable[0], circuit, qargs, cargs)
                 continue
@@ -1684,7 +1809,7 @@ def _depth_steps(circuit: Any) -> Iterator[_DepthTransfer]:
             weight = max(block_levels.values(), default=0)
             # Boxes synchronize their whole interface, even on idle ports.
             # Other block signatures can include wires that only occur after a jump.
-            if name != "box":
+            if kind != "box":
                 qargs = tuple(
                     bit for i, bit in enumerate(qargs) if ("q", i) in block_levels
                 )
@@ -1694,7 +1819,7 @@ def _depth_steps(circuit: Any) -> Iterator[_DepthTransfer]:
             variables.extend(
                 var.var
                 for var in getattr(operation, "iter_captured_vars", lambda: ())()
-                if name == "box" or ("var", var.var) in block_levels
+                if kind == "box" or ("var", var.var) in block_levels
             )
         wires = [("q", bit_index(circuit, bit)) for bit in qargs]
         wires.extend(
@@ -1949,10 +2074,31 @@ def _constant_classical_value(expression: Any) -> int | None:
 def _readout_blocks(
     operation: Any, *, resolve_constants: bool = False
 ) -> tuple[tuple[Any, ...], bool | None]:
-    """Select reachable branches under a known Boolean condition."""
+    """Select reachable blocks and report a known condition or switch selection."""
     blocks = _reachable_measurement_blocks(operation)
+    if not blocks:
+        return blocks, None
+    kind = (
+        _control_flow_kind(operation)
+        if resolve_constants
+        else getattr(operation, "name", None)
+    )
+    if resolve_constants and kind == "switch_case":
+        from qiskit.circuit.controlflow import CASE_DEFAULT
+
+        selector = _constant_classical_value(getattr(operation, "target", None))
+        if selector is None:
+            return blocks, None
+        default: tuple[Any, ...] = ()
+        for labels, block in operation.cases_specifier():
+            if selector in labels:
+                return (block,), True
+            if CASE_DEFAULT in labels:
+                default = (block,)
+        return default, True
+
     condition = getattr(operation, "condition", None)
-    if not blocks or condition is None:
+    if condition is None:
         return blocks, None
 
     from qiskit.circuit.classical import expr, types
@@ -1970,9 +2116,9 @@ def _readout_blocks(
         value = bool(constant)
     else:
         return blocks, None
-    if operation.name == "if_else":
+    if kind == "if_else":
         return (blocks[:1] if value else blocks[1:]), value
-    if operation.name == "while_loop":
+    if kind == "while_loop":
         return (blocks if value else ()), value
     return blocks, None
 
@@ -1999,7 +2145,6 @@ def _measurement_paths(
     for operation, _, cargs in executable_instruction_parts(
         data, include_loop_jump=True
     ):
-        name = getattr(operation, "name", "")
         if (jump := _loop_jump_kind(operation)) is not None:
             exits.setdefault(jump, set()).update(outputs)
             return exits, measured
@@ -2024,11 +2169,12 @@ def _measurement_paths(
                 outputs.difference_update(stored)
 
         if blocks:
+            kind = _control_flow_kind(operation)
             paths, block_measured = _measurement_block_paths(
                 operation, blocks, cargs, outputs, accesses, literal_condition
             )
             measured = measured or block_measured
-            if name == "while_loop" and literal_condition is True:
+            if kind == "while_loop" and literal_condition is True:
                 breaking = paths.get("break_loop")
                 if breaking is None:
                     return exits, measured
@@ -2045,7 +2191,7 @@ def _measurement_paths(
                     breaking.update(later["break_loop"])
                 outputs = breaking
                 continue
-            if name in {"for_loop", "while_loop"}:
+            if kind in {"for_loop", "while_loop"}:
                 # Another iteration can retain a slot, generate it by
                 # measuring, or remove it by storing. Any slot that can
                 # survive a later exit is already present on a first exit
@@ -2100,12 +2246,12 @@ def _measurement_block_paths(
 
 def _measurement_blocks_cover_paths(operation: Any, blocks: tuple[Any, ...]) -> bool:
     """Whether at least one block is entered on every path."""
-    name = operation.name
-    if name in {"box", "for_loop"}:
+    kind = _control_flow_kind(operation)
+    if kind in {"box", "for_loop"}:
         return True
-    if name == "if_else":
+    if kind == "if_else":
         return len(blocks) == 2
-    if name != "switch_case":
+    if kind != "switch_case":
         return False
 
     from qiskit.circuit import ClassicalRegister, Clbit

@@ -564,6 +564,49 @@ def test_compile_overwrite_refuses_to_delete_the_source_dataset(tmp_path):
         assert (dataset_dir / "qbalance_dataset.json").is_file()
 
 
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_compile_preserves_qasm_includes_that_its_output_would_shadow(
+    tmp_path, monkeypatch, overwrite
+):
+    from typer.testing import CliRunner
+
+    from qbalance.dataset import DATASET_INDEX, load_dataset
+
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "source"
+    includes = source / "generated"
+    includes.mkdir(parents=True)
+    (includes / "meta.json").write_text("gate custom a { x a; }", encoding="ascii")
+    (source / "input.qasm").write_text(
+        'OPENQASM 2.0; include "qelib1.inc"; include "generated/meta.json"; '
+        "qreg q[1]; custom q[0];",
+        encoding="ascii",
+    )
+    (source / DATASET_INDEX).write_text(
+        json.dumps(
+            {"records": [{"name": "input", "artifact": "input.qasm", "format": "qasm"}]}
+        ),
+        encoding="ascii",
+    )
+    original = load_dataset(source).load_circuits()
+    destination = tmp_path / "generated"
+    arguments = ["compile", str(source), "-b", "fake:generic:2", "-o", "generated"]
+    if overwrite:
+        destination.mkdir()
+        (destination / "prior.txt").write_text("previous output", encoding="ascii")
+        arguments.append("--overwrite")
+
+    result = CliRunner().invoke(cli.app, arguments, env={"COLUMNS": "220"})
+
+    assert result.exit_code == 2, result.exception
+    assert "shadow a QASM include" in _plain(result.output), result.output
+    if overwrite:
+        assert list(destination.iterdir()) == [destination / "prior.txt"]
+    else:
+        assert not destination.exists()
+    assert load_dataset(source).load_circuits() == original
+
+
 def test_compile_overwrite_preserves_source_artifact_linked_during_compilation(
     tmp_path, monkeypatch
 ):
@@ -1264,6 +1307,50 @@ def test_compile_checks_the_output_before_loading_the_dataset(tmp_path):
     assert result.exit_code == 2
     assert "exists" in result.output
     assert taken.read_text(encoding="utf-8") == "not a directory"
+
+
+@pytest.mark.parametrize("command", ["compile", "adjust"])
+def test_cli_anchors_relative_output_and_cache_before_backend_resolution(
+    tmp_path, monkeypatch, command
+):
+    from qiskit import QuantumCircuit
+    from typer.testing import CliRunner
+
+    from qbalance import backends
+    from qbalance.dataset import save_dataset
+
+    caller = tmp_path / "caller"
+    provider = tmp_path / "provider"
+    circuit = QuantumCircuit(1, 1, name="caller")
+    circuit.x(0)
+    circuit.measure(0, 0)
+    save_dataset(caller / "dataset", [circuit])
+    previous_output = provider / "output" / "previous"
+    previous_output.parent.mkdir(parents=True)
+    previous_output.write_text("provider results", encoding="utf-8")
+    original_resolve = backends.resolve_backend
+    monkeypatch.chdir(caller)
+
+    def resolve_backend(spec):
+        backend = original_resolve(spec)
+        monkeypatch.chdir(provider)
+        return backend
+
+    monkeypatch.setattr(
+        backends if command == "compile" else wl, "resolve_backend", resolve_backend
+    )
+    args = [command, "dataset", "-b", "fake:generic:2", "-o", "output", "--overwrite"]
+    if command == "adjust":
+        args.extend(["--max-candidates", "1", "--cache-root", "caller-cache"])
+    result = CliRunner().invoke(cli.app, args)
+
+    assert result.exit_code == 0, result.exception
+    assert previous_output.read_text(encoding="utf-8") == "provider results"
+    artifact = "meta.json" if command == "compile" else "results.json"
+    assert (caller / "output" / artifact).is_file()
+    if command == "adjust":
+        assert (caller / "caller-cache" / "cache").is_dir()
+        assert not (provider / "caller-cache").exists()
 
 
 def test_compile_writes_every_twirl_instance(tmp_path):

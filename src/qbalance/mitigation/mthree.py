@@ -258,14 +258,22 @@ def _calibration_system(backend: Any, seed: Optional[int] = None) -> Any:
 
 
 def _validated_readout_counts(counts: Mapping[str, int]) -> Dict[str, int]:
-    """Restore full readout keys and retain the observed outcomes."""
+    """Restore the observed outcomes of one binary classical memory layout."""
     observed = {}
+    width = None
     for key, count in _complete_readout_counts(counts).items():
         count = validate_integral("counts value", count, non_negative=True)
-        if count:
-            # M3 chooses the correction basis from the keys. An explicit
-            # zero bin represents the same observations as an omitted bin.
-            observed[key] = count
+        # M3 chooses the correction basis from the keys. An explicit zero
+        # bin represents the same observations as an omitted bin.
+        if not count:
+            continue
+        bits = key.replace(" ", "") if isinstance(key, str) else ""
+        if not bits or bits.strip("01"):
+            raise ValueError("observed count keys must be binary bitstrings")
+        if width is not None and len(bits) != width:
+            raise ValueError("observed count keys must all have the same width")
+        width = len(bits)
+        observed[key] = count
     return observed
 
 
@@ -383,9 +391,9 @@ def apply_mthree_mitigation(
     Raises:
         OptionalDependencyError: If mthree is not installed.
         ValueError: If a count is not a non-negative integer, there are
-            no observed shots, or ``clbits`` names a bit outside the count
-            keys, repeats a bit, or leaves out a bit whose value varies
-            between outcomes.
+            no observed shots, or observed keys are nonbinary or differ in
+            width. Also raised when ``clbits`` names a bit outside the count
+            keys, repeats a bit, or leaves out a bit whose value varies.
         Exception: Whatever mthree raises when it cannot calibrate the
             backend (``GenericBackendV2`` without qiskit-aer, for one).
     """
@@ -458,7 +466,8 @@ def mitigate_twirled_counts(
     Raises:
         OptionalDependencyError: If mthree is not installed.
         ValueError: If ``raw_counts`` and ``flip_maps`` differ in length, a count
-            is not a non-negative integer, or there are no shots.
+            is not a non-negative integer, there are no shots, or observed
+            keys are nonbinary or differ in width across sampled instances.
     """
     try:
         import mthree
@@ -476,9 +485,15 @@ def mitigate_twirled_counts(
     total = sum(observed)
     if total <= 0:
         raise ValueError("raw_counts must contain at least one shot")
-    template = _register_separators(
-        next(counts for counts, shots in zip(readouts, observed) if shots > 0)
-    )
+    first = next(counts for counts in readouts if counts)
+    width = len(next(iter(first)).replace(" ", ""))
+    if any(
+        len(next(iter(counts)).replace(" ", "")) != width
+        for counts in readouts
+        if counts
+    ):
+        raise ValueError("sampled M3 instances must have the same memory width")
+    template = _register_separators(first)
 
     mit = mthree.M3Mitigation(_calibration_system(backend, seed))
     mit.cals_from_system(

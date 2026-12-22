@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import List, Optional, Sequence, Tuple
+from typing import Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -208,6 +208,31 @@ class BanditSearcher:
         std = 1.0 / self._inverse_noise_std()
         return std * std
 
+    def _combine_posterior_draw(
+        self, mean: np.ndarray, deviation: np.ndarray
+    ) -> np.ndarray:
+        """Keep small stochastic terms available for exact candidate ranking."""
+        if not np.any(np.abs(deviation) < np.abs(mean) * _RELATIVE_ROUNDING_TOLERANCE):
+            return mean + deviation
+        return self._combine_exact_posterior_draw(
+            (Fraction(float(value)) for value in mean),
+            (Fraction(float(value)) for value in deviation),
+        )
+
+    def _combine_exact_posterior_draw(
+        self, mean: Iterable[Fraction], deviation: Iterable[Fraction]
+    ) -> np.ndarray:
+        """Preserve shared means and small deviations in exact arithmetic."""
+        # Identical columns are exchangeable under the isotropic prior and
+        # must have the same posterior mean. A rounded solve can break that
+        # equality by more than the deviation that distinguishes candidates.
+        exact_means: dict[tuple[float, ...], Fraction] = {}
+        weights = []
+        for column, center, offset in zip(zip(*self._X), mean, deviation):
+            shared_mean = exact_means.setdefault(column, center)
+            weights.append(shared_mean + offset)
+        return np.asarray(weights, dtype=object)
+
     def _draw_weights(self, z: np.ndarray) -> np.ndarray:
         """Draw posterior weights, scaled when necessary to rank candidates."""
         if not self._X:
@@ -224,9 +249,9 @@ class BanditSearcher:
                         # If precision = L L.T, solve(L.T, z) has covariance
                         # precision^-1 without explicitly inverting the matrix.
                         chol = np.linalg.cholesky(precision)
-                        weights = mean + np.linalg.solve(chol.T, z)
-                        if np.all(np.isfinite(weights)):
-                            return weights
+                        deviation = np.linalg.solve(chol.T, z)
+                        if np.all(np.isfinite(mean)) and np.all(np.isfinite(deviation)):
+                            return self._combine_posterior_draw(mean, deviation)
             except (FloatingPointError, np.linalg.LinAlgError):
                 pass
 
@@ -274,11 +299,16 @@ class BanditSearcher:
                             projected = q[: len(X)].T @ normalized
                         else:
                             projected = np.linalg.solve(r.T, recovered[0] / columns)
-                        target = projected * (score_scale / scale)
-                        target += z / scale / inverse_std
-                        weights = np.linalg.solve(r, target) / columns
+                        # Keep the mean and stochastic RHS separate so large
+                        # observations cannot erase a distinguishing draw.
+                        targets = np.column_stack(
+                            (projected * (score_scale / scale), z / scale / inverse_std)
+                        )
+                        weights = np.linalg.solve(r, targets) / columns[:, None]
                         if np.all(np.isfinite(weights)):
-                            return weights
+                            return self._combine_posterior_draw(
+                                weights[:, 0], weights[:, 1]
+                            )
                 except (FloatingPointError, np.linalg.LinAlgError):
                     pass
 
@@ -318,15 +348,19 @@ class BanditSearcher:
             components[:rank] *= deviations
             components[rank:] *= Fraction(prior_std)
             score_multiplier = Fraction(score_scale)
-            components[:rank] += [
-                Fraction(value) * score_multiplier for value in mean.tolist()
-            ]
-            return basis.T @ components
+            observed_mean = np.asarray(
+                [Fraction(value) * score_multiplier for value in mean.tolist()],
+                dtype=object,
+            )
+            return self._combine_exact_posterior_draw(
+                basis[:rank].T @ observed_mean, basis.T @ components
+            )
 
         rotated = right @ (z / scale)
         draw = rotated * prior_std
-        draw[:rank] = rotated[:rank] * deviation + mean * (score_scale / scale)
-        return right.T @ draw
+        draw[:rank] = rotated[:rank] * deviation
+        mean_weights = right[:rank].T @ (mean * (score_scale / scale))
+        return self._combine_posterior_draw(mean_weights, right.T @ draw)
 
     def propose(
         self, candidates: Sequence[StrategySpec], rng: np.random.Generator

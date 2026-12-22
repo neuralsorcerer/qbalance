@@ -14,6 +14,8 @@ from math import isfinite
 from numbers import Complex, Integral, Real
 from typing import Any, cast
 
+import numpy as np
+
 from qbalance._qpy_sparse_observable import (
     DriftGenerators,
     decode_pauli_evolution,
@@ -56,6 +58,17 @@ _NATIVE_LIBRARY_NAMES = {
     "UCRZGate": "ucrz",
     "UnitaryGate": "unitary",
 }
+_NATIVE_CIRCUIT_NAMES = {
+    "Barrier": "barrier",
+    "BoxOp": "box",
+    "BreakLoopOp": "break_loop",
+    "ContinueLoopOp": "continue_loop",
+    "ForLoopOp": "for_loop",
+    "IfElseOp": "if_else",
+    "Store": "store",
+    "SwitchCaseOp": "switch_case",
+    "WhileLoopOp": "while_loop",
+}
 
 
 def _integer(value: Any) -> int:
@@ -94,6 +107,7 @@ def library_instruction_types() -> dict[str, type[Any]]:
             "IntegerComparatorGate",
             "Isometry",
             "LinearAmplitudeFunctionGate",
+            "LinearFunction",
             "MCMTGate",
             "MSGate",
             "MultiplierGate",
@@ -125,14 +139,18 @@ def needs_library_transport(operation: Any) -> bool:
         return bool(operation._decomposer.basis != "U")
     if kind is classes.get("PauliEvolutionGate"):
         return needs_pauli_evolution_transport(operation)
+    if kind is classes.get("LinearFunction"):
+        return operation.original_circuit is not None
     return kind in classes.values()
 
 
 def has_literal_library_arguments(operation: Any) -> bool:
     kind = type(operation)
     name = kind.__name__
-    return (name == "MSGate" or name in _PAULI_ROTATIONS) and (
-        kind is library_instruction_types().get(name)
+    return kind is library_instruction_types().get(name) and (
+        name == "MSGate"
+        or name in _PAULI_ROTATIONS
+        or (name == "LinearFunction" and operation.original_circuit is not None)
     )
 
 
@@ -158,17 +176,32 @@ def _native_controlled_base(operation: Any) -> Any:
     return None
 
 
-def library_label_record(operation: Any) -> dict[str, str | None] | None:
+def library_label_record(
+    operation: Any, *, rust_writer: bool
+) -> dict[str, str | None] | None:
+    from qiskit.circuit import ControlledGate
+
     kind = type(operation)
+    if rust_writer and kind is ControlledGate and operation.label:
+        # The Rust reader reconstructs generic controlled gates without their labels.
+        return {"class": kind.__name__, "label": operation.label}
     if kind is not _native_library_label_types().get(kind.__name__):
         base = _native_controlled_base(operation)
-        if base is not None and base.label is not None and kind is operation.base_class:
-            return {
-                "class": kind.__name__,
-                "base_class": base.base_class.__name__,
-                "base_label": base.label,
-            }
-        return None
+        if base is None or kind is not operation.base_class:
+            return None
+        fields: dict[str, str | None] = {}
+        if base.label is not None:
+            fields["base_label"] = base.label
+        canonical = _native_instruction_names().get(type(base))
+        if canonical is not None and base._name != canonical:
+            fields["base_name"] = base._name
+        if not fields:
+            return None
+        return {
+            "class": kind.__name__,
+            "base_class": base.base_class.__name__,
+            **fields,
+        }
     label = operation.label
     if label is None and kind.__name__ != "StatePreparation":
         return None
@@ -176,29 +209,43 @@ def library_label_record(operation: Any) -> dict[str, str | None] | None:
 
 
 def restore_library_label(operation: Any, record: Any) -> Any:
+    from qiskit.circuit import ControlledGate
+
     message = "QBalance QPY label does not match its library instruction"
-    if isinstance(record, dict) and "base_label" in record:
+    if isinstance(record, dict) and ("base_label" in record or "base_name" in record):
         base = _native_controlled_base(operation)
-        label = record["base_label"]
         if (
             base is None
             or record.get("class") != operation.base_class.__name__
             or record.get("base_class") != base.base_class.__name__
-            or not isinstance(label, str)
+            or ("base_label" in record and not isinstance(record["base_label"], str))
+            or (
+                "base_name" in record
+                and (
+                    not isinstance(record["base_name"], str)
+                    or type(base) not in _native_instruction_names()
+                )
+            )
         ):
             raise ValueError(message)
-        if base.label == label:
+        label = record.get("base_label", base.label)
+        name = record.get("base_name", base._name)
+        if base.label == label and base._name == name:
             return operation
         restored = operation.to_mutable()
         restored.base_gate = base.to_mutable()
         restored.base_gate.label = label
+        restored.base_gate.name = name
         return restored
 
     kind = type(operation)
     if (
         not isinstance(record, dict)
         or record.get("class") != kind.__name__
-        or kind is not _native_library_label_types().get(kind.__name__)
+        or (
+            kind is not ControlledGate
+            and kind is not _native_library_label_types().get(kind.__name__)
+        )
         or "label" not in record
         or (record["label"] is not None and not isinstance(record["label"], str))
     ):
@@ -212,15 +259,19 @@ def restore_library_label(operation: Any, record: Any) -> Any:
 
 @cache
 def _native_instruction_names() -> dict[type[Any], str]:
-    from qiskit.circuit import Gate, library
+    from qiskit import circuit
+    from qiskit.circuit import Instruction, library
 
     names = {}
-    for name, gate in library.get_standard_gate_name_mapping().items():
-        if isinstance(gate, Gate):
-            names[type(gate)] = name
-            names[gate.base_class] = name
+    for name, operation in library.get_standard_gate_name_mapping().items():
+        if isinstance(operation, Instruction):
+            names[type(operation)] = name
+            names[operation.base_class] = name
     for class_name, name in _NATIVE_LIBRARY_NAMES.items():
         if (kind := getattr(library, class_name, None)) is not None:
+            names[kind] = name
+    for class_name, name in _NATIVE_CIRCUIT_NAMES.items():
+        if (kind := getattr(circuit, class_name, None)) is not None:
             names[kind] = name
     return names
 
@@ -384,6 +435,11 @@ def encode_library_instruction(
     elif kind == "MSGate" and isinstance(params[0], list):
         # Matrix entries remain opaque to circuit parameter binding.
         params = [tuple(tuple(row) for row in params[0])]
+    elif kind == "LinearFunction":
+        record["definition_supplied"] = operation._definition is not None
+        # Stock QPY rebuilds this gate from its matrix and drops the original
+        # circuit. Keep the circuit opaque inside an ordinary instruction.
+        params = [operation.linear, (operation.original_circuit,)]
     elif kind == "LinearAmplitudeFunctionGate":
         record["state_qubits"] = (
             operation.num_qubits - 1 - (len(operation.breakpoints) > 1)
@@ -430,13 +486,16 @@ def encode_library_instruction(
     # Store the numeric arguments using QPY's native array and scalar formats.
     carrier = Instruction(_CARRIER_NAME, operation.num_qubits, 0, params)
     carrier.definition = operation._definition
+    if kind == "LinearFunction" and carrier._definition is None and not fingerprint:
+        carrier.definition = operation.copy().definition
+        carrier.definition.name = _CARRIER_NAME
     return carrier, record
 
 
 def decode_library_instruction(
     carrier: Any, record: Any, generators: DriftGenerators
 ) -> Any:
-    from qiskit.circuit import ControlledGate, Instruction
+    from qiskit.circuit import ControlledGate, Instruction, QuantumCircuit
 
     if (
         not isinstance(record, dict)
@@ -480,6 +539,25 @@ def decode_library_instruction(
         ):
             raise ValueError(_INVALID)
         operation = constructor(carrier.base_gate, controls, targets, ctrl_state=state)
+        if not supplied:
+            definition = None
+    elif kind == "LinearFunction":
+        supplied = record.get("definition_supplied")
+        if (
+            len(carrier.params) != 2
+            or not isinstance(matrix := carrier.params[0], np.ndarray)
+            or matrix.dtype != np.bool_
+            or matrix.shape != (carrier.num_qubits, carrier.num_qubits)
+            or not isinstance(items := carrier.params[1], tuple)
+            or len(items) != 1
+            or not isinstance(items[0], QuantumCircuit)
+            or type(supplied) is not bool
+            or definition is None
+        ):
+            raise ValueError(_INVALID)
+        operation = constructor(matrix)
+        # The circuit may have been edited since the matrix was computed.
+        operation.params = [operation.linear, items[0]]
         if not supplied:
             definition = None
     elif kind in ("Isometry", "MCGupDiag"):

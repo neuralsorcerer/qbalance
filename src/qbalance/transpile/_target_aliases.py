@@ -10,6 +10,7 @@ from qiskit.circuit import Barrier, ControlFlowOp, Gate, Store
 from qiskit.circuit.library import CXGate, RXGate, SwapGate, XGate
 from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.transpiler import AnalysisPass, TransformationPass
+from qiskit.transpiler.exceptions import TranspilerError
 
 from qbalance.transpile._target_operations import (
     make_target_alias_gate,
@@ -49,6 +50,39 @@ class _TargetNamedGate(Gate):
         )
         self.original = original
         self.keep_if_scheduled = keep_if_scheduled
+
+
+class RestoreTimedNativeGates(TransformationPass):
+    """Restore a native gate when the selected scheduler cannot time its alias."""
+
+    def __init__(self, target: Any, durations: Any) -> None:
+        super().__init__()
+        self._target = target
+        self._durations = durations
+
+    def _has_duration(self, name: str, qubits: tuple[int, ...], unit: str) -> bool:
+        try:
+            return self._durations.get(name, list(qubits), unit=unit) is not None
+        except TranspilerError:
+            return False
+
+    def run(self, dag: Any) -> Any:
+        unit = "s" if self._durations.dt is None else "dt"
+        for node in dag.op_nodes(op=_TargetNamedGate):
+            gate = node.op
+            if not gate.keep_if_scheduled:
+                continue
+            qubits = tuple(dag.find_bit(bit).index for bit in node.qargs)
+            original = gate.original
+            if (
+                not self._has_duration(gate.name, qubits, unit)
+                and _gate_registration_supported(
+                    self._target, original.name, original, qubits
+                )
+                and self._has_duration(original.name, qubits, unit)
+            ):
+                dag.substitute_node(node, original, inplace=True)
+        return dag
 
 
 class TargetGateNames(TransformationPass):

@@ -280,14 +280,14 @@ def _target_gate_alias(
     # first among otherwise equivalent registrations.
     preferred = native if native in supported else supported[0]
     if calibrate:
-        preferred = next(
-            (
-                name
-                for name in supported
-                if getattr(target[name].get(qubits), "duration", None) is not None
-            ),
-            preferred,
-        )
+        for name in supported:
+            properties = target[name]
+            if any(
+                getattr(properties.get(qargs), "duration", None) is not None
+                for qargs in (qubits, None)
+            ):
+                preferred = name
+                break
     return preferred if preferred != native else None
 
 

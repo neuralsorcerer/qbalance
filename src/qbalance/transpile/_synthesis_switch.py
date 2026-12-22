@@ -133,6 +133,7 @@ def preserve_synthesis_switch_labels(preset: Any) -> None:
         _basis_with_nested_swap_repair,
         _basis_with_sparse_block_recovery,
         _basis_with_sx_alias_recovery,
+        preserve_timed_global_basis,
     )
 
     tasks = [
@@ -154,6 +155,7 @@ def preserve_synthesis_switch_labels(preset: Any) -> None:
         elif type(task) is BasisTranslator and "run" not in vars(task):
             run = task.run
             if getattr(run, "__func__", None) is BasisTranslator.run:
+                preserve_timed_global_basis(task)
                 wrapped = _basis_with_nested_swap_repair(
                     task,
                     _basis_with_sparse_block_recovery(

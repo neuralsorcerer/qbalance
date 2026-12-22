@@ -7,9 +7,12 @@
 import numpy as np
 import pytest
 from qiskit import QuantumCircuit, qpy
-from qiskit.circuit import AnnotatedOperation, Gate, Instruction
+from qiskit.circuit import AnnotatedOperation, ClassicalRegister, Gate, Instruction
+from qiskit.circuit.classical import expr
+from qiskit.circuit.library import XGate
+from qiskit.quantum_info import Operator
 
-from qbalance import load_qpy_circuits, save_dataset
+from qbalance import load_dataset, load_qpy_circuits, save_dataset
 from qbalance.cache import fingerprint_circuit
 
 
@@ -55,6 +58,52 @@ def test_qpy_preserves_scalar_arguments_inside_control_flow(tmp_path, annotated)
     assert native.data[0].operation.label == "payload branch"
 
 
+def test_dataset_preserves_legacy_named_register_instruction_arguments(tmp_path):
+    numeric = ClassicalRegister(2, "\x000")
+    named = ClassicalRegister(2, "\x00payload")
+    empty = ClassicalRegister(2, "")
+    definition = QuantumCircuit(1, 6, name="implementation")
+    definition.x(0)
+
+    def program(direct):
+        circuit = QuantumCircuit(1, name="register_payload")
+        circuit.add_register(numeric, named, empty)
+        instruction = Instruction(
+            "opaque_payload",
+            1,
+            6,
+            [direct, (named, (empty, numeric[0])), expr.lift(numeric)],
+        )
+        instruction.definition = definition
+        circuit.append(instruction, circuit.qubits, circuit.clbits)
+        return circuit
+
+    source = program(numeric)
+    saved = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = load_dataset(saved.root).load_circuits()
+    assert fingerprint_circuit(source) == fingerprint_circuit(restored)
+    assert fingerprint_circuit(source) != fingerprint_circuit(program(numeric[0]))
+
+    def expected_arguments(circuit, *, carrier=False):
+        direct, nested, unnamed = circuit.cregs
+        reference = expr.lift if carrier else lambda register: register
+        return [
+            reference(direct),
+            (reference(nested), (reference(unnamed), direct[0])),
+            expr.lift(direct),
+        ]
+
+    assert source.data[0].operation.params == expected_arguments(source)
+    assert restored.data[0].operation.params == expected_arguments(restored)
+    with (saved.root / saved.records[0].artifact).open("rb") as stream:
+        (plain,) = qpy.load(stream)
+    plain_instruction = plain.data[0].operation
+    assert plain_instruction.params == expected_arguments(
+        plain, carrier=qpy.QPY_VERSION < 18
+    )
+    assert plain_instruction.definition == definition
+
+
 @pytest.mark.parametrize("kind", [Instruction, Gate])
 def test_qpy_fingerprint_distinguishes_exact_integer_arguments(kind):
     integer = (1 << 53) + 1
@@ -74,3 +123,55 @@ def test_qpy_fingerprint_distinguishes_exact_integer_arguments(kind):
     assert fingerprint_circuit(source) != fingerprint_circuit(
         circuit_argument(integer - 1)
     )
+
+
+@pytest.mark.parametrize("placement", ["direct", "tuple", "annotated"])
+@pytest.mark.parametrize(
+    "integer",
+    [(1 << 63) + 1, -(1 << 63) - 1, (1 << 15000) + 1],
+    ids=["positive", "negative", "arbitrary_precision"],
+)
+def test_qpy_preserves_unbounded_integer_instruction_arguments(
+    tmp_path, placement, integer
+):
+    def program(value):
+        params = [(17, (value,))] if placement == "tuple" else [value]
+        instruction = Instruction("integer_payload", 1, 0, params)
+        definition = QuantumCircuit(1, name="implementation")
+        definition.x(0)
+        instruction.definition = definition
+        if placement == "annotated":
+            instruction = AnnotatedOperation(instruction, [])
+        body = QuantumCircuit(1, name="body")
+        body.append(instruction, [0])
+        outer = Instruction("outer", 1, 0, [])
+        outer.definition = body
+        circuit = QuantumCircuit(1, name="large_integer")
+        circuit.append(outer, [0])
+        return circuit
+
+    def payload(circuit):
+        operation = circuit.data[0].operation.definition.data[0].operation
+        return operation.base_op if placement == "annotated" else operation
+
+    def argument(operation):
+        (value,) = operation.params
+        if placement == "tuple":
+            sibling, (value,) = value
+            assert sibling == 17
+        return value
+
+    source = program(integer)
+    saved = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = saved.load_circuits()
+    assert type(argument(payload(restored))) is int
+    assert argument(payload(restored)) == integer
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(program(hex(integer))) != fingerprint_circuit(source)
+    assert fingerprint_circuit(program(integer + 1)) != fingerprint_circuit(source)
+
+    with (saved.root / saved.records[0].artifact).open("rb") as stream:
+        (plain,) = qpy.load(stream)
+    plain_payload = payload(plain)
+    assert argument(plain_payload) == hex(integer)
+    assert Operator(plain_payload.definition).equiv(Operator(XGate()))

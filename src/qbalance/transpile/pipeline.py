@@ -288,12 +288,22 @@ def _generate_pm(
                 "qiskit preset pass managers are required (qiskit>=1.0)"
             ) from e
 
+        from qbalance.transpile._dd_padding import (
+            prepare_global_target_durations,
+            prepare_stock_padding,
+        )
+
+        target = preset_target.get("target")
+        if target is None:
+            target = getattr(backend, "target", None)
+        prepare_global_target_durations(target)
         if initial_layout is not None and spec.layout_method == NOISE_AWARE_LAYOUT:
             usable_target = target_without_broken_couplers(backend)
             if usable_target is not None:
                 # Supplying a coupling map beside the original Target does
                 # not constrain routing, which uses the Target's own edges.
-                preset_target["target"] = usable_target
+                target = preset_target["target"] = usable_target
+                prepare_global_target_durations(target)
 
         preset_options = dict(
             preset_target,
@@ -307,9 +317,7 @@ def _generate_pm(
         preset = generate_preset_pass_manager(
             optimization_level=spec.optimization_level, **preset_options
         )
-        from qbalance.transpile._dd_padding import preserve_padding_clbits
-
-        preserve_padding_clbits(preset.scheduling)
+        prepare_stock_padding(preset.scheduling)
         routing = getattr(preset, "routing", None)
         if routing is not None:
             from qbalance.transpile._basic_swap import preserve_basic_swap_phase
@@ -327,9 +335,6 @@ def _generate_pm(
             )
             preset.init = level_zero.init
             preset.optimization = level_zero.optimization
-        target = preset_target.get("target")
-        if target is None:
-            target = getattr(backend, "target", None)
         from qbalance.transpile._target_operations import (
             ExpandConflictingDefinitions,
             target_alias_name_is_safe,

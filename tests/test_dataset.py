@@ -1083,6 +1083,148 @@ def test_dataset_output_guards_preserve_nested_qasm_include_from_another_split(
         check_dataset_output_directory(view, out)
 
 
+@pytest.mark.parametrize("alias", [False, True])
+def test_run_matrix_rejects_output_that_would_shadow_a_qasm_include(
+    tmp_path, monkeypatch, alias
+):
+    from qbalance.benchmarking import run_matrix
+    from qbalance.strategies import StrategySpec
+
+    root = tmp_path / "source"
+    root.mkdir()
+    monkeypatch.chdir(tmp_path)
+    output = Path("definitions.json")
+    if alias:
+        parent = tmp_path / "linked-output"
+        try:
+            parent.symlink_to(tmp_path, target_is_directory=True)
+        except OSError:
+            pytest.skip("creating directory symlinks is unavailable")
+        output = parent / output
+    (root / "sample.qasm").write_text(
+        'OPENQASM 2.0; include "qelib1.inc"; include "gates.inc"; '
+        "qreg q[1]; custom q[0];",
+        encoding="ascii",
+    )
+    (root / "gates.inc").write_text('include "definitions.json";', encoding="ascii")
+    definitions = "gate custom a { x a; }"
+    (root / "definitions.json").write_text(definitions, encoding="ascii")
+    (root / DATASET_INDEX).write_text(
+        json.dumps(
+            {
+                "records": [
+                    {"name": "sample", "artifact": "sample.qasm", "format": "qasm"}
+                ]
+            }
+        ),
+        encoding="ascii",
+    )
+    original = load_dataset(root).load_circuits()
+    backend_specs = ["fake:generic:2"]
+    strategies = [StrategySpec()]
+
+    with pytest.raises(ValueError, match="source dataset"):
+        run_matrix(root, backend_specs, strategies, output)
+
+    assert not output.exists()
+    unrelated = tmp_path / "unrelated" / output.name
+    unrelated.parent.mkdir()
+    unrelated.write_text("old contents", encoding="ascii")
+    assert run_matrix(root, backend_specs, strategies, unrelated) == unrelated
+    (result,) = json.loads(unrelated.read_bytes())["results"]
+    assert result["circuit"] == "sample"
+    assert (root / "definitions.json").read_text(encoding="ascii") == definitions
+    assert load_dataset(root).load_circuits() == original
+
+
+@pytest.mark.parametrize(
+    ("include", "archive", "overwrite", "conflict"),
+    [
+        pytest.param("workload.zip", True, False, True, id="fresh-archive"),
+        pytest.param("workload/results.json", False, False, True, id="fresh-directory"),
+        pytest.param(
+            "workload/results.json", False, True, True, id="replace-directory"
+        ),
+        pytest.param(
+            "alias/results.json", False, True, True, id="replace-linked-directory"
+        ),
+        pytest.param(
+            "workload/alias/results.json", False, True, False, id="remove-old-link"
+        ),
+        pytest.param(
+            "workload/dataset/../results.json", False, True, True, id="staged-parent"
+        ),
+        pytest.param("workload/unused.inc", False, True, False, id="unrelated-member"),
+    ],
+)
+def test_workload_exports_preserve_qasm_include_precedence(
+    tmp_path, monkeypatch, include, archive, overwrite, conflict
+):
+    from qbalance.strategies import StrategySpec
+    from qbalance.workflow import Workload
+
+    root = tmp_path / "source"
+    root.mkdir()
+    monkeypatch.chdir(tmp_path)
+    (root / "sample.qasm").write_text(
+        f'OPENQASM 2.0; include "qelib1.inc"; include "{include}"; '
+        "qreg q[1]; custom q[0];",
+        encoding="ascii",
+    )
+    definition = root / include
+    definition.parent.mkdir(parents=True, exist_ok=True)
+    definition.write_text("gate custom a { x a; }", encoding="ascii")
+    (root / DATASET_INDEX).write_text(
+        '{"records":[{"name":"sample","artifact":"sample.qasm","format":"qasm"}]}',
+        encoding="ascii",
+    )
+    dataset = load_dataset(root)
+    original = dataset.load_circuits()
+    balanced = (
+        Workload.from_dataset(dataset)
+        .set_target("fake:generic:2")
+        .adjust(strategies=[StrategySpec()], cache_root=tmp_path / "cache")
+    )
+    destination = tmp_path / ("workload.zip" if archive else "workload")
+    linked = include.startswith("alias/")
+    previous = destination
+    if linked:
+        previous = tmp_path / "previous-workload"
+        previous.mkdir()
+        try:
+            destination.symlink_to(previous.name, target_is_directory=True)
+            (tmp_path / "alias").symlink_to(destination.name, target_is_directory=True)
+        except OSError:
+            pytest.skip("creating directory symlinks is unavailable")
+    if overwrite:
+        previous.mkdir(exist_ok=True)
+        (previous / "previous").write_text("keep until commit", encoding="ascii")
+    removes_link = include.startswith("workload/alias/")
+    if removes_link:
+        try:
+            (destination / "alias").symlink_to(".", target_is_directory=True)
+        except OSError:
+            pytest.skip("creating directory symlinks is unavailable")
+    publish = balanced.to_download if archive else balanced.save
+
+    if conflict:
+        with pytest.raises(ValueError, match="shadow a QASM include"):
+            publish(destination, overwrite=overwrite)
+        if overwrite:
+            assert {item.name for item in destination.iterdir()} == {"previous"}
+            assert destination.is_symlink() == linked
+        else:
+            assert not destination.exists()
+    else:
+        publish(destination, overwrite=overwrite)
+        assert (destination / "results.json").is_file()
+        assert not (destination / "previous").exists()
+        if removes_link:
+            assert not (destination / "alias").is_symlink()
+
+    assert dataset.load_circuits() == original
+
+
 def test_load_circuits_loads_qpy_and_qasm(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
     _install_fake_qiskit(monkeypatch)
@@ -1102,6 +1244,33 @@ def test_load_circuits_loads_qpy_and_qasm(tmp_path, monkeypatch: pytest.MonkeyPa
     loaded = dataset.load_circuits()
 
     assert loaded == ["loaded_qpy", "loaded:b.qasm"]
+
+
+def test_relative_dataset_handles_replay_from_the_original_working_directory(
+    tmp_path, monkeypatch
+):
+    from qiskit import QuantumCircuit
+
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    distractor = QuantumCircuit(1, name="different")
+    distractor.h(0)
+    save_dataset(other / "dataset", [distractor])
+    monkeypatch.chdir(tmp_path)
+    relative = Path("dataset")
+    original = QuantumCircuit(1, name="original")
+    original.x(0)
+    saved = save_dataset(relative, [original])
+    loaded = load_dataset(relative)
+
+    monkeypatch.chdir(other)
+
+    assert load_dataset(relative).load_circuits() == [distractor]
+    for dataset in (saved, loaded):
+        assert dataset.load_circuits() == [original]
+        assert dataset.root.is_absolute()
+        train, _ = dataset.split(frac_train=1)
+        assert train.load_circuits() == [original]
 
 
 def test_load_circuits_rejects_unknown_format(

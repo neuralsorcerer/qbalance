@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import re
 import warnings
-from typing import Any
+from contextlib import contextmanager
+from typing import Any, Iterator
 
 from qbalance._warnings import warning_filter_lock
 from qbalance.backends import resolver as backend_resolver
@@ -24,11 +25,41 @@ _IBM_MAX_CIRCUITS_WARNING = (
 )
 
 
+@contextmanager
+def _ignore_unconfigured_generic_relaxation(backend: Any) -> Iterator[None]:
+    """Silence Aer's notice when a stock fake backend opted out of noise data."""
+    from qiskit.providers.fake_provider import GenericBackendV2
+
+    if (
+        type(backend) is not GenericBackendV2
+        or getattr(backend, "_noise_info", None) is not False
+        or backend.target.qubit_properties
+    ):
+        yield
+        return
+    notice = (
+        f"Qiskit backend {backend} has no QubitProperties, so the resulting"
+        " noise model will not include any thermal relaxation errors."
+    )
+    with warning_filter_lock, warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=rf"(?-i:{re.escape(notice)})\Z",
+            category=UserWarning,
+            module=r"qiskit_aer\.noise\.noise_model\Z",
+        )
+        yield
+
+
 def _aer_from_backend(backend: Any, simulator_cls: Any) -> Any:
-    """Copy a backend into Aer without its obsolete IBM job-limit warning."""
+    """Copy a backend into Aer with scoped compatibility warning filters."""
     # Older Runtime snapshots warn when Aer reads max_circuits to make a
     # simulator configuration. Keep the original factory and calibration.
-    with warning_filter_lock, warnings.catch_warnings():
+    with (
+        _ignore_unconfigured_generic_relaxation(backend),
+        warning_filter_lock,
+        warnings.catch_warnings(),
+    ):
         warnings.filterwarnings(
             "ignore",
             message=rf"(?-i:{re.escape(_IBM_MAX_CIRCUITS_WARNING)})\Z",

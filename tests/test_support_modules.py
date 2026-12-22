@@ -413,7 +413,7 @@ def test_builtin_make_tiny_and_get_dataset_dir(tmp_path, monkeypatch):
         builtin_data.get_builtin_dataset_dir("unknown")
 
 
-@pytest.mark.parametrize("damage", ["empty_index", "truncated_qpy"])
+@pytest.mark.parametrize("damage", ["empty_index", "truncated_qpy", "unreadable_index"])
 def test_builtin_dataset_repairs_empty_or_unreadable_cache(
     tmp_path, monkeypatch, damage
 ):
@@ -423,6 +423,13 @@ def test_builtin_dataset_repairs_empty_or_unreadable_cache(
     original_circuits = dataset.load_circuits()
     if damage == "empty_index":
         (root / DATASET_INDEX).write_text('{"records": []}', encoding="utf-8")
+    elif damage == "unreadable_index":
+        if os.name != "posix":
+            pytest.skip("requires POSIX file permissions")
+        index = root / DATASET_INDEX
+        index.chmod(0)
+        if os.access(index, os.R_OK):
+            pytest.skip("this process can read files with mode zero")
     else:
         artifact = root / dataset.records[0].artifact
         artifact.write_bytes(artifact.read_bytes()[:8])
@@ -431,6 +438,28 @@ def test_builtin_dataset_repairs_empty_or_unreadable_cache(
 
     assert rebuilt.names() == ["bell", "ghz3", "qft4"]
     assert rebuilt.load_circuits() == original_circuits
+
+
+def test_builtin_dataset_repairs_swapped_legacy_artifacts(tmp_path, monkeypatch):
+    monkeypatch.setattr(builtin_data, "user_data_dir", lambda _: str(tmp_path))
+    root = builtin_data.get_builtin_dataset_dir("tiny")
+    original = builtin_data.load_dataset(root).load_circuits()
+    index = root / DATASET_INDEX
+    manifest = json.loads(index.read_bytes())
+    first, second, third = manifest["records"]
+    for record in (first, second, third):
+        record.pop("artifact_sha256")
+    first["artifact"], second["artifact"] = second["artifact"], first["artifact"]
+    index.write_text(json.dumps(manifest), encoding="utf-8")
+    assert builtin_data.load_dataset(root).load_circuits() == [
+        original[1],
+        original[0],
+        original[2],
+    ]
+
+    repaired = builtin_data.load_dataset(builtin_data.get_builtin_dataset_dir("tiny"))
+
+    assert repaired.load_circuits() == original
 
 
 def test_main_entrypoint_runs_cli(monkeypatch):

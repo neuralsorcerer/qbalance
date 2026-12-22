@@ -7,6 +7,7 @@
 from enum import IntEnum
 from io import BytesIO
 
+import numpy as np
 import pytest
 from qiskit import QuantumCircuit, qpy, transpile
 from qiskit.circuit import (
@@ -18,7 +19,7 @@ from qiskit.circuit import (
     PowerModifier,
 )
 from qiskit.circuit.annotated_operation import _canonicalize_modifiers
-from qiskit.circuit.library import CRXGate, RXGate, XGate
+from qiskit.circuit.library import CRXGate, RXGate, RZGate, XGate
 from qiskit.exceptions import QiskitError
 from qiskit.quantum_info import Operator
 from qiskit.transpiler import CouplingMap
@@ -174,6 +175,7 @@ def test_qpy_preserves_wide_annotated_controls_and_modifier_order():
             ControlModifier(64, mask),
             InverseModifier(),
             ControlModifier(33, (1 << 32) | 2),
+            PowerModifier(3),
         ]
         annotation = AnnotatedOperation(RXGate(angle), modifiers)
         circuit = QuantumCircuit(annotation.num_qubits, name="wide_control")
@@ -197,11 +199,13 @@ def test_qpy_preserves_wide_annotated_controls_and_modifier_order():
         InverseModifier(),
         ControlModifier(1, 1),
         ControlModifier(32, 2),
+        PowerModifier(3.0),
     ]
     assert _canonicalize_modifiers(carrier.modifiers) == _canonicalize_modifiers(
         original.modifiers
     )
     assert restored.data[0].operation.modifiers == original.modifiers
+    assert type(restored.data[0].operation.modifiers[-1].power) is int
     assert tuple(restored.parameters) == (angle,)
     assert restored.assign_parameters({angle: 0.44}).data[
         0
@@ -223,7 +227,7 @@ def test_qpy_preserves_exact_integer_annotation_power(parameterized, enum_power)
     def program(exponent):
         base = RXGate(angle, label="rotation") if parameterized else XGate()
         operation = AnnotatedOperation(
-            base, [InverseModifier(), PowerModifier(exponent)]
+            base, [InverseModifier(), PowerModifier(3), PowerModifier(exponent)]
         )
         circuit = QuantumCircuit(1, name="exact_power")
         circuit.append(operation, [0])
@@ -239,9 +243,13 @@ def test_qpy_preserves_exact_integer_annotation_power(parameterized, enum_power)
 
     assert restored.data[0].operation.modifiers == [
         InverseModifier(),
+        PowerModifier(3),
         PowerModifier(power),
     ]
-    assert type(restored.data[0].operation.modifiers[-1].power) is int
+    assert all(
+        type(modifier.power) is int
+        for modifier in restored.data[0].operation.modifiers[1:]
+    )
     assert fingerprint_circuit(source) == fingerprint_circuit(restored)
     assert fingerprint_circuit(program(power - 1)) != fingerprint_circuit(source)
     assert tuple(restored.parameters) == ((angle,) if parameterized else ())
@@ -253,3 +261,36 @@ def test_qpy_preserves_exact_integer_annotation_power(parameterized, enum_power)
     assert Operator(source).equiv(Operator(restored))
     with pytest.raises(QiskitError, match="qbalance_exact_annotated_power"):
         Operator(plain)
+
+
+@pytest.mark.parametrize("power", [3, -7, (1 << 52) + 1])
+def test_qpy_preserves_native_integer_power_type_and_matrix(power):
+    angle = Parameter("angle")
+
+    def program(exponent):
+        gate = AnnotatedOperation(RZGate(angle), PowerModifier(exponent))
+        circuit = QuantumCircuit(1, name="native_power")
+        circuit.append(gate, [0])
+        return circuit
+
+    source = program(power)
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    stream.seek(0)
+    (plain,) = qpy.load(stream)
+    stream.seek(0)
+    (restored,) = load_qpy(qpy, stream)
+    assert type(plain.data[0].operation.modifiers[0].power) is float
+    assert plain.data[0].operation.modifiers == [PowerModifier(float(power))]
+    assert type(restored.data[0].operation.modifiers[0].power) is int
+    assert restored.data[0].operation.modifiers == [PowerModifier(power)]
+    assert tuple(restored.parameters) == (angle,)
+
+    fingerprint = fingerprint_circuit(source)
+    assert fingerprint_circuit(restored) == fingerprint
+    assert fingerprint_circuit(program(float(power))) != fingerprint
+    bound_source = source.assign_parameters({angle: 0.3})
+    bound_restored = restored.assign_parameters({angle: 0.3})
+    np.testing.assert_array_equal(
+        Operator(bound_source).data, Operator(bound_restored).data
+    )

@@ -13,7 +13,13 @@ from typing import Any
 
 import numpy as np
 
+from qbalance._qpy_wide_switch import (
+    ambiguous_legacy_register_name,
+    decode_legacy_register_reference,
+)
+
 _INVALID = "Invalid QBalance QPY instruction scalar"
+_SIGNED_LIMIT = 1 << 63
 _NUMPY_SCALARS = {
     np.bool_,
     np.int8,
@@ -33,23 +39,40 @@ _NUMPY_SCALARS = {
 
 
 def encode_scalar_argument(
-    value: Any, *, rust_writer: bool
+    value: Any,
+    *,
+    rust_writer: bool,
+    wide_integers: bool = False,
+    legacy_registers: bool = False,
 ) -> tuple[Any, list[Any] | None]:
     if type(value) is bool:
         return value, ["bool", value]
-    if rust_writer and type(value) is int:
-        return value, ["int", str(value)]
+    if type(value) is int:
+        if wide_integers and not -_SIGNED_LIMIT <= value < _SIGNED_LIMIT:
+            # QPY integers have a signed 64-bit field. Hexadecimal strings
+            # keep the exact value regardless of its size or Python's decimal limit.
+            return hex(value), ["wide_int"]
+        if rust_writer:
+            return value, ["int", str(value)]
     if type(value) in _NUMPY_SCALARS:
         # Some readers return NumPy scalars as zero-dimensional arrays,
         # others convert them to Python doubles. Keep the scalar bytes.
         if rust_writer:
             carrier = value.item()
-            if type(carrier) is int and not -(1 << 63) <= carrier < 1 << 63:
+            if type(carrier) is int and not -_SIGNED_LIMIT <= carrier < _SIGNED_LIMIT:
                 # A tuple preserves typed arrays but has only signed integers.
                 carrier = np.asarray(value)
         else:
             carrier = bool(value) if isinstance(value, np.bool_) else value
         return carrier, ["numpy", value.dtype.str, value.tobytes().hex()]
+    if legacy_registers:
+        from qiskit.circuit import ClassicalRegister
+        from qiskit.circuit.classical import expr
+
+        if isinstance(value, ClassicalRegister) and ambiguous_legacy_register_name(
+            value.name
+        ):
+            return expr.lift(value), ["register"]
     return value, None
 
 
@@ -92,6 +115,11 @@ def decode_scalar_argument(value: Any, record: Any) -> Any:
                 result = int(digits)
                 if str(result) != digits:
                     raise ValueError(_INVALID)
+            case ["wide_int"] if type(value) is str:
+                result = int(value, 16)
+                if hex(result) != value or -_SIGNED_LIMIT <= result < _SIGNED_LIMIT:
+                    raise ValueError(_INVALID)
+                return result
             case ["numpy", str() as dtype_name, str() as encoded]:
                 dtype = np.dtype(dtype_name)
                 if (
@@ -100,6 +128,8 @@ def decode_scalar_argument(value: Any, record: Any) -> Any:
                 ):
                     raise ValueError(_INVALID)
                 result = np.frombuffer(bytes.fromhex(encoded), dtype=dtype)[0]
+            case ["register"]:
+                return decode_legacy_register_reference(value)
             case _:
                 raise ValueError(_INVALID)
         if not _matches_carrier(value, result):

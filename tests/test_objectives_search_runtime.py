@@ -870,6 +870,43 @@ def test_bandit_preserves_a_weakly_observed_twirl_direction():
     )
 
 
+def test_bandit_preserves_unobserved_draw_with_balanced_columns():
+    centered = BanditSearcher(sigma2=1e-14)
+    measured = BanditSearcher(sigma2=1e-14)
+    for count, score in [(10**8, 1e30), (10**8 + 1, 0.0)]:
+        spec = StrategySpec(
+            optimization_level=0,
+            routing_method="sabre",
+            layout_method="sabre",
+            pauli_twirling=True,
+            num_twirls=count,
+        )
+        centered.observe(spec, 0.0)
+        measured.observe(spec, score)
+
+    routing = StrategySpec(optimization_level=0, routing_method="sabre")
+    layout = StrategySpec(optimization_level=0, layout_method="sabre")
+
+    class FixedDraw:
+        def __init__(self, sign):
+            self.sign = sign
+
+        def standard_normal(self, size):
+            return self.sign * np.random.default_rng(0).standard_normal(size)
+
+    # The nearby twirl counts need the balanced solve, while the routing and
+    # layout flags always occur together. Their posterior means are equal
+    # and both models have the same covariance for this contrast.
+    choices = []
+    with np.errstate(all="raise"):
+        for sign in (-1, 1):
+            expected = centered.propose([routing, layout], rng=FixedDraw(sign))
+            choices.append(expected)
+            assert measured.propose([routing, layout], rng=FixedDraw(sign)) is expected
+            assert measured.propose([layout, routing], rng=FixedDraw(sign)) is expected
+    assert set(choices) == {routing, layout}
+
+
 @pytest.mark.parametrize(
     ("observed", "worse", "better", "seed"),
     [
@@ -923,6 +960,33 @@ def test_bandit_preserves_unobserved_draw_with_a_maximum_shared_intercept(seed):
         for candidates in ((low, high), (high, low)):
             rng = np.random.default_rng(seed)
             assert searcher.propose(candidates, rng=rng) is expected
+
+
+@pytest.mark.parametrize("routing_penalty", [-1, 1])
+def test_bandit_keeps_equal_means_in_the_exact_svd_draw(routing_penalty):
+    searcher = BanditSearcher(sigma2=1e-22)
+    for index, (level, sabre) in enumerate(
+        [(2, None), (0, "sabre"), (3, "sabre"), (2, "sabre"), (3, None)],
+        start=1,
+    ):
+        observed = StrategySpec(
+            optimization_level=level, routing_method=sabre, layout_method=sabre
+        )
+        searcher.observe(observed, 1e308 / index)
+
+    routing = StrategySpec(optimization_level=0, routing_method="sabre")
+    layout = StrategySpec(optimization_level=0, layout_method="sabre")
+
+    class FixedDraw:
+        def standard_normal(self, size):
+            return routing_penalty * (_featurize(routing) - _featurize(layout))
+
+    # The training sees the routing and layout flags together. Their means
+    # are equal, so the draw alone determines their relative rank.
+    expected = layout if routing_penalty > 0 else routing
+    with np.errstate(all="raise"):
+        for candidates in ((routing, layout), (layout, routing)):
+            assert searcher.propose(candidates, rng=FixedDraw()) is expected
 
 
 def test_bandit_proposal_ranks_close_candidates_independently_of_pool_order():

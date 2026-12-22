@@ -125,9 +125,15 @@ class StrategySpec(BaseModel):
     def _normalize_boolean_fields(cls, value: Any, info: ValidationInfo) -> Any:
         scalar = _validate_numeric_scalar(value)
         if isinstance(scalar, (Decimal, Rational, np.floating)):
-            # Pydantic can round other numeric values to 0 or 1 before testing.
-            finite = not isinstance(scalar, Decimal) or scalar.is_finite()
-            if not finite or scalar not in (0, 1):
+            # Keep Decimal comparisons within Decimal to avoid converting
+            # their coefficient to an integer on the pure Python runtime.
+            if isinstance(scalar, Decimal):
+                valid = scalar.is_finite() and (
+                    scalar.is_zero() or scalar == Decimal(1)
+                )
+            else:
+                valid = scalar in (0, 1)
+            if not valid:
                 raise ValueError(f"{info.field_name} must be a boolean or exact 0 or 1")
             return bool(scalar)
         return scalar

@@ -9,11 +9,13 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from fractions import Fraction
+from functools import cmp_to_key
 from numbers import Integral
 from typing import List, Tuple
 
 import numpy as np
 
+from qbalance._decimal_values import _decimal_ratio
 from qbalance.utils import _has_numpy_mask, finite_float_or_none
 
 _MetricValue = int | float | Fraction | Decimal
@@ -50,17 +52,64 @@ def _metric_value(metrics: Mapping[str, object] | None, key: str) -> _MetricValu
     return float("inf") if converted is None else converted
 
 
+def _compare_decimal_ratio(value: Decimal, other: int | float | Fraction) -> int:
+    """Compare a Decimal to a rational without expanding extreme exponents."""
+    sign = -1 if value.is_signed() else 1
+    if value.is_infinite():
+        return sign
+    numerator, denominator = other.as_integer_ratio()
+    if value.is_zero():
+        return int(numerator < 0) - int(numerator > 0)
+    if numerator == 0 or (numerator < 0) != (sign < 0):
+        return sign
+    adjusted = value.adjusted()
+    # Use cheap bounds on the ratio to avoid materializing a power of ten
+    # when its order relative to the Decimal is already known.
+    if adjusted >= abs(numerator).bit_length():
+        return sign
+    if adjusted < -denominator.bit_length():
+        return -sign
+    value_numerator, value_denominator = _decimal_ratio(value)
+    left = value_numerator * denominator
+    right = numerator * value_denominator
+    return int(left > right) - int(left < right)
+
+
+def _compare_metric_values(left: _MetricValue, right: _MetricValue) -> int:
+    try:
+        return int(left > right) - int(left < right)
+    except ValueError:
+        # The pure Decimal implementation can hit the integer string limit
+        # during comparisons to a rational with a large coefficient.
+        if isinstance(left, Decimal) and not isinstance(right, Decimal):
+            return _compare_decimal_ratio(left, right)
+        if isinstance(right, Decimal) and not isinstance(left, Decimal):
+            return -_compare_decimal_ratio(right, left)
+        raise
+
+
 def _metric_column(
     items: Sequence[Tuple[object, Mapping[str, object] | None]], key: str
 ) -> list[_MetricValue]:
-    """Compare Decimals exactly without setting the Decimal FloatOperation flag."""
+    """Replace Decimal columns with exact ranks for comparison and hashing."""
     values = [_metric_value(metrics, key) for _, metrics in items]
-    if any(isinstance(value, Decimal) for value in values):
-        return [
-            Decimal.from_float(value) if isinstance(value, float) else value
-            for value in values
-        ]
-    return values
+    if not any(isinstance(value, Decimal) for value in values):
+        return values
+    # Compare floats without setting the Decimal FloatOperation flag. Use
+    # integer ranks because pure Decimal hashing also has a string digit limit.
+    comparable = [
+        Decimal.from_float(value) if isinstance(value, float) else value
+        for value in values
+    ]
+    ordered = list(map(cmp_to_key(_compare_metric_values), comparable))
+    indices = sorted(range(len(ordered)), key=ordered.__getitem__)
+    ranks: list[_MetricValue] = [0] * len(values)
+    rank = 0
+    for previous, current in zip(indices, indices[1:]):
+        if ordered[previous] != ordered[current]:
+            rank += 1
+        ranks[current] = rank
+    return ranks
 
 
 def pareto_front(

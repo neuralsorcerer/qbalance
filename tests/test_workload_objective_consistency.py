@@ -7,7 +7,9 @@
 import json
 import math
 from decimal import Decimal
+from enum import IntEnum
 from fractions import Fraction
+from pathlib import Path
 from sys import float_info
 from types import SimpleNamespace
 
@@ -15,7 +17,9 @@ import numpy as np
 import pytest
 from qiskit import QuantumCircuit
 
-from qbalance.dataset import save_dataset
+from qbalance import _decimal_values
+from qbalance.dataset import CircuitDataset, CircuitRecord, save_dataset
+from qbalance.diagnostics import distribution
 from qbalance.execution.ensemble import EnsembleRun
 from qbalance.objectives import Objective
 from qbalance.strategies import Strategy, StrategySpec
@@ -29,6 +33,184 @@ def measured_workload(tmp_path):
     circuit.measure(0, 0)
     dataset = save_dataset(tmp_path / "dataset", [circuit])
     return workload.Workload.from_dataset(dataset).set_target("fake:generic:2")
+
+
+@pytest.mark.parametrize("term_name", ["depth", "depth_penalty"])
+@pytest.mark.parametrize("baseline_depth,candidate_depth", [(3, 5), (5, 3)])
+def test_adjust_compares_custom_objective_terms_in_the_regression_guard(
+    measured_workload, monkeypatch, caplog, term_name, baseline_depth, candidate_depth
+):
+    class TargetDepthObjective(Objective):
+        def _terms(self, metrics):
+            if "depth" in metrics:
+                yield term_name, float((metrics["depth"] - 8) ** 2)
+
+    baseline = StrategySpec(optimization_level=1, routing_method="sabre")
+    candidate = StrategySpec(optimization_level=0)
+
+    def compile_for_score(circuit, backend, spec, **options):
+        depth = baseline_depth if spec == baseline else candidate_depth
+        return [circuit], {"depth": depth}
+
+    monkeypatch.setattr(workload, "_compile_cached", compile_for_score)
+    result = measured_workload.adjust(
+        objective=TargetDepthObjective({"depth": 1.0}),
+        strategies=[candidate],
+        allow_regression=False,
+    )
+
+    improves = candidate_depth > baseline_depth
+    assert result.selections["trial"].spec == (candidate if improves else baseline)
+    diagnostics = result.selection_diagnostics()["trial"]
+    assert diagnostics["comparable_objective_terms"] == [term_name]
+    assert diagnostics["objective_delta"] == (-16.0 if improves else 0.0)
+    assert diagnostics["objective_improved"] is True
+    assert "no finite contribution" not in caplog.text
+
+
+def test_adjust_preserves_the_backend_used_when_retargeted_during_selection(
+    measured_workload, tmp_path
+):
+    original = measured_workload.backend_spec
+    replacement = "fake:generic:3"
+
+    def candidates():
+        measured_workload.backend_spec = replacement
+        yield StrategySpec(optimization_level=0)
+
+    result = measured_workload.adjust(
+        objective={"depth": 1},
+        strategies=candidates(),
+        cache_root=tmp_path / "cache",
+    )
+
+    assert measured_workload.backend_spec == replacement
+    assert result.backend_spec == original
+    output = tmp_path / "balanced"
+    result.save(output)
+    assert workload.load_balanced_workload(output).backend_spec == original
+
+
+def test_adjust_keys_cache_after_an_explicit_strategy_iterator(tmp_path, monkeypatch):
+    from qiskit.providers.fake_provider import GenericBackendV2
+
+    circuit = QuantumCircuit(1, name="probe")
+    circuit.x(0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    backend = GenericBackendV2(1, basis_gates=["x"], seed=0)
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    work = workload.Workload.from_dataset(dataset).set_target("refreshable")
+    spec = StrategySpec(optimization_level=1, routing_method="sabre")
+    calibration = backend.target["x"][(0,)]
+    calibration.error = 0.125
+    compile_ensemble = workload.compile_ensemble
+    compiled = []
+
+    def record_compile(*args, **kwargs):
+        compiled.append(kwargs["spec"])
+        return compile_ensemble(*args, **kwargs)
+
+    monkeypatch.setattr(workload, "compile_ensemble", record_compile)
+
+    def estimated_error(strategies):
+        result = work.adjust(
+            strategies=strategies,
+            objective={"estimated_error": 1},
+            cache_root=tmp_path / "cache",
+        )
+        return result.selections["probe"].metrics["estimated_error"]
+
+    def refreshed_strategies():
+        calibration.error = 0.5
+        yield spec
+
+    assert estimated_error([spec]) == pytest.approx(0.125)
+    assert estimated_error([spec]) == pytest.approx(0.125)
+    assert compiled == [spec]
+    assert estimated_error(refreshed_strategies()) == pytest.approx(0.5)
+    assert compiled == [spec, spec]
+
+
+def test_adjust_resolves_relative_dataset_before_strategy_iteration(
+    tmp_path, monkeypatch
+):
+    authored = QuantumCircuit(1, name="trial")
+    authored.x(0)
+    original = tmp_path / "original"
+    alternate = tmp_path / "alternate"
+    source = save_dataset(original / "dataset", [authored])
+    save_dataset(alternate / "dataset", [QuantumCircuit(1, name="trial")])
+    monkeypatch.chdir(original)
+    dataset = CircuitDataset(
+        Path("dataset"), [CircuitRecord("trial", source.records[0].artifact, "qpy")]
+    )
+
+    def candidates():
+        monkeypatch.chdir(alternate)
+        yield StrategySpec(optimization_level=0)
+
+    adjusted = (
+        workload.Workload.from_dataset(dataset)
+        .set_target("fake:generic:2")
+        .adjust(
+            objective={"depth": 1},
+            strategies=candidates(),
+            cache_root=tmp_path / "cache",
+        )
+    )
+
+    assert adjusted.selections["trial"].metrics["depth"] == authored.depth()
+    assert adjusted.dataset.root == source.root
+    assert dataset.root == Path("dataset")
+    output = tmp_path / "balanced"
+    adjusted.save(output)
+    assert workload.load_balanced_workload(output).dataset.load_circuits() == [authored]
+
+
+def test_adjust_preserves_the_callers_qasm_include_directory(tmp_path, monkeypatch):
+    original = tmp_path / "original"
+    alternate = tmp_path / "alternate"
+    source = tmp_path / "dataset"
+    for folder in (original, alternate, source):
+        folder.mkdir()
+    filename = "rotation.inc"
+    include = original / filename
+    include.write_text("gate rotate a { x a; }", encoding="utf-8")
+    (alternate / filename).write_text("gate rotate a { }", encoding="utf-8")
+    (source / filename).write_text("gate rotate a { z a; }", encoding="utf-8")
+    (source / "trial.qasm").write_text(
+        'OPENQASM 2.0; include "qelib1.inc"; include "rotation.inc"; '
+        "qreg q[1]; rotate q[0];",
+        encoding="utf-8",
+    )
+    dataset = CircuitDataset(source, [CircuitRecord("trial", "trial.qasm", "qasm")])
+    monkeypatch.chdir(original)
+    authored = dataset.load_circuits()
+
+    def candidates():
+        monkeypatch.chdir(alternate)
+        yield StrategySpec(optimization_level=0)
+
+    adjusted = (
+        workload.Workload.from_dataset(dataset)
+        .set_target("fake:generic:2")
+        .adjust(
+            objective={"depth": 1},
+            strategies=candidates(),
+            cache_root=tmp_path / "cache",
+        )
+    )
+    assert adjusted.selections["trial"].metrics["depth"] == 1
+    assert adjusted.dataset.load_circuits() == authored
+    with pytest.raises(ValueError, match="belongs to the source dataset"):
+        adjusted.to_download(include, overwrite=True)
+
+    output = tmp_path / "balanced"
+    adjusted.save(output)
+    replay = workload.load_balanced_workload(output).dataset
+    assert replay.records[0].format == "qpy"
+    (restored,) = replay.load_circuits()
+    assert restored.data[0].operation.definition.count_ops() == {"x": 1}
 
 
 @pytest.mark.parametrize(
@@ -351,6 +533,27 @@ def test_summary_averages_objective_deltas_before_rounding(tmp_path):
     assert expected in workload.load_balanced_workload(output).summary()
 
 
+@pytest.mark.parametrize("pure_decimal", [False, True])
+def test_summary_formats_a_precise_mean_without_stringifying_the_ratio(
+    measured_workload, monkeypatch, pure_decimal
+):
+    if pure_decimal:
+        from _pydecimal import Decimal as PythonDecimal
+
+        monkeypatch.setattr(_decimal_values, "Decimal", PythonDecimal)
+        monkeypatch.setattr(distribution, "Decimal", PythonDecimal)
+
+    time = _decimal_values._parse_finite_decimal("1.0005" + "0" * 4500 + "1")
+    result = workload.BalancedWorkload(
+        measured_workload.dataset,
+        "fake:generic:2",
+        {"trial": Strategy(StrategySpec(), {"compile_time_s": time})},
+        baseline_metrics={"trial": {"compile_time_s": 1.0}},
+    )
+
+    assert "compile_time_s: 1 -> 1.001" in result.summary()
+
+
 def test_summary_keeps_comparison_when_delta_underflows(measured_workload):
     base = 1.0
     result = workload.BalancedWorkload(
@@ -463,6 +666,34 @@ def test_candidate_selection_resolves_equal_rounded_scores(
     assert ranked_fast["original_index"] == 1
 
 
+@pytest.mark.parametrize("weight_sign", [-1, 1])
+def test_adjust_distinguishes_missing_zero_from_an_underflowed_term(
+    measured_workload, monkeypatch, tmp_path, weight_sign
+):
+    def run_ensemble(*args, **kwargs):
+        return EnsembleRun({"0": 1, "1": 1}, mthree_probs={"0": 0.5, "1": 0.5})
+
+    monkeypatch.setattr(workload, "run_ensemble", run_ensemble)
+    plain = StrategySpec(optimization_level=0)
+    mitigated = StrategySpec(optimization_level=0, mthree=True)
+    worse, better = (plain, mitigated) if weight_sign < 0 else (mitigated, plain)
+    result = measured_workload.adjust(
+        objective={"mitigated_top_prob": weight_sign * math.ulp(0.0)},
+        strategies=[worse, better],
+        cache_root=tmp_path / "cache",
+    )
+
+    assert result.selections["trial"].spec == better
+    rows = result.candidate_rankings()["trial"]
+    assert [row["original_index"] for row in rows] == [1, 0]
+    assert [row["selection_score"] for row in rows] == [0.0, 0.0]
+    assert [row["selected"] for row in rows] == [True, False]
+
+    output = tmp_path / "balanced"
+    result.save(output)
+    assert workload.load_balanced_workload(output).candidate_rankings()["trial"] == rows
+
+
 def test_workload_export_preserves_the_objective_for_scaled_large_depth(
     measured_workload, monkeypatch, tmp_path
 ):
@@ -494,6 +725,43 @@ def test_workload_export_preserves_the_objective_for_scaled_large_depth(
     result.save(output)
     reloaded = workload.load_balanced_workload(output)
     assert reloaded.selections["trial"].metrics["depth"] == count
+    assert reloaded.candidate_rankings()["trial"] == ranking
+    assert reloaded.selection_diagnostics()["trial"] == diagnostics
+
+
+def test_rounded_ties_keep_large_integral_metrics_before_export(
+    measured_workload, monkeypatch, tmp_path
+):
+    class Depth(IntEnum):
+        FAST = 10**325
+        BASELINE = FAST + 1
+        SLOW = FAST + 2
+
+    depths = {0: Depth.SLOW, 1: Depth.BASELINE, 3: Depth.FAST}
+
+    def compile_circuit(circuit, backend, spec, **options):
+        return [circuit], {"depth": depths[spec.optimization_level]}
+
+    monkeypatch.setattr(workload, "_compile_cached", compile_circuit)
+    slow = StrategySpec(optimization_level=0)
+    fast = StrategySpec(optimization_level=3)
+    result = measured_workload.adjust(
+        objective={"depth": 1e-100},
+        strategies=[slow, fast],
+        allow_regression=False,
+    )
+
+    assert result.selections["trial"].spec == fast
+    ranking = result.candidate_rankings()["trial"]
+    assert [row["original_index"] for row in ranking] == [1, 0]
+    assert ranking[0]["selection_score"] == ranking[1]["selection_score"]
+    diagnostics = result.selection_diagnostics()["trial"]
+    assert diagnostics["objective_delta"] == -1e-100
+    assert diagnostics["objective_improved"] is True
+
+    output = tmp_path / "balanced"
+    result.save(output)
+    reloaded = workload.load_balanced_workload(output)
     assert reloaded.candidate_rankings()["trial"] == ranking
     assert reloaded.selection_diagnostics()["trial"] == diagnostics
 

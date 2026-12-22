@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import decimal
 import errno
 import json
 import math
@@ -24,6 +25,7 @@ from qbalance import _decimal_values
 from qbalance.reports import common as report_common
 from qbalance.reports import html as report_html
 from qbalance.reports import markdown as report_md
+from tests.process_helpers import WORKER_RELEASE_TIMEOUT, WORKER_TIMEOUT, join_worker
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX publication locking")
@@ -365,6 +367,108 @@ def test_reports_preserve_precision_of_decimal_json_numbers(tmp_path, render_rep
     assert isinstance(
         report_common.load_matrix(matrix)["results"][0]["metrics"]["depth"], float
     )
+
+
+@pytest.mark.parametrize("pure_decimal", [False, True])
+def test_reports_group_equivalent_numeric_strategy_spellings(
+    tmp_path, render_report, pure_decimal, monkeypatch
+):
+    import _pydecimal
+
+    backend = _pydecimal if pure_decimal else decimal
+    monkeypatch.setattr(_decimal_values, "Decimal", backend.Decimal)
+    monkeypatch.setattr(report_common, "Decimal", backend.Decimal)
+    integers = {
+        "optimization_level": 0,
+        "seed_transpiler": 7,
+        "num_twirls": 8,
+        "seed_suppression": 2,
+        "zne_degree": 1,
+        "resilience_level": 2,
+    }
+    rows = []
+    for depth, fraction in ((2, ""), (4, "." + "0" * 4500)):
+        fields = ",".join(
+            f'"{name}":{value}{fraction}' for name, value in integers.items()
+        )
+        rows.append(
+            '{"backend":"sim","strategy":{"measurement_twirling":true,"zne":true,'
+            f'"zne_factors":[1.0,3.0,5.0],{fields}}},'
+            f'"metrics":{{"depth":{depth}}}}}'
+        )
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results":[' + ",".join(rows) + "]}", encoding="utf-8")
+
+    with backend.localcontext() as context:
+        context.clear_flags()
+        context.traps[backend.FloatOperation] = True
+        report = render_report(matrix, tmp_path / "report").read_text(encoding="utf-8")
+        assert not context.flags[backend.FloatOperation]
+
+    assert report.count("opt0,seedt=7,meas_twirl8,seeds=2,zne,res=2") == 1
+    assert "0/2" in report
+
+
+def test_reports_group_legacy_strategy_option_aliases(tmp_path, render_report):
+    from qbalance.strategies import StrategySpec
+
+    native = {
+        "optimization_level": 1,
+        "pauli_twirling": False,
+        "dynamical_decoupling": True,
+        "dd_sequence": "YY",
+        "seed_transpiler": 0,
+        "num_twirls": 1,
+    }
+    legacy = {
+        "optimization_level": "1.0",
+        "pauli_twirling": "false",
+        "dynamical_decoupling": "yes",
+        "dd_sequence": " yy ",
+        "seed_transpiler": "0",
+        "num_twirls": "1.0",
+        "zne": "off",
+        "measurement_twirling": "0",
+        "mthree": "no",
+        "cutting": "false",
+    }
+    assert StrategySpec.model_validate(native) == StrategySpec.model_validate(legacy)
+    matrix = tmp_path / "matrix.json"
+    rows = [
+        {"backend": "sim", "strategy": spec, "metrics": {"depth": depth}}
+        for spec, depth in ((native, 2), (legacy, 4))
+    ]
+    matrix.write_text(json.dumps({"results": rows}), encoding="utf-8")
+
+    report = render_report(matrix, tmp_path / "report").read_text(encoding="utf-8")
+
+    assert report.count("opt1,dd=YY") == 1
+    assert "0/2" in report
+    assert "twirl" not in report
+
+
+def test_reports_group_omitted_defaults_and_text_zne_factors(tmp_path, render_report):
+    from qbalance.strategies import StrategySpec
+
+    canonical = StrategySpec(zne=True)
+    strategies = [
+        canonical.model_dump(),
+        {"zne": True},
+        {"zne": "yes", "zne_factors": ["1.0", "3", "5.00"]},
+    ]
+    assert all(StrategySpec.model_validate(spec) == canonical for spec in strategies)
+    matrix = tmp_path / "matrix.json"
+    rows = [
+        {"backend": "sim", "strategy": spec, "metrics": {"depth": depth}}
+        for spec, depth in zip(strategies, (2, 4, 6))
+    ]
+    matrix.write_text(json.dumps({"results": rows}), encoding="utf-8")
+
+    report = render_report(matrix, tmp_path / "report").read_text(encoding="utf-8")
+
+    assert report.count("opt1,zne") == 1
+    assert "0/3" in report
+    assert "zf=" not in report
 
 
 @pytest.mark.parametrize("pure_decimal", [False, True])
@@ -773,6 +877,14 @@ def test_markdown_report_keeps_a_pipe_inside_one_cell(tmp_path):
     ]
 
 
+def test_markdown_report_preserves_an_all_space_label(tmp_path):
+    matrix = _matrix_with(tmp_path, "  ", {"optimization_level": 1})
+
+    out = report_md.render_markdown(matrix, tmp_path / "out")
+
+    assert "## Backend: `  `" in out.read_text(encoding="utf-8").splitlines()
+
+
 def test_reports_count_failed_trials(tmp_path):
     """Regression: a failed trial looked exactly like a successful one.
 
@@ -1006,7 +1118,7 @@ def _publish_report_pair(matrix, out_dir, value, staged, finish):
     def wait_before_html(source, destination):
         if destination == out_dir / "report.html":
             staged.set()
-            if not finish.wait(timeout=20):
+            if not finish.wait(timeout=WORKER_RELEASE_TIMEOUT):
                 raise TimeoutError("test did not release the report publication")
         original_replace(source, destination)
 
@@ -1041,15 +1153,14 @@ def test_concurrent_processes_publish_consistent_report_pairs(tmp_path):
     )
     first.start()
     try:
-        assert first_markdown_published.wait(timeout=15)
+        assert first_markdown_published.wait(timeout=WORKER_TIMEOUT)
         second.start()
-        assert second_pair_staged.wait(timeout=15)
+        assert second_pair_staged.wait(timeout=WORKER_TIMEOUT)
         second.join(timeout=1)
         assert second.is_alive(), "the second pair published while the first was open"
         finish_first.set()
         for process in (first, second):
-            process.join(timeout=15)
-            assert process.exitcode == 0
+            join_worker(process)
     finally:
         finish_first.set()
         for process in (first, second):

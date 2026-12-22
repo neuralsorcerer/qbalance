@@ -9,10 +9,9 @@ from __future__ import annotations
 import errno
 import json
 import sys
-from functools import partial
 from os.path import realpath
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, List, Optional
+from typing import Any, BinaryIO, Dict, Iterable, List, Optional
 
 import typer
 from rich.console import Console
@@ -123,10 +122,12 @@ def _check_output_dir(
     return True
 
 
-def _check_dataset_overwrite(dataset: CircuitDataset, out: Path) -> None:
+def _check_dataset_overwrite(
+    dataset: CircuitDataset, out: Path, *, published_files: Iterable[Path] = ()
+) -> None:
     """Report a dataset-file conflict as an invalid CLI output path."""
     try:
-        check_dataset_output_directory(dataset, out)
+        check_dataset_output_directory(dataset, out, published_files=published_files)
     except ValueError as exc:
         raise typer.BadParameter(str(exc), param_hint="--out") from exc
 
@@ -313,6 +314,7 @@ def adjust_cmd(
     kept.  The copied dataset, results.json, and summary.txt are written to
     --out.
     """
+    out = Path(out).absolute()
     replaces_existing = _check_output_dir(out, overwrite, source=dataset_dir)
     cache_root = _path_option_or_none(cache_root)
     cache_paths: list[Path] = []
@@ -541,6 +543,7 @@ def compile_cmd(
 
     # --overwrite replaces a previous output directory only: never a file,
     # and never a directory holding the dataset being compiled.
+    out = Path(out).absolute()
     replaces_existing = _check_output_dir(out, overwrite, source=dataset_dir)
     try:
         from qiskit import qpy
@@ -553,7 +556,6 @@ def compile_cmd(
         _check_dataset_overwrite(ds, out)
     circuits = ds.load_circuits()
     b = resolve_backend(backend)
-    out = Path(out)
     meta: Dict[str, Any] = {
         "backend": backend,
         "strategy": spec.model_dump(),
@@ -564,13 +566,20 @@ def compile_cmd(
     }
     # Artifacts can share a stem across formats, case, or Unicode spellings.
     used_outputs: set[str] = set()
+
+    def check_publication(destination: Path) -> None:
+        artifacts = [Path(name) for name in meta["artifacts"].values()]
+        _check_dataset_overwrite(
+            ds, destination, published_files=[Path("meta.json"), *artifacts]
+        )
+
     # Written beside --out and swapped in at the end, so a circuit that fails
     # to compile leaves a previous output intact rather than deleted.
     with replacing_directory(
         out,
         overwrite=overwrite,
         require_directory=True,
-        check_destination=partial(_check_dataset_overwrite, ds) if overwrite else None,
+        check_destination=check_publication,
     ) as staging:
         compiled_dir = staging / "compiled"
         compiled_dir.mkdir()

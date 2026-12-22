@@ -44,11 +44,15 @@ class CacheEntry:
 
     Args:
         key: Stable cache key.
-        dir: Directory that stores cache artifacts for the key.
+        dir: Directory that stores cache artifacts for the key. A relative path
+            is anchored to the working directory at construction.
     """
 
     key: str
     dir: Path
+
+    def __post_init__(self) -> None:
+        self.dir = self.dir.absolute()
 
 
 def fingerprint_circuit(circuit: Any) -> str:
@@ -68,13 +72,13 @@ def fingerprint_circuit(circuit: Any) -> str:
 
 
 def cache_dir(root: Optional[Path] = None) -> Path:
-    """Return the compile-cache directory: ``ROOT/cache``.
+    """Return the absolute path of the compile-cache directory ``ROOT/cache``.
 
     Args:
         root (default: None): Cache root; the platform's user cache
             directory for qbalance when ``None``.
     """
-    return (root or default_cache_dir("qbalance")) / "cache"
+    return ((root or default_cache_dir("qbalance")) / "cache").absolute()
 
 
 def get_entry(key: str, root: Optional[Path] = None) -> CacheEntry:
@@ -180,9 +184,9 @@ def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]
         from qiskit import qpy
     except Exception as e:  # pragma: no cover
         raise OptionalDependencyError("qiskit is required for cache load") from e
-    # Writers publish metadata before changed circuit bytes. Read the circuit
-    # first so even a legacy entry without a digest stays consistent during
-    # its first update to the new format.
+    # Writers publish metadata before circuit bytes when the payload changes.
+    # Read the circuit first so even a legacy entry without a digest stays
+    # consistent during its first update to the new format.
     try:
         payload = qpy_path.read_bytes()
         stored = _decode_cache_metadata(meta.read_text(encoding="utf-8"))
@@ -231,73 +235,93 @@ def load_compiled(entry: CacheEntry) -> Optional[Tuple[Any, Dict]]:
     return circuits[0], m
 
 
-def _retain_cache_metadata(source: Path, backup: Path) -> None:
-    if not source.is_symlink():
+def _retain_cache_file(source: Path, backup: Path) -> bool:
+    """Save the old file and report whether its original name was moved."""
+    current = source.lstat()
+    regular = stat.S_ISREG(current.st_mode)
+    if not stat.S_ISLNK(current.st_mode):
         try:
             os.link(source, backup)
-            return
+            return False
         except OSError:
-            # A shared cache can be on a filesystem without hard links.
-            pass
-    shutil.copy2(source, backup, follow_symlinks=False)
+            if regular and current.st_nlink > 1:
+                # A copy would lose the existing hardlink during rollback.
+                _replace_with_retry(source, backup)
+                return True
+    try:
+        shutil.copy2(source, backup, follow_symlinks=False)
+    except PermissionError:
+        if not regular:
+            raise
+        # An unreadable file may still be renamed on a shared filesystem.
+        _replace_with_retry(source, backup)
+        return True
+    return False
 
 
 def _publish_compiled(
     directory: Path, payload: bytes, metadata: bytes, *, digest: str
 ) -> None:
-    """Publish under the writer lock and retain prior metadata on failure."""
+    """Publish under the writer lock and retain the previous entry on failure."""
     meta_path = directory / "meta.json"
     qpy_path = directory / "compiled.qpy"
     same_payload = False
+    linked_payload = False
     with suppress(OSError):
         current = qpy_path.lstat()
+        linked_payload = stat.S_ISLNK(current.st_mode)
+        if linked_payload:
+            current = qpy_path.stat()
+        linked_payload = linked_payload or current.st_nlink > 1
         if stat.S_ISREG(current.st_mode) and current.st_size == len(payload):
             with qpy_path.open("rb") as handle:
                 same_payload = (
                     hashlib.file_digest(handle, "sha256").hexdigest() == digest
                 )
-    if same_payload:
+    if same_payload and not linked_payload:
         # Readers would accept the new digest immediately. Make the metadata
         # write the only commit so a later QPY write cannot fail and roll it back.
         atomic_write_bytes(meta_path, metadata)
         return
 
+    if same_payload:
+        # Own the linked payload before making the new metadata readable.
+        first_path, first_data = qpy_path, payload
+        commit_path, commit_data = meta_path, metadata
+    else:
+        first_path, first_data = meta_path, metadata
+        commit_path, commit_data = qpy_path, payload
+
     recovery = None
     backup = None
-    restore_metadata = False
+    restore_first = False
     preserve_backup = False
     try:
-        if os.path.lexists(meta_path):
+        if os.path.lexists(first_path):
             recovery = Path(mkdtemp(prefix=".qbalance-cache-", dir=directory))
             _grant_directory_owner_access(recovery)
-            backup = recovery / meta_path.name
-            try:
-                _retain_cache_metadata(meta_path, backup)
-            except PermissionError:
-                if not stat.S_ISREG(meta_path.lstat().st_mode):
-                    raise
-                # A restrictive mode can prevent copying an old entry on a
-                # filesystem without hard links. Readers can miss while the
-                # unreadable file is held aside for rollback.
-                _replace_with_retry(meta_path, backup)
-                restore_metadata = True
+            backup = recovery / first_path.name
+            restore_first = _retain_cache_file(first_path, backup)
         try:
-            atomic_write_bytes(meta_path, metadata)
-            restore_metadata = True
-            atomic_write_bytes(qpy_path, payload)
+            atomic_write_bytes(first_path, first_data)
+            restore_first = True
+            atomic_write_bytes(commit_path, commit_data)
         except BaseException as error:
-            if not restore_metadata:
+            if not restore_first:
                 raise
             try:
                 if backup is None:
-                    meta_path.unlink(missing_ok=True)
+                    first_path.unlink(missing_ok=True)
                 else:
-                    _replace_with_retry(backup, meta_path)
+                    _replace_with_retry(backup, first_path)
             except OSError as restore_error:
-                detail = f"Restoring cache metadata failed ({restore_error})."
+                file_description = "QPY payload" if same_payload else "metadata"
+                detail = f"Restoring cache {file_description} failed ({restore_error})."
                 if backup is not None:
                     preserve_backup = True
-                    detail += f" The previous cache metadata remains at {backup}."
+                    detail += (
+                        f" The previous cache {file_description} remains at {backup}."
+                    )
                 error.add_note(detail)
             raise
     finally:
@@ -311,9 +335,9 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
 
     Both files are serialized before publication. The metadata records circuit
     schedules and the digest of the circuit bytes, so a reader that observes
-    mismatched files during an update treats the entry as a miss. A failed QPY
-    write restores the previous metadata when possible. When the existing
-    regular QPY file matches, the update commits by replacing metadata atomically.
+    mismatched files during an update treats the entry as a miss. On failure,
+    the previous files are restored when possible. Identical owned QPY bytes
+    are reused. Identical linked bytes are replaced before metadata commits.
 
     Args:
         entry: Where to store the circuits.

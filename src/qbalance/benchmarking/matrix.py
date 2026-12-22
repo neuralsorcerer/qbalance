@@ -93,12 +93,19 @@ def run_matrix(
             strategy invalid, ``out_json`` a directory or a file belonging to
             the source dataset, or the dataset invalid. Also raised if the
             dataset changes before publication of an output inside it.
+        OSError: If the dataset cannot be read or the output path cannot be used.
         QBalanceError: If a backend spec cannot be resolved.
     """
     shots = validate_integral("shots", shots, positive=True)
     seed = validate_integral("seed", seed, non_negative=True)
     execute = validate_flag("execute", execute)
     profile = validate_flag("profile", profile)
+    # Iterators and providers can change the working directory. Keep paths
+    # and QASM's caller-directory include lookup anchored at entry.
+    caller_dir = Path.cwd()
+    dataset_path = Path(dataset_dir).absolute()
+    out_json = Path(out_json)
+    output_path = out_json.absolute()
     if isinstance(backend_specs, (str, bytes)):
         raise ValueError("backend_specs must be a sequence of backend specs")
     try:
@@ -113,25 +120,26 @@ def run_matrix(
         raise ValueError("backend_specs must be backend spec strings")
     # Kept in order and with repeats: every requested strategy gets its rows.
     strategies = coerce_strategy_specs(strategies, deduplicate=False)
-    out_json = Path(out_json)
-    if out_json.is_dir():
+    if output_path.is_dir():
         # Checked up front: the file is written only after every trial ran.
         raise ValueError(
             f"out_json {out_json} is a directory; pass the matrix JSON file path"
         )
 
-    dataset_path = Path(dataset_dir)
     ds = load_dataset(dataset_path)
-    check_dataset_output_file(ds, out_json)
+    if any(record.format == "qasm" for record in ds.records):
+        ds._qasm_include_cwd = caller_dir
+    initial_output_parent = _resolve_output_parent(output_path.parent)
+    check_dataset_output_file(ds, initial_output_parent / output_path.name)
     # Keep the evaluated directory and initial output boundary even if the
     # dataset path is a symlink that moves while resolving a backend.
-    source_root = dataset_path.resolve()
+    source_root = Path(os.path.realpath(dataset_path))
     source_identity = _directory_identity(dataset_path, DATASET_INDEX)
     if source_identity is not None:
         _verify_directory_identity(
             source_root, DATASET_INDEX, source_identity, "Dataset"
         )
-    initially_in_source = _inside_source(out_json.parent.resolve(), source_root)
+    initially_in_source = _inside_source(initial_output_parent, source_root)
     circuits = ds.load_circuits()
     n_records = len(ds.records)
     n_circuits = len(circuits)
@@ -144,7 +152,7 @@ def run_matrix(
     # Resolve the entire matrix before compiling or submitting any trial.
     # A bad spec late in the list can otherwise waste earlier hardware runs.
     backend_entries = [(spec, resolve_backend(spec)) for spec in backend_specs]
-    out_json.parent.mkdir(parents=True, exist_ok=True)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Strategy serialization is pure; compute once and reuse in inner loops.
     strategy_entries = tuple(
@@ -201,15 +209,16 @@ def run_matrix(
     output = json.dumps(strict_json_value(payload), indent=2, allow_nan=False).encode(
         "utf-8"
     )
-    output_parent = out_json.parent.resolve()
+    output_parent = _resolve_output_parent(output_path.parent)
     in_source = initially_in_source or _inside_source(output_parent, source_root)
     if not in_source:
         # A replacement may redirect the dataset path to the output directory.
-        current_root = dataset_path.resolve()
+        current_root = Path(os.path.realpath(dataset_path))
         in_source = current_root != source_root and _inside_source(
             output_parent, current_root
         )
-    destination = output_parent / out_json.name if in_source else out_json
+    # Use the resolved parent for both validation and the atomic write.
+    destination = output_parent / output_path.name
     publication = _matrix_source_write_lock(source_root) if in_source else nullcontext()
     with publication:
         # The source may have acquired an artifact at the output path during
@@ -221,6 +230,16 @@ def run_matrix(
             )
         atomic_write_bytes(destination, output)
     return out_json
+
+
+def _resolve_output_parent(path: Path) -> Path:
+    """Resolve an existing or prospective output directory."""
+    resolved = Path(os.path.realpath(path))
+    # The output directory may not exist yet. Validate other failures via
+    # stat, since Path.resolve converts link loops to RuntimeError on 3.12.
+    with suppress(FileNotFoundError):
+        resolved.stat()
+    return resolved
 
 
 def _inside_source(parent: Path, source: Path) -> bool:

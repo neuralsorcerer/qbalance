@@ -23,7 +23,17 @@ import numpy as np
 import pytest
 from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister, qpy, transpile
 from qiskit.circuit import Measure, Parameter
-from qiskit.circuit.library import RXGate, RZGate, SXGate, UnitaryGate, XGate
+from qiskit.circuit.library import (
+    CXGate,
+    DiagonalGate,
+    RXGate,
+    RZGate,
+    SXGate,
+    UCRXGate,
+    UnitaryGate,
+    XGate,
+    ZGate,
+)
 from qiskit.providers.fake_provider import GenericBackendV2
 from qiskit.transpiler import CouplingMap, InstructionDurations, Target
 from qiskit.transpiler.preset_passmanagers import builtin_plugins
@@ -601,8 +611,9 @@ def test_workload_publication_protects_a_late_dataset_file(
         original_write_to = balanced._write_to
 
         def write_to_then_move(path):
-            original_write_to(path)
+            published = original_write_to(path)
             move_artifact()
+            return published
 
         monkeypatch.setattr(balanced, "_write_to", write_to_then_move)
 
@@ -863,6 +874,36 @@ def test_matrix_final_publication_protects_late_artifact_aliases(
 
     assert output.samefile(artifact)
     assert artifact.read_bytes() == original
+
+
+def test_matrix_publishes_to_the_validated_output_directory(tmp_path, monkeypatch):
+    dataset = save_dataset(tmp_path / "dataset", [QuantumCircuit(1, name="q")])
+    artifact = dataset.root / dataset.records[0].artifact
+    original = artifact.read_bytes()
+    destination = tmp_path / "results"
+    destination.mkdir()
+    alias = tmp_path / "output"
+    try:
+        alias.symlink_to(destination, target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip("directory symlinks are not available")
+
+    write = matrix.atomic_write_bytes
+
+    def move_alias_before_writing(path, payload):
+        alias.unlink()
+        alias.symlink_to(dataset.root, target_is_directory=True)
+        write(path, payload)
+
+    monkeypatch.setattr(matrix, "atomic_write_bytes", move_alias_before_writing)
+
+    matrix.run_matrix(
+        dataset.root, ["fake:generic:2"], [StrategySpec()], alias / artifact.name
+    )
+
+    assert artifact.read_bytes() == original
+    published = json.loads((destination / artifact.name).read_bytes())
+    assert published["results"][0]["circuit"] == "q"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX directory permissions")
@@ -1776,6 +1817,49 @@ def test_coupling_order_invalidates_cached_routes(tmp_path, monkeypatch, target_
     assert adjust("shared") == first
 
 
+def test_workload_rechecks_coupling_graphs_from_custom_targets(tmp_path, monkeypatch):
+    from qiskit.circuit.library import CXGate
+
+    diamond = [(0, 1), (1, 3), (0, 2), (2, 3), (1, 0), (3, 1), (2, 0), (3, 2)]
+
+    class RoutingTarget(Target):
+        reverse_edges = False
+
+        def build_coupling_map(self, two_q_gate=None, filter_idle_qubits=False):
+            if two_q_gate not in (None, "cx"):
+                return super().build_coupling_map(two_q_gate, filter_idle_qubits)
+            return CouplingMap(diamond[::-1] if self.reverse_edges else diamond)
+
+    target = RoutingTarget(num_qubits=4)
+    target.add_instruction(XGate(), dict.fromkeys((i,) for i in range(4)))
+    target.add_instruction(CXGate(), dict.fromkeys(diamond))
+    backend = SimpleNamespace(name="routing-device", target=target)
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    circuit = QuantumCircuit(4, name="routed")
+    circuit.cx(0, 3)
+    circuit.cx(1, 3)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    work = workload.Workload.from_dataset(dataset).set_target("routing-device")
+    candidate = StrategySpec(
+        optimization_level=0, layout_method="trivial", routing_method="basic"
+    )
+
+    def two_qubit_ops(cache):
+        result = work.adjust(
+            strategies=[candidate],
+            objective={"depth": 1},
+            cache_root=tmp_path / cache,
+        )
+        return result.selections["routed"].metrics["two_qubit_ops"]
+
+    first = two_qubit_ops("shared")
+    target.reverse_edges = True
+
+    fresh = two_qubit_ops("fresh")
+    assert fresh != first
+    assert two_qubit_ops("shared") == fresh
+
+
 @pytest.mark.skipif(
     not hasattr(Target, "has_angle_bounds"), reason="Target lacks angle-bound support"
 )
@@ -1945,6 +2029,78 @@ def test_workload_cache_tracks_generic_target_gate_definitions(tmp_path, monkeyp
     assert estimated_error() == pytest.approx(0.001)
     assert estimated_error() == pytest.approx(0.001)
     assert compiled_operations == [["calibrated"], ["x"]]
+
+
+@pytest.mark.parametrize(
+    ("gate_type", "params"),
+    [
+        pytest.param(DiagonalGate, [1, 1, -1, -1], id="diagonal"),
+        pytest.param(UCRXGate, [0.2, 0.43], id="ucrx"),
+    ],
+)
+def test_workload_cache_tracks_native_target_gate_definitions(
+    tmp_path, monkeypatch, gate_type, params
+):
+    from qiskit.transpiler import InstructionProperties
+
+    def build_target(replaced_definition=False):
+        target = Target(num_qubits=2)
+        gate = gate_type(params)
+        if replaced_definition:
+            definition = QuantumCircuit(2, name="calibration")
+            definition.x(1)
+            gate.definition = definition
+        target.add_instruction(gate, {(0, 1): InstructionProperties(error=0.23)})
+        for operation in (
+            RXGate(Parameter("rx")),
+            RZGate(Parameter("rz")),
+            SXGate(),
+            XGate(),
+            ZGate(),
+        ):
+            target.add_instruction(
+                operation, {(q,): InstructionProperties(error=0.04) for q in range(2)}
+            )
+        target.add_instruction(
+            CXGate(),
+            {edge: InstructionProperties(error=0.21) for edge in [(0, 1), (1, 0)]},
+        )
+        return target
+
+    circuit = QuantumCircuit(2, name="probe")
+    circuit.append(gate_type(params), [0, 1])
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    spec = StrategySpec(optimization_level=0, layout_method="trivial")
+    backend = SimpleNamespace(name="native", target=build_target())
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    work = workload.Workload.from_dataset(dataset).set_target("native")
+    compile_ensemble = workload.compile_ensemble
+    compiled = []
+
+    def record_compile(*args, **kwargs):
+        compiled.append(kwargs["spec"])
+        return compile_ensemble(*args, **kwargs)
+
+    monkeypatch.setattr(workload, "compile_ensemble", record_compile)
+
+    def estimated_error(cache):
+        result = work.adjust(
+            strategies=[spec],
+            objective={"estimated_error": 1},
+            cache_root=tmp_path / cache,
+        )
+        return result.selections["probe"].metrics["estimated_error"]
+
+    assert estimated_error("shared") == pytest.approx(0.23)
+    backend.target = build_target()
+    assert estimated_error("shared") == pytest.approx(0.23)
+    assert compiled.count(spec) == 1
+
+    backend.target = build_target(replaced_definition=True)
+    fresh = estimated_error("fresh")
+    assert fresh != pytest.approx(0.23)
+    assert estimated_error("shared") == pytest.approx(fresh)
+    assert compiled.count(spec) == 3
 
 
 def test_workload_cache_tracks_the_target_pauli_evolution_operator(

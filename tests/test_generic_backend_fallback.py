@@ -32,6 +32,76 @@ def test_generic_backend_runs_without_aer_when_warnings_are_errors():
     assert counts == {"10": 8}
 
 
+@pytest.mark.parametrize("convert_to_aer", [False, True])
+def test_generic_backend_without_generated_noise_data_keeps_explicit_readout_noise(
+    convert_to_aer,
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit.transpiler import InstructionProperties
+
+    backend = GenericBackendV2(num_qubits=2, noise_info=False)
+    backend.target.update_instruction_properties(
+        "measure", (0,), InstructionProperties(error=0.25)
+    )
+    circuit = QuantumCircuit(2, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        if convert_to_aer:
+            backend = _aer_from_backend(backend, aer.AerSimulator)
+        counts = run_counts(backend, circuit, shots=1024, seed_simulator=7)
+
+    assert sum(counts.values()) == 1024
+    assert counts["0"] / 1024 == pytest.approx(0.25, abs=0.05)
+
+
+def test_mthree_calibrates_generic_backend_without_generated_noise_data():
+    pytest.importorskip("qiskit_aer")
+    pytest.importorskip("mthree")
+    from qiskit.transpiler import InstructionProperties
+
+    from qbalance.execution.ensemble import run_ensemble
+
+    backend = GenericBackendV2(num_qubits=2, noise_info=False)
+    backend.target.update_instruction_properties(
+        "measure", (0,), InstructionProperties(error=0.25)
+    )
+    circuit = QuantumCircuit(2, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = run_ensemble(backend, [circuit], {}, shots=4096, seed=7, mthree=True)
+
+    assert result.mthree_error is None
+    assert result.mthree_probs["1"] > 0.97
+
+
+def test_generic_backend_keeps_unrelated_aer_noise_warning(monkeypatch):
+    pytest.importorskip("qiskit_aer")
+    from qiskit_aer.noise import NoiseModel
+
+    def warn(*args, **kwargs):
+        warnings.warn_explicit(
+            "unrelated noise warning",
+            UserWarning,
+            __file__,
+            1,
+            module="qiskit_aer.noise.noise_model",
+        )
+
+    monkeypatch.setattr(NoiseModel, "from_backend", warn)
+    backend = GenericBackendV2(num_qubits=2, noise_info=False)
+    circuit = QuantumCircuit(2, 1)
+    circuit.measure(0, 0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(UserWarning, match="unrelated noise warning"):
+            run_counts(backend, circuit, shots=8)
+
+
 @pytest.mark.parametrize("conversion", [False, True])
 def test_backend_warning_filters_hold_a_shared_reentrant_guard(conversion):
     def lock_available():

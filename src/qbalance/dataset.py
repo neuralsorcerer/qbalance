@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+from contextlib import suppress
 from copy import copy
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
@@ -75,19 +76,26 @@ def _has_custom_qasm_includes(payload: bytes) -> bool:
     return next(_qasm_include_names(payload), None) is not None
 
 
-def _qasm_include_path(path: Path) -> tuple[Path, ...]:
+def _qasm_include_path(
+    path: Path, *, include_cwd: Path | None = None
+) -> tuple[Path, ...]:
     from qiskit import qasm2
 
     # Qiskit expands a leading tilde in include paths. Keep this parent literal.
-    return (*qasm2.LEGACY_INCLUDE_PATH, path.absolute().parent)
+    legacy = qasm2.LEGACY_INCLUDE_PATH
+    if include_cwd is not None:
+        legacy = tuple(include_cwd / directory for directory in legacy)
+    return (*legacy, path.absolute().parent)
 
 
-def _load_qasm_snapshot(payload: bytes, path: Path) -> Any:
+def _load_qasm_snapshot(
+    payload: bytes, path: Path, *, include_cwd: Path | None = None
+) -> Any:
     """Parse bytes using the same include search as Qiskit's file loader."""
     from qiskit import qasm2
 
     options = {
-        "include_path": _qasm_include_path(path),
+        "include_path": _qasm_include_path(path, include_cwd=include_cwd),
         "custom_instructions": qasm2.LEGACY_CUSTOM_INSTRUCTIONS,
         "custom_classical": qasm2.LEGACY_CUSTOM_CLASSICAL,
     }
@@ -243,6 +251,9 @@ class CircuitDataset:
     _evaluated_artifacts: dict[str, _EvaluatedArtifact] | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _qasm_include_cwd: Path | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __len__(self) -> int:
         """Return the number of records."""
@@ -265,6 +276,7 @@ class CircuitDataset:
     def _view(self, records: list[CircuitRecord]) -> "CircuitDataset":
         view = CircuitDataset(self.root, records)
         view._root_identity = self._root_identity
+        view._qasm_include_cwd = self._qasm_include_cwd
         return view
 
     def _load_for_evaluation(self) -> tuple[list[Any], dict[str, _EvaluatedArtifact]]:
@@ -332,11 +344,17 @@ class CircuitDataset:
                             loaded = load_qpy(qpy, f)
                     else:
                         loaded = load_qpy(qpy, BytesIO(payload))
-                elif payload is None:
+                elif payload is None and self._qasm_include_cwd is None:
                     # Read the same literal path that the index validated.
                     loaded = [QuantumCircuit.from_qasm_file(str(path.absolute()))]
                 else:
-                    loaded = [_load_qasm_snapshot(payload, path)]
+                    loaded = [
+                        _load_qasm_snapshot(
+                            path.read_bytes() if payload is None else payload,
+                            path,
+                            include_cwd=self._qasm_include_cwd,
+                        )
+                    ]
                 if loaded and rec.schedule is not None:
                     restore_circuit_schedule(loaded[0], rec.schedule)
             except Exception as e:
@@ -681,7 +699,7 @@ def save_dataset(
             ``dataset_dir``.
 
     Returns:
-        The saved dataset.
+        The saved dataset with an absolute root path.
 
     Raises:
         FileExistsError: If ``dataset_dir`` exists and ``overwrite`` is
@@ -705,7 +723,7 @@ def _save_dataset(
     require_directory: bool = False,
 ) -> CircuitDataset:
     overwrite = validate_flag("overwrite", overwrite)
-    dataset_dir = Path(dataset_dir)
+    dataset_dir = Path(dataset_dir).absolute()
     # is_symlink() catches a dangling link, which exists() reports as absent.
     if (dataset_dir.exists() or dataset_dir.is_symlink()) and not overwrite:
         raise FileExistsError(f"{dataset_dir} exists (use overwrite=True)")
@@ -786,7 +804,7 @@ def load_dataset(dataset_dir: Path) -> CircuitDataset:
         dataset_dir: Directory holding ``qbalance_dataset.json``.
 
     Returns:
-        The dataset; circuits load on demand with
+        The dataset with an absolute root path. Circuits load on demand with
         :meth:`CircuitDataset.load_circuits`.
 
     Raises:
@@ -801,7 +819,7 @@ def load_dataset(dataset_dir: Path) -> CircuitDataset:
 def _load_dataset(
     dataset_dir: Path, *, expected_index_digest: str | None = None
 ) -> CircuitDataset:
-    dataset_dir = Path(dataset_dir)
+    dataset_dir = Path(dataset_dir).absolute()
     identity = _directory_identity(dataset_dir, DATASET_INDEX)
     idx = load_json(dataset_dir / DATASET_INDEX)
     if not isinstance(idx, dict):
@@ -912,8 +930,10 @@ def _load_dataset(
     return dataset
 
 
-def _qasm_dependencies(path: Path) -> Iterator[Path]:
-    """Follow Qiskit's include search order for the program and its includes."""
+def _qasm_dependencies(
+    path: Path, *, include_cwd: Path | None = None
+) -> Iterator[tuple[Path, list[Path]]]:
+    """Yield each resolved include and its earlier search locations."""
     pending = [path.absolute()]
     seen = set(pending)
     include_path = None
@@ -928,22 +948,24 @@ def _qasm_dependencies(path: Path) -> Iterator[Path]:
         for name in _qasm_include_names(payload):
             if include_path is None:
                 # Nested includes still use the initial program's search path.
-                include_path = _qasm_include_path(path)
+                include_path = _qasm_include_path(path, include_cwd=include_cwd)
+            earlier: list[Path] = []
             for directory in include_path:
                 candidate = directory.expanduser() / os.fsdecode(name)
                 if candidate.is_file():
+                    yield candidate, earlier
                     if candidate not in seen:
                         seen.add(candidate)
                         pending.append(candidate)
-                        yield candidate
                     break
+                earlier.append(candidate)
 
 
-def _dataset_files(dataset: CircuitDataset) -> Iterable[Path]:
-    """Yield the index, artifact paths and QASM includes across all splits."""
+def _dataset_files(dataset: CircuitDataset) -> Iterable[tuple[Path, list[Path]]]:
+    """Yield source paths and any locations where a QASM include could be shadowed."""
     root = dataset.root
     index = root / DATASET_INDEX
-    yield index
+    yield index, []
     artifacts = {record.artifact: record.format for record in dataset.records}
 
     # A split retains the same root as its sibling. An export must also
@@ -966,36 +988,100 @@ def _dataset_files(dataset: CircuitDataset) -> Iterable[Path]:
 
     for artifact, fmt in artifacts.items():
         source = root / artifact
-        yield source
+        yield source, []
         if fmt == "qasm":
-            yield from _qasm_dependencies(source)
+            yield from _qasm_dependencies(source, include_cwd=dataset._qasm_include_cwd)
+
+
+def _shadows_qasm_include(
+    earlier: Iterable[Path], replacement: Path, files: set[Path], directories: set[Path]
+) -> bool:
+    """Resolve earlier include locations using the prospective published files."""
+
+    def resolve(path: Path, followed: set[Path]) -> Path | None:
+        current = Path(path.anchor)
+        for part in path.parts[1:]:
+            # A prefix in the replacement must be an actual published directory.
+            # Outside it, preserve the filesystem's ordinary include lookup.
+            if current not in directories and (
+                current.is_relative_to(replacement) or not current.is_dir()
+            ):
+                return None
+            if part == "..":
+                current = current.parent
+                continue
+            current /= part
+            if current.is_relative_to(replacement):
+                continue
+            try:
+                target = current.readlink()
+            except OSError:
+                continue
+            if current in followed:
+                return None
+            resolved = resolve(current.parent / target, followed | {current})
+            if resolved is None:
+                return None
+            current = resolved
+        return current
+
+    for shadow in earlier:
+        with suppress(OSError, RuntimeError):
+            if resolve(shadow.absolute(), set()) in files:
+                return True
+    return False
 
 
 def check_dataset_output_file(dataset: CircuitDataset, path: Path) -> None:
-    """Reject a directory or an output that would replace a dataset file."""
+    """Reject a directory or an output that replaces or shadows a dataset file."""
     if path.is_dir():
         raise IsADirectoryError(f"Output path {path} is a directory")
-    if not path.exists():
-        return
+    exists = path.exists()
+    replacement = None
     # File identity also handles alternate spellings on case-insensitive
     # filesystems and links. An in-memory dataset need not have an index.
-    if any(
-        source.is_file() and source.samefile(path) for source in _dataset_files(dataset)
-    ):
-        raise ValueError(f"Cannot overwrite {path}: it belongs to the source dataset.")
+    for source, earlier in _dataset_files(dataset):
+        if exists and source.is_file() and source.samefile(path):
+            raise ValueError(
+                f"Cannot overwrite {path}: it belongs to the source dataset."
+            )
+        if not earlier:
+            continue
+        if replacement is None:
+            replacement = path.parent.resolve() / path.name
+        if _shadows_qasm_include(
+            earlier, replacement, {replacement}, set(replacement.parents)
+        ):
+            raise ValueError(
+                f"Cannot write {path}: it would shadow a QASM include used "
+                "by the source dataset."
+            )
 
 
-def check_dataset_output_directory(dataset: CircuitDataset, path: Path) -> None:
-    """Reject replacing a directory that holds the dataset or one of its files."""
-    if not path.is_dir():
+def check_dataset_output_directory(
+    dataset: CircuitDataset, path: Path, *, published_files: Iterable[Path] = ()
+) -> None:
+    """Protect source files and include precedence for the published relative paths."""
+    files = tuple(published_files)
+    exists = path.is_dir()
+    if not exists and not files:
         return
-    destination = path.resolve()
+    published_root = path.parent.resolve() / path.name
+    published = {published_root / file for file in files}
+    directories = {parent for file in published for parent in file.parents}
     root = Path(dataset.root).absolute()
     resolved_root = root.resolve()
     source_directories = {root, resolved_root, *root.parents, *resolved_root.parents}
     inspected: set[Path] = set()
-    for source in _dataset_files(dataset):
-        if source.is_file():
+    for source, earlier in _dataset_files(dataset):
+        if published and _shadows_qasm_include(
+            earlier, published_root, published, directories
+        ):
+            raise ValueError(
+                f"Cannot write {path}: it would shadow a QASM include used "
+                "by the source dataset."
+            )
+        if exists and source.is_file():
             source = source.absolute()
             source_directories.update(source.resolve().parents)
             source_directories.update(source.parents)
@@ -1006,13 +1092,15 @@ def check_dataset_output_directory(dataset: CircuitDataset, path: Path) -> None:
                 if target.is_dir():
                     source_directories.add(target)
 
-    if destination in source_directories or any(
-        parent.is_dir() and destination.samefile(parent)
-        for parent in source_directories
-    ):
-        raise ValueError(
-            f"Cannot overwrite {path}: it contains the source dataset or one of its files."
-        )
+    if exists:
+        destination = path.resolve()
+        if destination in source_directories or any(
+            parent.is_dir() and destination.samefile(parent)
+            for parent in source_directories
+        ):
+            raise ValueError(
+                f"Cannot overwrite {path}: it contains the source dataset or one of its files."
+            )
 
 
 def load_data(name: str) -> CircuitDataset:

@@ -27,6 +27,7 @@ from qbalance.cache import (
 )
 from qbalance.dataset import CircuitDataset, load_dataset, save_dataset
 from qbalance.reports.common import strategy_key
+from tests.process_helpers import WORKER_RELEASE_TIMEOUT, WORKER_TIMEOUT, join_worker
 
 
 @pytest.fixture
@@ -373,23 +374,71 @@ def test_cache_same_payload_metadata_update_is_atomic(
     )
 
 
-def test_cache_replaces_matching_qpy_symlink_with_owned_payload(tmp_path):
+@pytest.mark.parametrize(
+    ("kind", "link_backup_fails"),
+    [
+        pytest.param("symlink", False, id="symlink"),
+        pytest.param("hardlink", False, id="hardlink"),
+        pytest.param("hardlink", True, id="hardlink-backup-unavailable"),
+    ],
+)
+@pytest.mark.parametrize("fail_at", [None, "compiled.qpy", "meta.json"])
+def test_cache_replaces_matching_linked_payload_atomically(
+    tmp_path, monkeypatch, kind, link_backup_fails, fail_at
+):
+    from qbalance import cache
+
     entry = get_entry("cache-linked-payload", tmp_path)
     circuit = QuantumCircuit(1, name="cached")
     circuit.x(0)
-    save_compiled(entry, circuit, {"source": "original"})
+    original = {"source": "original"}
+    replacement = {"source": "replacement"}
+    save_compiled(entry, circuit, original)
     qpy_path = entry.dir / "compiled.qpy"
     external = qpy_path.rename(tmp_path / "external.qpy")
+    relative_target = Path(os.path.relpath(external, qpy_path.parent))
     try:
-        qpy_path.symlink_to(external)
+        if kind == "symlink":
+            qpy_path.symlink_to(relative_target)
+        else:
+            qpy_path.hardlink_to(external)
     except OSError:
-        pytest.skip("file symlinks are unavailable")
+        pytest.skip(f"file {kind}s are unavailable")
 
-    save_compiled(entry, circuit.copy(), {"source": "replacement"})
-    external.unlink()
+    link, write = cache.os.link, cache.atomic_write_bytes
+    observed = []
 
-    assert qpy_path.is_file()
-    assert load_compiled(entry) == (circuit, {"source": "replacement"})
+    def backup_link(source, destination):
+        if link_backup_fails and source == qpy_path:
+            raise PermissionError(errno.EPERM, "cannot create backup link")
+        return link(source, destination)
+
+    def observe_publication(path, payload):
+        observed.append(load_compiled(entry))
+        if path.name == fail_at:
+            raise OSError(errno.ENOSPC, "cache publication failed")
+        write(path, payload)
+
+    monkeypatch.setattr(cache.os, "link", backup_link)
+    monkeypatch.setattr(cache, "atomic_write_bytes", observe_publication)
+    if fail_at is None:
+        save_compiled(entry, circuit.copy(), replacement)
+        external.write_bytes(b"changed externally")
+        assert load_compiled(entry) == (circuit, replacement)
+    else:
+        with pytest.raises(OSError, match="cache publication failed"):
+            save_compiled(entry, circuit.copy(), replacement)
+        assert load_compiled(entry) == (circuit, original)
+        if kind == "symlink":
+            assert qpy_path.readlink() == relative_target
+        else:
+            assert qpy_path.samefile(external)
+
+    expected_reads = [None if link_backup_fails else (circuit, original)]
+    if fail_at != "compiled.qpy":
+        expected_reads.append((circuit, original))
+    assert observed == expected_reads
+    assert {path.name for path in entry.dir.iterdir()} == {"compiled.qpy", "meta.json"}
 
 
 @pytest.mark.parametrize("rollback_fails", [False, True])
@@ -2188,6 +2237,177 @@ def test_export_omits_provably_stale_external_delay_timing(circuit_round_trip, c
     assert getattr(restored, "op_start_times", None) is None
 
 
+@pytest.mark.parametrize(
+    ("gate_start", "expected_starts"),
+    [pytest.param(124, None, id="overlap"), pytest.param(125, [0, 125], id="valid")],
+)
+def test_artifact_validates_timing_with_a_literal_duration(
+    circuit_round_trip, gate_start, expected_starts
+):
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    circuit = QuantumCircuit(1)
+    circuit.append(Delay(expr.lift(Duration.us(0.125))), [0])
+    circuit.x(0)
+    circuit._op_start_times = [0, gate_start]
+    circuit._duration = 150
+    circuit._unit = "ns"
+
+    restored = circuit_round_trip(circuit)
+
+    assert restored.data == circuit.data
+    assert getattr(restored, "op_start_times", None) == expected_starts
+
+
+@pytest.mark.parametrize(
+    ("kind", "unit", "gate_start"),
+    [
+        pytest.param("si", "ns", 10, id="mixed-si-units"),
+        pytest.param("ticks", "dt", 15, id="scaled-ticks"),
+        pytest.param("rounded", "dt", 2, id="fractional-ticks"),
+    ],
+)
+@pytest.mark.parametrize("overlaps", [True, False], ids=["overlap", "valid"])
+def test_artifact_validates_timing_with_a_fixed_duration_expression(
+    circuit_round_trip, kind, unit, gate_start, overlaps
+):
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    if kind == "si":
+        duration = expr.add(Duration.ns(3), Duration.us(0.007))
+    elif kind == "ticks":
+        duration = expr.div(expr.mul(Duration.dt(10), 3.0), 2.0)
+    else:
+        duration = expr.mul(Duration.dt(3), 0.5)
+    circuit = QuantumCircuit(1)
+    circuit.append(Delay(duration), [0])
+    circuit.x(0)
+    starts = [0, gate_start - int(overlaps)]
+    circuit._op_start_times = starts
+    circuit._duration = 20
+    circuit._unit = unit
+
+    restored = circuit_round_trip(circuit)
+
+    assert restored.data == circuit.data
+    assert getattr(restored, "op_start_times", None) == (None if overlaps else starts)
+
+
+@pytest.mark.parametrize("kind", ["stretch", "mixed-tick-and-si"])
+def test_artifact_preserves_timing_when_a_duration_expression_is_unresolved(
+    circuit_round_trip, kind
+):
+    from qiskit.circuit import Delay, Duration
+    from qiskit.circuit.classical import expr
+
+    circuit = QuantumCircuit(1)
+    first_term = circuit.add_stretch("length") if kind == "stretch" else Duration.dt(10)
+    circuit.append(Delay(expr.add(first_term, Duration.ns(10))), [0])
+    circuit.x(0)
+    circuit._op_start_times = [0, 1]
+    circuit._duration = 20
+    circuit._unit = "ns"
+
+    restored = circuit_round_trip(circuit)
+
+    assert restored.data == circuit.data
+    assert restored.op_start_times == circuit.op_start_times
+
+
+@pytest.mark.parametrize("expression", [False, True], ids=["literal", "expression"])
+@pytest.mark.parametrize(
+    ("gate_start", "gate_wire", "total", "valid"),
+    [
+        pytest.param(9, 0, 20, False, id="overlap"),
+        pytest.param(10, 0, 20, True, id="valid"),
+        pytest.param(9, 1, 9, False, id="past-the-end"),
+        pytest.param(9, 1, 20, True, id="independent-wire"),
+    ],
+)
+def test_artifact_validates_timed_boxes(
+    circuit_round_trip, expression, gate_start, gate_wire, total, valid
+):
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr
+    from qiskit.circuit.controlflow import BoxOp
+
+    body = QuantumCircuit(1)
+    body.h(0)
+    if expression:
+        box = BoxOp(
+            body, duration=expr.add(Duration.ns(3), Duration.ns(7)), unit="expr"
+        )
+    else:
+        box = BoxOp(body, duration=0.01, unit="us")
+    circuit = QuantumCircuit(2)
+    circuit.append(box, [0])
+    circuit.x(gate_wire)
+    starts = [0, gate_start]
+    circuit._op_start_times = starts
+    circuit._duration = total
+    circuit._unit = "ns"
+
+    restored = circuit_round_trip(circuit)
+
+    assert restored.data == circuit.data
+    assert getattr(restored, "op_start_times", None) == (starts if valid else None)
+
+
+def test_artifact_drops_schedule_after_a_timed_box_duration_edit(circuit_round_trip):
+    from qiskit.circuit.controlflow import BoxOp
+
+    body = QuantumCircuit(1)
+    body.h(0)
+    circuit = QuantumCircuit(1)
+    circuit.append(BoxOp(body, duration=10, unit="dt"), [0])
+    circuit.x(0)
+    circuit._op_start_times = [0, 10]
+    circuit._duration = 20
+    circuit._unit = "dt"
+    restored = circuit_round_trip(circuit)
+    assert restored.op_start_times == [0, 10]
+    entry = restored.data[0]
+    restored.data[0] = entry.replace(
+        operation=BoxOp(entry.operation.body, duration=8, unit="dt")
+    )
+
+    replayed = circuit_round_trip(restored)
+
+    assert replayed.data == restored.data
+    assert getattr(replayed, "op_start_times", None) is None
+
+
+@pytest.mark.parametrize(
+    ("start", "length", "unit", "short_gap", "valid_gap"),
+    [
+        pytest.param(2**53, 1000, "ps", 0, 1, id="exact-si-conversion"),
+        pytest.param(2**53, 0.125, "ns", 0, 1, id="sub-unit-delay"),
+        pytest.param(2**53, 1.25, "ns", 1, 2, id="partial-overlap"),
+        pytest.param(float(2**53), 2.125, "ns", 2, 4, id="integer-valued-float"),
+        pytest.param(10**400, 0.125, "ns", 0, 1, id="beyond-float-range"),
+        pytest.param(0, 0.001, "us", 0, 1, id="si-roundoff"),
+    ],
+)
+@pytest.mark.parametrize("overlaps", [True, False], ids=["overlap", "valid"])
+def test_artifact_validates_delays_at_integer_offsets(
+    circuit_round_trip, start, length, unit, short_gap, valid_gap, overlaps
+):
+    circuit = QuantumCircuit(1)
+    circuit.delay(length, 0, unit)
+    circuit.x(0)
+    starts = [start, start + (short_gap if overlaps else valid_gap)]
+    circuit._op_start_times = starts
+    circuit._duration = start + valid_gap
+    circuit._unit = "ns"
+
+    restored = circuit_round_trip(circuit)
+
+    assert restored.data == circuit.data
+    assert getattr(restored, "op_start_times", None) == (None if overlaps else starts)
+
+
 def test_export_keeps_external_timing_when_delay_units_cannot_be_related():
     from qiskit.circuit import Delay
 
@@ -2749,6 +2969,37 @@ def test_cache_keys_stay_under_the_cache_root(tmp_path, key):
         get_entry(key, tmp_path)
 
 
+@pytest.mark.parametrize("direct", [False, True], ids=["factory", "direct"])
+def test_relative_cache_entry_retains_its_directory(tmp_path, monkeypatch, direct):
+    from qbalance.cache import CacheEntry, cache_dir
+
+    def make_entry():
+        root = Path("relative-cache")
+        if direct:
+            return CacheEntry("shared-key", root)
+        return get_entry("shared-key", root)
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(tmp_path)
+    entry = make_entry()
+    original = QuantumCircuit(1, name="original")
+    other = QuantumCircuit(3, name="independent")
+    replacement = QuantumCircuit(2, name="replacement")
+    save_compiled(entry, original, {"source": "original"})
+
+    monkeypatch.chdir(elsewhere)
+    independent = make_entry()
+    save_compiled(independent, other, {"source": "independent"})
+
+    assert load_compiled(entry) == (original, {"source": "original"})
+    save_compiled(entry, replacement, {"source": "replacement"})
+    assert load_compiled(entry) == (replacement, {"source": "replacement"})
+    assert load_compiled(independent) == (other, {"source": "independent"})
+    assert entry.dir.is_absolute()
+    assert cache_dir(Path("relative-cache")).is_absolute()
+
+
 def test_cached_files_can_share_a_directory_and_detect_mismatched_versions(tmp_path):
     from qbalance.cache import CacheEntry
 
@@ -2831,7 +3082,7 @@ def _save_cache_instance(entry, value, ready, finish):
         original_write(path, payload)
         if path.name == "meta.json":
             ready.set()
-            if not finish.wait(timeout=20):
+            if not finish.wait(timeout=WORKER_RELEASE_TIMEOUT):
                 raise TimeoutError("test did not release the cache publication")
 
     def signal_serialization(circuit):
@@ -2862,15 +3113,14 @@ def test_concurrent_processes_publish_consistent_cache_entries(tmp_path):
     )
     first.start()
     try:
-        assert first_metadata_published.wait(timeout=15)
+        assert first_metadata_published.wait(timeout=WORKER_TIMEOUT)
         second.start()
-        assert second_serialized.wait(timeout=15)
+        assert second_serialized.wait(timeout=WORKER_TIMEOUT)
         second.join(timeout=1)
         assert second.is_alive(), "the second entry published while the first was open"
         finish_first.set()
         for process in (first, second):
-            process.join(timeout=15)
-            assert process.exitcode == 0
+            join_worker(process)
     finally:
         finish_first.set()
         for process in (first, second):
@@ -2898,7 +3148,7 @@ def _repair_builtin_dataset(data_dir, checked, repairing, finish):
     def signal_repair(root, circuits, overwrite=False):
         if overwrite:
             repairing.set()
-            if finish is not None and not finish.wait(timeout=20):
+            if finish is not None and not finish.wait(timeout=WORKER_RELEASE_TIMEOUT):
                 raise TimeoutError("test did not release the built-in dataset repair")
         return original_save(root, circuits, overwrite=overwrite)
 
@@ -2928,14 +3178,13 @@ def test_concurrent_processes_repair_a_builtin_dataset_once(tmp_path):
     )
     first.start()
     try:
-        assert first_repairing.wait(timeout=15)
+        assert first_repairing.wait(timeout=WORKER_TIMEOUT)
         second.start()
-        assert second_checked.wait(timeout=15)
+        assert second_checked.wait(timeout=WORKER_TIMEOUT)
         assert not second_repairing.wait(timeout=1)
         finish_first.set()
         for process in (first, second):
-            process.join(timeout=15)
-            assert process.exitcode == 0
+            join_worker(process)
     finally:
         finish_first.set()
         for process in (first, second):
@@ -2956,7 +3205,7 @@ def _replace_dataset_and_pause_after_backup(destination, backed_up, proceed):
         original_replace(source, target)
         if source == destination:
             backed_up.set()
-            if not proceed.wait(timeout=20):
+            if not proceed.wait(timeout=WORKER_RELEASE_TIMEOUT):
                 raise TimeoutError("test did not release the dataset publication")
 
     utils._try_posix_rename_exchange = lambda source, target: False
@@ -3020,15 +3269,14 @@ def test_concurrent_dataset_create_cannot_bypass_an_existing_output(
         parent.chmod(0o300)
     first.start()
     try:
-        assert backed_up.wait(timeout=15)
+        assert backed_up.wait(timeout=WORKER_TIMEOUT)
         second.start()
-        assert second_staged.wait(timeout=15)
+        assert second_staged.wait(timeout=WORKER_TIMEOUT)
         second.join(timeout=1)
         assert second.is_alive(), "the second writer bypassed the first publication"
         first_can_publish.set()
         for process in (first, second):
-            process.join(timeout=15)
-            assert process.exitcode == 0
+            join_worker(process)
     finally:
         first_can_publish.set()
         for process in (first, second):
@@ -3254,7 +3502,7 @@ def _hold_publication_lock(directory, locked, release, mask=None, attempting=Non
         attempting.set()
     with _directory_write_lock(directory):
         locked.set()
-        if not release.wait(timeout=20):
+        if not release.wait(timeout=WORKER_RELEASE_TIMEOUT):
             raise TimeoutError("publication lock was not released")
 
 
@@ -3265,7 +3513,7 @@ def _hold_legacy_publication_lock(directory, locked, release):
     try:
         flock(fd, LOCK_EX)
         locked.set()
-        if not release.wait(timeout=20):
+        if not release.wait(timeout=WORKER_RELEASE_TIMEOUT):
             raise TimeoutError("legacy publication lock was not released")
     finally:
         os.close(fd)
@@ -3297,16 +3545,15 @@ def test_active_publication_lock_still_blocks_a_second_writer(tmp_path, first_lo
     )
     first.start()
     try:
-        assert first_locked.wait(timeout=15)
+        assert first_locked.wait(timeout=WORKER_TIMEOUT)
         second.start()
-        assert second_attempt.wait(timeout=15)
+        assert second_attempt.wait(timeout=WORKER_TIMEOUT)
         second.join(timeout=1)
         assert second.is_alive()
         assert not second_locked.is_set()
         first_release.set()
         for process in (first, second):
-            process.join(timeout=15)
-            assert process.exitcode == 0
+            join_worker(process)
         assert second_locked.is_set()
     finally:
         first_release.set()
@@ -3426,7 +3673,7 @@ def test_next_writer_retires_lock_left_by_a_terminated_process(tmp_path):
     )
     worker.start()
     try:
-        assert locked.wait(timeout=15)
+        assert locked.wait(timeout=WORKER_TIMEOUT)
     finally:
         if worker.is_alive():
             worker.terminate()
@@ -3535,7 +3782,7 @@ def test_markdown_renders_multiline_labels_as_literal_text(tmp_path):
     lines = render_markdown(path, tmp_path).read_text(encoding="utf-8").splitlines()
     assert "## Backend: `line one # two`" in lines
     (row,) = [line for line in lines if line.startswith("| `")]
-    assert "`` optNone,layout=tick` cell\\|end ``" in row
+    assert "`` opt1,layout=tick` cell\\|end ``" in row
 
 
 def test_aggregate_preserves_finite_mean_when_the_sum_overflows():

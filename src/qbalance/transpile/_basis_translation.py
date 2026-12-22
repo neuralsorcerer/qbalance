@@ -45,6 +45,33 @@ from qbalance.utils import finite_float_or_none
 _PHYSICAL_BLOCK_BASIS = "qbalance_physical_block_basis"
 
 
+def preserve_timed_global_basis(task: BasisTranslator) -> None:
+    """Keep timed global gates global in the legacy translator's indices."""
+    non_global = getattr(task, "_non_global_operations", None)
+    if type(task) is not BasisTranslator or not non_global:
+        return
+    target = task._target
+    if type(target) is not Target:
+        return
+    global_names = {
+        name
+        for name in non_global
+        if getattr(target[name].get(None), "duration", None) is not None
+    }
+    if not global_names:
+        return
+    # Old Qiskit classified a registration with both local and global rows as
+    # local only. Correct its translation indices without changing the Target.
+    task._non_global_operations = [
+        name for name in non_global if name not in global_names
+    ]
+    by_qargs = task._qargs_with_non_global_operation
+    for qargs, names in list(by_qargs.items()):
+        names.difference_update(global_names)
+        if not names:
+            del by_qargs[qargs]
+
+
 def _missing_equivalence(error: TranspilerError) -> bool:
     return bool(
         error.args
@@ -534,6 +561,7 @@ def preserve_sparse_bounded_u_basis(preset: Any) -> None:
             and _has_bounded_native_u(task._target)
             and _basis_translator_uses_block_local_wires()
         ):
+            preserve_timed_global_basis(task)
             run = _preserve_bounded_u_basis(
                 _basis_with_sx_alias_recovery(
                     task, _basis_with_switch_labels(task.run)

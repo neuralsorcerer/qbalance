@@ -89,6 +89,9 @@ def test_zne_uses_distinct_integer_scales_above_float_precision():
     [
         (1 + Fraction(1, 2**54), 1 - Fraction(1, 2**54)),
         (Decimal("1.000000000000000001"), Decimal("0.999999999999999999")),
+        ("1.000000000000000001", "0.999999999999999999"),
+        (b"1.000000000000000001", b"0.999999999999999999"),
+        (np.array("1.000000000000000001"), np.array("0.999999999999999999")),
         (
             np.nextafter(np.longdouble(1), np.longdouble(2)),
             np.nextafter(np.longdouble(1), np.longdouble(0)),
@@ -112,6 +115,15 @@ def test_zne_preserves_fractional_scale_distinctions_when_fitting():
     total = 4 * denominator
     scales = [1 + Fraction(offset, denominator) for offset in (1, 2)]
     odd_counts = [2 * denominator + offset for offset in (1, 2)]
+    counts = [{"0": total - odd, "1": odd} for odd in odd_counts]
+
+    assert zne_extrapolate_counts(scales, counts) == {"0": 0.75, "1": 0.25}
+
+
+def test_zne_preserves_decimal_text_scale_distinctions_when_fitting():
+    total = 4 * 10**18
+    scales = ["1.000000000000000001", "1.000000000000000002"]
+    odd_counts = [2 * 10**18 + offset for offset in (1, 2)]
     counts = [{"0": total - odd, "1": odd} for odd in odd_counts]
 
     assert zne_extrapolate_counts(scales, counts) == {"0": 0.75, "1": 0.25}

@@ -19,6 +19,7 @@ from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from importlib.metadata import Distribution, entry_points
 from itertools import groupby
+from numbers import Integral
 from operator import itemgetter
 from pathlib import Path
 from statistics import mean
@@ -41,6 +42,7 @@ from uuid import NAMESPACE_OID, uuid5
 
 import numpy as np
 
+from qbalance._decimal_values import _format_mean
 from qbalance._qpy import dump_qpy
 from qbalance._qpy_cache_safety import _preserves_operation_class, cache_safe_circuit
 from qbalance.backends import resolve_backend
@@ -182,7 +184,7 @@ class BalancedWorkload:
                 for m in ms
                 if (value := _finite_comparison_value(m.get(key))) is not None
             ]
-            return f"{mean(values):.4g}" if values else "nan"
+            return _format_mean(mean(values) if values else None)
 
         sel_ms = [s.metrics for s in self.selections.values()]
         base_ms = [self.baseline_metrics.get(n, {}) for n in self.selections.keys()]
@@ -311,11 +313,11 @@ class BalancedWorkload:
             # says nothing about improvement.
             comparable_terms = [
                 key
-                for key, _ in self.objective._valid_weights
+                for key in baseline_terms
                 if baseline_feasible
                 and selected_feasible
-                and key in baseline_terms
                 and key in selected_terms
+                and key not in _OBJECTIVE_METADATA_KEYS
             ]
             shared_delta = (
                 _shared_term_delta(
@@ -436,9 +438,9 @@ class BalancedWorkload:
         Raises:
             FileExistsError: If ``out_dir`` exists and ``overwrite`` is false.
             NotADirectoryError: If ``out_dir`` exists but is not a directory.
-            ValueError: If ``overwrite`` is not a boolean or overwriting would
-                delete this workload's own dataset. Also raised when a copied
-                artifact does not match its recorded digest, an evaluated
+            ValueError: If ``overwrite`` is not a boolean or publishing would
+                replace a source file or shadow a QASM include. Also raised
+                when a copied artifact does not match its recorded digest, an evaluated
                 record's format or schedule has changed, QASM includes cannot
                 be resolved, the dataset has invalid or duplicate names, the
                 backend spec is invalid, or results have missing or unknown
@@ -461,18 +463,22 @@ class BalancedWorkload:
         # Written beside out_dir and swapped in at the end, so a save that
         # fails midway leaves an existing one intact rather than deleted.
         def check_destination(target: Path) -> None:
-            check_dataset_output_directory(self.dataset, target)
+            if not overwrite and os.path.lexists(target):
+                raise FileExistsError(f"{target} exists (use overwrite=True)")
+            check_dataset_output_directory(
+                self.dataset, target, published_files=published_files
+            )
 
         with replacing_directory(
             out_dir,
             overwrite=overwrite,
             require_directory=True,
-            check_destination=check_destination if overwrite else None,
+            check_destination=check_destination,
         ) as staging:
-            self._write_to(staging)
+            published_files = self._write_to(staging)
 
-    def _write_to(self, out_dir: Path) -> None:
-        """Write the workload's files into the empty directory ``out_dir``."""
+    def _write_to(self, out_dir: Path) -> tuple[Path, ...]:
+        """Write the workload and return its relative file paths."""
         dataset = copy.copy(self.dataset)
         dataset._verify_root()
         dataset.records = copy.deepcopy(dataset.records)
@@ -586,6 +592,7 @@ class BalancedWorkload:
                                 if evaluated is not None
                                 else None
                             ),
+                            include_cwd=dataset._qasm_include_cwd,
                         )
                     elif not copied._has_artifact_digest():
                         copied_records[index] = replace(copied, artifact_sha256=digest)
@@ -610,6 +617,12 @@ class BalancedWorkload:
         (out_dir / "summary.txt").write_text(saved.summary() + "\n", encoding="utf-8")
         if dataset_mode is not None:
             dataset_out.chmod(dataset_mode, follow_symlinks=False)
+        return (
+            Path("results.json"),
+            Path("summary.txt"),
+            Path("dataset", DATASET_INDEX),
+            *(Path("dataset", record.artifact) for record in copied_records),
+        )
 
     def to_download(self, zip_path: Path, overwrite: bool = False) -> Path:
         """Save the workload (see :meth:`save`) into a zip archive.
@@ -624,15 +637,19 @@ class BalancedWorkload:
         Raises:
             FileExistsError: If ``zip_path`` exists and ``overwrite`` is false.
             IsADirectoryError: If ``zip_path`` is a directory and ``overwrite`` is true.
-            ValueError: If ``overwrite`` is not a boolean, the destination is
-                a file in the source dataset, or the workload cannot be saved.
+            ValueError: If ``overwrite`` is not a boolean, publication would
+                replace a source file or shadow a QASM include, or the workload
+                cannot be saved.
         """
         overwrite = validate_flag("overwrite", overwrite)
         zip_path = Path(zip_path)
-        if (zip_path.exists() or zip_path.is_symlink()) and not overwrite:
-            raise FileExistsError(f"{zip_path} exists (use overwrite=True)")
-        if overwrite:
+
+        def check_destination() -> None:
+            if not overwrite and (zip_path.exists() or zip_path.is_symlink()):
+                raise FileExistsError(f"{zip_path} exists (use overwrite=True)")
             check_dataset_output_file(self.dataset, zip_path)
+
+        check_destination()
         zip_path.parent.mkdir(parents=True, exist_ok=True)
         # Stage beside the archive under a short name so long destinations fit.
         tmp = Path(tempfile.mkdtemp(prefix=".qbalance-", dir=zip_path.parent))
@@ -651,8 +668,8 @@ class BalancedWorkload:
                     _write_archive_member(z, path, content)
             # Moved into place only once complete, so a failed export leaves
             # an existing archive intact rather than truncated.
+            check_destination()
             if overwrite:
-                check_dataset_output_file(self.dataset, zip_path)
                 archive.replace(zip_path)
             elif os.name == "nt":
                 # Windows rename already refuses an existing destination.
@@ -679,6 +696,8 @@ def _export_qasm_with_includes(
     payload: bytes,
     reserved_artifacts: set[str],
     circuit: Any = None,
+    *,
+    include_cwd: Path | None = None,
 ) -> DatasetCircuitRecord:
     """Serialize a QASM circuit with its included definitions resolved."""
     from qiskit import qpy
@@ -686,7 +705,7 @@ def _export_qasm_with_includes(
 
     if circuit is None:
         try:
-            circuit = _load_qasm_snapshot(payload, source)
+            circuit = _load_qasm_snapshot(payload, source, include_cwd=include_cwd)
         except QASM2ParseError as exc:
             raise ValueError(f"Could not resolve QASM includes: {exc}") from exc
     stem = _sanitize_artifact_stem(staged.stem, fallback="circuit")
@@ -1134,7 +1153,8 @@ class Workload:
             QBalanceError: If the backend spec cannot be resolved, or no
                 candidate of some circuit is feasible.
         """
-        if not self.backend_spec:
+        backend_spec = self.backend_spec
+        if not backend_spec:
             raise ValueError(
                 "Workload has no target backend; call set_target(...) first"
             )
@@ -1168,24 +1188,23 @@ class Workload:
             raise ValueError(
                 "objective must be an Objective, a metric-to-weight mapping, or None"
             )
-        # Keep this evaluation's ordered records, including the artifact
-        # digests and schedule sidecars, independent of later source edits.
+        # Keep this evaluation's source location and ordered records stable,
+        # including the artifact digests and schedule sidecars.
+        dataset_root = Path(self.dataset.root).absolute()
         dataset = copy.copy(self.dataset)
+        dataset.root = dataset_root
         dataset.records = copy.deepcopy(self.dataset.records)
         _unique_workload_names(dataset.records)
+        # QASM's legacy include path also searches the caller's directory.
+        # Resolve that part before a backend or strategy iterator can move it.
+        if dataset._qasm_include_cwd is None and any(
+            record.format == "qasm" for record in dataset.records
+        ):
+            dataset._qasm_include_cwd = Path.cwd()
 
-        backend = resolve_backend(self.backend_spec)
-        # Calibrations change under an unchanged name and spec (daily, on
-        # hardware), and layouts and error estimates derive from them.
-        calibration = _calibration_fingerprint(backend)
-        plugins = _transpiler_plugin_fingerprint()
-        backend_key = (
-            None
-            if calibration == "unknown" or plugins is None
-            else f"{self.backend_spec}|cal={calibration}|plugins={plugins}"
-        )
+        cache_root = Path(cache_root).absolute() if cache_root is not None else None
+        backend = resolve_backend(backend_spec)
         rng = np.random.default_rng(seed)
-        cache_root = Path(cache_root) if cache_root is not None else None
 
         candidates = (
             coerce_strategy_specs(strategies)
@@ -1215,6 +1234,17 @@ class Workload:
                 "the number of dataset records"
             )
         evaluated_records = _evaluated_record_snapshot(dataset)
+
+        # Candidate iteration and dataset loading can run caller code that
+        # refreshes calibration or changes transpiler settings. Identify
+        # those inputs after the callbacks, before using the compile cache.
+        calibration = _calibration_fingerprint(backend)
+        plugins = _transpiler_plugin_fingerprint()
+        backend_key = (
+            None
+            if calibration == "unknown" or plugins is None
+            else f"{backend_spec}|cal={calibration}|plugins={plugins}"
+        )
 
         # Baseline (single default spec), evaluated through the same pipeline
         # as every candidate: with execute=True it runs too, so the regression
@@ -1338,7 +1368,7 @@ class Workload:
 
         balanced = BalancedWorkload(
             dataset=dataset,
-            backend_spec=self.backend_spec,
+            backend_spec=backend_spec,
             selections=selections,
             baseline_metrics=baseline_metrics,
             objective=obj,
@@ -1353,6 +1383,9 @@ def _warn_about_unused_objective_terms(
     objective: Objective, evaluated: Iterable[Mapping[str, Any]]
 ) -> None:
     """Log the objective terms with no finite contribution to candidate ranking."""
+    if type(objective)._terms is not Objective._terms:
+        # A custom scorer can report terms whose names differ from its weights.
+        return
     reported: set[str] = set()
     for metrics in evaluated:
         if math.isfinite(_objective_score(metrics, objective)):
@@ -1506,6 +1539,19 @@ def _shared_term_delta(
     A weighted term can round two distinct measurements to the same float.
     Subtract before multiplying, and round only the final reported delta.
     """
+    if type(objective)._terms is not Objective._terms:
+        # Custom objectives define their own terms. Comparing raw metrics
+        # against the base weights would discard that transformation.
+        first_terms = _objective_metric_terms(objective, baseline)
+        second_terms = _objective_metric_terms(objective, selected)
+        return sum(
+            (
+                Fraction(second_terms[key]) - Fraction(first_terms[key])
+                for key in shared
+            ),
+            Fraction(),
+        )
+
     weights = dict(objective._valid_weights)
     total = Fraction()
     for key in shared:
@@ -1782,7 +1828,9 @@ def _finite_comparison_value(value: Any) -> int | float | Fraction | None:
         value = value[()]
     if converted is None:
         # Static loop counts can be finite integers outside the float range.
-        return value if type(value) is int else None
+        if isinstance(value, Integral) and not isinstance(value, np.timedelta64):
+            return int(value)
+        return None
     if converted == 0.0:
         return converted
     exact = _exact_value(value, converted)
@@ -1846,11 +1894,12 @@ def _objective_metric_terms(
     objective: Objective, metrics: Mapping[str, Any]
 ) -> Dict[str, float]:
     """Return weighted measured terms, excluding workflow-generated metadata."""
-    return {
-        key: term
-        for key, term in objective._terms(metrics)
-        if key not in _OBJECTIVE_METADATA_KEYS
-    }
+    terms: Iterable[tuple[str, float]]
+    if type(objective)._terms is Objective._terms:
+        terms = objective._terms(metrics)
+    else:
+        terms = _diagnostic_objective_score(objective, metrics)[1].items()
+    return {key: term for key, term in terms if key not in _OBJECTIVE_METADATA_KEYS}
 
 
 def _diagnostic_objective_score(
@@ -1934,7 +1983,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 
 # Bump when compilation output, cache keys, or artifact transport changes.
-_COMPILE_CACHE_VERSION = 86
+_COMPILE_CACHE_VERSION = 99
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:
@@ -1947,7 +1996,13 @@ def _target_operation_key(operation: Any) -> tuple[Any, ...]:
         ParameterExpression,
         QuantumCircuit,
     )
-    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.circuit.library import (
+        DiagonalGate,
+        PauliEvolutionGate,
+        UCRXGate,
+        UCRYGate,
+        UCRZGate,
+    )
 
     if isinstance(operation, type):
         return operation.__module__, operation.__qualname__
@@ -2005,6 +2060,18 @@ def _target_operation_key(operation: Any) -> tuple[Any, ...]:
         if not cache_safe_circuit(probe):
             raise TypeError("Unsupported target Pauli evolution")
         return (*key, fingerprint_circuit(probe))
+    if base_class in (DiagonalGate, UCRXGate, UCRYGate, UCRZGate):
+        # Native registration matching compares the actual gate bodies.
+        # Flatten the same anonymous wrappers as the compiler so a fresh
+        # instance of the same target keeps its cache key.
+        definition = operation.copy().definition.decompose(reps=2)
+        if not cache_safe_circuit(definition):
+            raise TypeError("Unsupported target operation definition")
+        return (
+            *key,
+            getattr(operation, "rot_axes", None),
+            fingerprint_circuit(definition.copy(name="qbalance_target_definition")),
+        )
     if base_class in (Gate, Instruction, ControlledGate):
         if base_class is ControlledGate:
             base_gate = operation.base_gate
@@ -2095,10 +2162,14 @@ def _calibration_fingerprint(backend: Any) -> str:
                 # the bounds for building a complete cache key.
                 return "unknown"
             if isinstance(target, Target):
-                # A custom support predicate can reject registered gates
-                # without changing the target's calibration data.
+                # Custom support and routing can change independently of
+                # the registrations used for the calibration digest.
                 native_support = Target.instruction_supported.__get__(target)
-                if target.instruction_supported != native_support:
+                native_coupling = Target.build_coupling_map.__get__(target)
+                if (
+                    target.instruction_supported != native_support
+                    or target.build_coupling_map != native_coupling
+                ):
                     return "unknown"
                 # Schedulers consult the effective table, which may be
                 # overridden or updated independently of the registrations.
@@ -2531,10 +2602,15 @@ def _order_by_objective(
                 _diagnostic_objective_score(objective, metrics)
                 for _, metrics, _ in tied
             ]
-            if all(measured_score == score for measured_score, _ in diagnostics):
+            if all(
+                measured_score == score or (score == 0.0 and not measured)
+                for measured_score, measured in diagnostics
+            ):
                 # A float score can hide a real weighted difference. Only
                 # refine ties supported by the recorded measurements, so
                 # explicit saved scores keep their established order.
+                # Missing terms contribute zero to selection even when the
+                # diagnostic score is null because nothing was measured.
                 exact = [
                     _shared_term_delta(
                         objective, dict.fromkeys(measured, 0.0), metrics, measured

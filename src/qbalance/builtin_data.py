@@ -54,14 +54,20 @@ def _make_tiny() -> List[Any]:
 
 def _is_materialized(root: Path, name: str) -> bool:
     """Check that the complete built-in dataset can be loaded."""
+    expected = _BUILTIN_DATASETS[name]
     try:
         dataset = load_dataset(root)
-        if tuple(dataset.names()) != _BUILTIN_DATASETS[name]:
+        if tuple(dataset.names()) != expected:
             return False
-        dataset.load_circuits()
-    except (FileNotFoundError, IsADirectoryError, NotADirectoryError, ValueError):
+        return tuple(circuit.name for circuit in dataset.load_circuits()) == expected
+    except (
+        FileNotFoundError,
+        IsADirectoryError,
+        NotADirectoryError,
+        PermissionError,
+        ValueError,
+    ):
         return False
-    return True
 
 
 def get_builtin_dataset_dir(name: str) -> Path:
@@ -69,7 +75,7 @@ def get_builtin_dataset_dir(name: str) -> Path:
 
     The dataset lives under the platform's user data directory
     (``platformdirs.user_data_dir("qbalance")/datasets/NAME``) and is
-    reused while its index is complete and its circuits are readable.
+    reused while its index and readable circuits match the built-in names.
     Incomplete copies are rebuilt.
 
     Args:

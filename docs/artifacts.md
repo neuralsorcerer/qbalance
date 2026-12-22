@@ -21,11 +21,13 @@ Each index record contains:
 
 When a QPY circuit is scheduled, its version 2 index record stores `schedule` with the instruction start times, circuit duration, time unit, and `qpy_sha256`. `CircuitDataset.load_circuits()` verifies the exact artifact bytes it deserializes against any recorded digest. Workload saves verify the copied bytes before publication and retain the digest in the copied index. Older indexes without either digest still load.
 
+Schedule validation checks delays and boxes with known durations for overlaps and overruns. It uses Qiskit's device-tick rounding for delay expressions and can leave stretch-dependent durations unresolved. Changing a box's duration invalidates the previous schedule.
+
 The dataset loader supports index versions 1 and 2. An index without a version is read as version 1.
 
 JSON objects in saved artifacts must have unique keys. Dataset SHA-256 digests accept uppercase and lowercase hexadecimal digits.
 
-QASM programs with custom `include` references need those files on Qiskit's include path when reloading. Each digest covers the artifact it identifies.
+QASM programs with custom `include` references need those files on Qiskit's include path when reloading. Workload adjustment and matrix evaluation use the working directory where the call started for the caller-directory part of that search. Each digest covers the artifact it identifies.
 
 Create datasets programmatically with `qbalance.save_dataset(...)` and load them with `qbalance.load_dataset(...)` or `qbalance.load_data("tiny")`.
 
@@ -47,11 +49,15 @@ QBalance loads QPY v14 through v16 with the Python reader to preserve the real a
 
 For Rust QPY v17 and v18, QBalance saves vector-backed loop indices as temporary standalone parameters. When loading through the Rust QPY reader, `qbalance.load_qpy_circuits()` and the dataset loader restore the original vector element and its loop scope, including vector sizes attached to individual uses of the binder. Plain Qiskit loads and older Python readers retain the temporary loop parameter.
 
+NumPy integer loop indices that fit the signed 64-bit range are stored as ordinary QPY integers. QBalance restores their NumPy scalar types and repairs legacy Python QPY indices stored as zero-dimensional integer arrays.
+
 For QPY v18, QBalance preserves elements from resized parameter vectors that share a root identity, including different sizes attached to separate uses of the same element. Plain Qiskit readers see standalone parameters with the original UUIDs. One parameter continues to bind every visible use of the same element. QBalance restores the vector size at each use.
 
 When saving with the Rust QPY writer, QBalance records labels in the circuit metadata for CX, CY, CZ, CH, CS, CSdg, CSX, CSwap, CCX, CCZ, C3X, and C3SX when at least one control is open. It records C4X labels for every control state. QBalance loaders restore the gate type, label, and control state, including inside control-flow blocks and custom definitions. Plain Qiskit readers use the original control states and leave the recorded labels in metadata. QBalance can also recover native labels on these gates in supported QPY v13 through v18 artifacts.
 
 In historical QPY v13 artifacts, QBalance restores legacy `c_if` conditions as `IfElseOp` instructions for these controlled gates, CRX, CRY, CRZ, CPhase, CU, CU1, CU3, MCPhase, MCU1, and standard one-qubit unitary gates such as X, H, RZ, and U. The gate inside the branch retains its original parameters, control state, qubit order, and any label. The condition uses the original classical bit or register and comparison value. QBalance also restores the saved control masks of MCPhase, MCU1, and MCX when loading QPY v13 through v17 with the Python reader.
+
+For QPY versions before 18, QBalance uses typed expressions for affected classical register references when the register has an empty name or a name that starts with a NUL character. This covers conditions, switch selectors, and registers used directly or in tuples as instruction arguments. Plain Qiskit reads the typed expressions, and QBalance restores the original register references. QBalance records UTF-8 byte lengths for non-ASCII register names in classical expressions written through Python QPY. Historical files with ambiguous references or incorrect name lengths may need to be regenerated from the source circuits.
 
 QBalance writes `IfElseOp` and `WhileLoopOp` register comparisons above the signed 64-bit limit as Boolean comparisons of the register bits. A comparison above the register's range evaluates to false in the exported expression. QBalance loaders restore the original register and integer comparison tuple, including from older files using typed equality expressions.
 
@@ -63,11 +69,13 @@ Transpilation layouts also retain their register memberships and output-wire ord
 
 These restorations also apply inside annotated base instructions and user-defined controlled gates. Open-controlled gates retain their control state. Delays used directly as an annotation base may appear as temporary instructions to plain QPY readers. The QBalance loader restores them as delays. A control-flow operation used directly as the base of a wrapper raises an error when saving with Rust QPY. Control flow inside a wrapped instruction's definition is supported.
 
-QBalance preserves the names, metadata, and parameter bindings of circuits used as instruction arguments. It also preserves custom definition names that the Rust reader otherwise replaces. Native QPY exports wrap direct circuit arguments in temporary tuples when the Rust reader would interpret the argument list as control-flow blocks. QBalance unwraps those tuples on load. It also recovers direct arguments from supported stock QPY files that trigger the same reader failure. Metadata or names omitted by the original writer cannot be recovered.
+QBalance preserves the names, metadata, and parameter bindings of circuits used as instruction arguments. It also preserves authored names of control-flow bodies and custom definitions that the Rust reader otherwise replaces. Native QPY exports wrap direct circuit arguments in temporary tuples when the Rust reader would interpret the argument list as control-flow blocks. QBalance unwraps those tuples on load. It also recovers direct arguments from supported stock QPY files that trigger the same reader failure. Metadata or names omitted by the original writer cannot be recovered.
 
-QBalance also preserves the exact integer and Boolean arguments of ordinary custom gates and instructions, along with standard NumPy numeric scalar types. In particular, QBalance avoids the precision loss that occurs when native QPY converts a large integer argument to a floating-point value. Plain Qiskit readers can still load the carrier values and may apply that conversion.
+QBalance preserves explicit empty instruction labels, including inside nested circuits and annotations. It also preserves authored names on native instructions, including measurements, resets, delays, and control-flow operations. Plain Qiskit readers use the native names for these operations.
 
-QBalance stores the register widths of arithmetic adders and multipliers and the piecewise parameters of linear amplitude function gates. It also preserves Boolean gate flags, exact XOR masks, comparator thresholds and directions, weighted sums, and quadratic form coefficients. It restores the base gate, control state, target count, and label of multi-controlled multi-target gates. Rotation vector gates retain their Euler decomposition basis, and Mølmer–Sørensen gates retain scalar and matrix interaction angles. When reading stock QPY v17 on Qiskit 2.4, QBalance also restores Pauli product measurements and bindable Pauli product rotations.
+QBalance preserves exact integer and Boolean arguments of ordinary custom gates and instructions, along with standard NumPy numeric scalar types. It restores integers that native QPY would convert to floating point. For generic instructions, integers outside the signed 64-bit range appear as hexadecimal strings to plain Qiskit readers. QBalance loaders recover the exact integers, including inside tuples and annotations.
+
+QBalance stores the register widths of arithmetic adders and multipliers and the piecewise parameters of linear amplitude function gates. It also preserves Boolean gate flags, exact XOR masks, comparator thresholds and directions, weighted sums, and quadratic form coefficients. A `LinearFunction` constructed from a circuit retains both its captured matrix and its original circuit. QBalance restores the base gate, control state, target count, and label of multi-controlled multi-target gates. Rotation vector gates retain their Euler decomposition basis, and Mølmer–Sørensen gates retain scalar and matrix interaction angles. When reading stock QPY v17 on Qiskit 2.4, QBalance also restores Pauli product measurements and bindable Pauli product rotations.
 
 For QPY versions 14 through 16, QBalance stores sparse observable Pauli evolution operators as exact arrays with their synthesis settings. Use the QBalance loader to reconstruct those gates. For QPY v17, QBalance translates the sparse observable lengths recorded by the writer into the format the local Qiskit reader expects.
 
@@ -89,15 +97,19 @@ QBalance preserves labels on initialization, forward state preparation, quantum 
 
 Renamed standard gates and supported library instructions use their native names in the QPY instruction stream. QBalance restores the authored names, including names on open controlled gates.
 
-QBalance restores labels from base gates when a native controlled gate's QPY record omits them.
+QBalance restores authored base-gate names and labels when a native controlled gate's QPY record omits them. Exports made with the Rust QPY writer also record outer labels on generic controlled gates for QBalance loaders to restore.
 
 Annotated controls with masks wider than 32 bits are stored as equivalent consecutive controls. QBalance loaders restore the original modifier list.
 
-Annotated integer powers with magnitude at least `2**53` require the QBalance loader. It restores the exact exponent and parameter bindings. Plain Qiskit readers see an opaque instruction and cannot execute it.
+QBalance restores annotated integer powers as integers, including when native QPY stores the exponent as a float. Plain Qiskit readers load native powers as floats. Integer powers with magnitude at least `2**53` require the QBalance loader to restore the exact exponent and parameter bindings. Plain Qiskit readers see those powers as opaque instructions and cannot execute them.
 
 Plain Qiskit QPY readers see concrete non-tick delays as native duration expressions. Use the qbalance reader for unbound delays, or bind their parameters before exporting for use with plain Qiskit. Older artifacts whose writer discarded units need to be regenerated from the original circuits to recover those units.
 
+The Python QPY writer represents negative tick literals in delay and box duration expressions as subtraction. Plain Qiskit can read and evaluate the subtraction, and QBalance restores the original signed literals.
+
 When exporting with the Rust QPY writer, QBalance saves large integer box durations as native duration expressions up to the signed 64-bit tick limit. The QBalance loader restores the original integer tick value and `dt` unit.
+
+QBalance exports positive fractional box durations in device ticks as native duration expressions. Plain Qiskit readers retain the timing as an expression, and QBalance restores the original float and `dt` unit. Stock QPY v17 and v18 writers stored bare fractional tick durations as integers. Recovering the fractions from those files requires the source circuits.
 
 ## Balanced workload output
 

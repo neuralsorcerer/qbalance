@@ -24,6 +24,7 @@ from qbalance.utils import (
     QISKIT_MAX_SEED,
     _replace_control_flow_blocks,
     bit_index,
+    finite_float_or_none,
     instruction_parts,
     is_terminal_measurement,
     validate_integral,
@@ -255,7 +256,7 @@ def _realize_target_x(
 
 
 def _target_alias_passes(
-    target: Any, *, calibrate: bool = False
+    target: Any, *, calibrate: bool = False, scheduler_durations: Any = None
 ) -> tuple[list[Any], list[Any]]:
     """Let Qiskit's name-based passes see already native, aliased gates."""
     aliases = {
@@ -266,9 +267,21 @@ def _target_alias_passes(
     if not aliases:
         return [], []
 
-    from qbalance.transpile._target_aliases import TargetGateNames
+    from qbalance.transpile._target_aliases import (
+        RestoreTimedNativeGates,
+        TargetGateNames,
+    )
 
-    return [TargetGateNames(target, aliases, calibrate=calibrate)], [TargetGateNames()]
+    rename: list[Any] = [
+        TargetGateNames(
+            target, aliases, calibrate=calibrate or scheduler_durations is not None
+        )
+    ]
+    if scheduler_durations is not None:
+        # An optional alias advertised in the raw Target may be missing from
+        # the selected table used by scheduling and padding.
+        rename.append(RestoreTimedNativeGates(target, scheduler_durations))
+    return rename, [TargetGateNames()]
 
 
 def build_twirl_translator(basis: list[str], target: Any = None) -> Any:
@@ -280,6 +293,7 @@ def build_twirl_translator(basis: list[str], target: Any = None) -> Any:
     from qiskit.transpiler import PassManager
     from qiskit.transpiler.passes import BasisTranslator
 
+    from qbalance.transpile._basis_translation import preserve_timed_global_basis
     from qbalance.transpile._target_operations import (
         add_sx_equivalences,
         sx_alias_names,
@@ -309,9 +323,9 @@ def build_twirl_translator(basis: list[str], target: Any = None) -> Any:
     y.x(0)
     library.add_equivalence(YGate(), y)
     aliases, restore = _target_alias_passes(target)
-    return PassManager(
-        [*aliases, BasisTranslator(library, basis, target=target), *restore]
-    )
+    translator = BasisTranslator(library, basis, target=target)
+    preserve_timed_global_basis(translator)
+    return PassManager([*aliases, translator, *restore])
 
 
 def _translate_nested_paulis(
@@ -492,19 +506,37 @@ def apply_pauli_twirling(
     except Exception as e:  # pragma: no cover
         raise OptionalDependencyError("qiskit is required for pauli twirling") from e
 
-    options: dict[str, Any] = {}
+    options: dict[str, Any] = {
+        "seed": seed,
+        "num_twirls": num_twirls,
+        "target": target,
+    }
     if callable(getattr(target, "operation_from_name", None)):
         from qbalance.transpile._pauli_twirling import twirling_gates_for_aliases
 
         gates = twirling_gates_for_aliases(circuit, target)
         if gates is not None:
             options["twirling_gate"] = gates
-    out = pauli_twirl_2q_gates(
-        circuit, seed=seed, num_twirls=num_twirls, target=target, **options
-    )
+    if getattr(pauli_twirl_2q_gates, "__module__", None) == "qiskit.circuit.twirling":
+        from qbalance.transpile._pauli_twirling import twirl_preserving_switch_labels
+
+        out = twirl_preserving_switch_labels(pauli_twirl_2q_gates, circuit, **options)
+    else:
+        out = pauli_twirl_2q_gates(circuit, **options)
     instances = out if isinstance(out, list) else [out]
     instances = translate_twirled_instances(instances, target, transform="Pauli twirl")
-    for instance in instances:
+    starts = getattr(circuit, "op_start_times", None)
+    scheduled = starts is not None and len(starts) == len(circuit.data)
+    for index, instance in enumerate(instances):
+        if (
+            scheduled
+            and len(instance.data) == len(circuit.data)
+            and instance.global_phase == circuit.global_phase
+            and instance.data == circuit.data
+        ):
+            # A no-op twirl must preserve the provider's original timing.
+            instances[index] = circuit.copy()
+            continue
         _restore_layout(instance, circuit)
         _clear_schedule(instance)
     return instances
@@ -583,9 +615,12 @@ def _gate_name(gate: Any) -> str:
     return str(name).strip().lower()
 
 
-def _aligned_pulse_duration(length: float, dt: float, alignment: int) -> bool:
+def _aligned_pulse_duration(length: Any, dt: float, alignment: int) -> bool:
     """Whether Qiskit can pad with this duration without rounding or misalignment."""
-    ticks = length / dt
+    seconds = finite_float_or_none(length)
+    if seconds is None:
+        return False
+    ticks = seconds / dt
     if not isfinite(ticks):
         return False
     samples = round(ticks)
@@ -594,7 +629,7 @@ def _aligned_pulse_duration(length: float, dt: float, alignment: int) -> bool:
     return (
         samples > 0
         and samples % alignment == 0
-        and isclose(length, samples * dt, rel_tol=0.0, abs_tol=1e-15)
+        and isclose(seconds, samples * dt, rel_tol=0.0, abs_tol=1e-15)
     )
 
 
@@ -611,6 +646,9 @@ def _target_dd_qubits(
     from qiskit.transpiler.exceptions import TranspilerError
 
     if durations is None:
+        from qbalance.transpile._dd_padding import prepare_global_target_durations
+
+        prepare_global_target_durations(target)
         durations = get_durations()
     dt = durations.dt
     alignment = getattr(target, "pulse_alignment", 1)
@@ -701,19 +739,38 @@ _DD_SEQUENCE_LABELS = {
 }
 
 
-def _dd_clock_durations(target: Any, durations: Any) -> Any:
-    """Supply the hardware clock for a seconds-only DD timing table."""
-    dt = getattr(target, "dt", None)
+def _dd_clock_durations(target: Any, durations: Any) -> tuple[Any, bool]:
+    """Select DD timings and indicate whether the hardware clock was added."""
     get_durations = getattr(target, "durations", None)
-    if dt is None or not isfinite(dt) or dt <= 0 or not callable(get_durations):
-        return durations
-    selected = get_durations() if durations is None else durations
-
+    if not callable(get_durations):
+        return durations, False
     from qiskit.transpiler import InstructionDurations
 
-    if type(selected) is not InstructionDurations or selected.dt is not None:
-        return durations
-    return InstructionDurations(selected, dt=dt)
+    from qbalance.transpile._dd_padding import (
+        prepare_global_target_durations,
+        target_overrides_durations,
+    )
+
+    if durations is None:
+        prepare_global_target_durations(target)
+        selected = get_durations()
+    else:
+        selected = durations
+
+    dt = getattr(target, "dt", None)
+    if (
+        type(selected) is InstructionDurations
+        and selected.dt is None
+        and dt is not None
+        and isfinite(dt)
+        and dt > 0
+    ):
+        return InstructionDurations(selected, dt=dt), True
+    if isinstance(selected, InstructionDurations) and (
+        type(selected) is not InstructionDurations or target_overrides_durations(target)
+    ):
+        return selected, False
+    return durations, False
 
 
 def resolve_dd_sequence(
@@ -728,7 +785,7 @@ def resolve_dd_sequence(
     target = getattr(backend, "target", None)
     if target is None:
         return _compatible_dd_sequence(dd_seq, _backend_basis_gates(backend))
-    durations = _dd_clock_durations(target, durations)
+    durations, _ = _dd_clock_durations(target, durations)
     return _compatible_dd_sequence(dd_seq, _operation_names(target), target, durations)
 
 
@@ -769,22 +826,34 @@ def _append_timing_alignment(
 
 def build_timing_pass_manager(target: Any, *, durations: Any = None) -> Any:
     """Rebuild a physical circuit's schedule after twirling changes it."""
-    from qiskit.transpiler import PassManager
+    from qiskit.transpiler import InstructionDurations, PassManager
     from qiskit.transpiler.passes import ALAPScheduleAnalysis, PadDelay
 
     from qbalance.transpile._dd_padding import (
+        BoundScheduleDurations,
         pad_with_durations,
-        preserve_padding_clbits,
+        prepare_global_target_durations,
+        prepare_stock_padding,
+        target_overrides_durations,
     )
 
-    if durations is None and getattr(target, "dt", None) is not None:
-        target_durations = target.durations()
-        if target_durations.dt is None:
-            durations = target_durations
+    prepare_global_target_durations(target)
+    if durations is None:
+        overrides_timing = target_overrides_durations(target)
+        if overrides_timing or getattr(target, "dt", None) is not None:
+            target_durations = target.durations()
+            if overrides_timing or target_durations.dt is None:
+                # PadDelay otherwise reads Target properties directly, which
+                # need not match the effective table used by the scheduler.
+                durations = target_durations
+    if isinstance(durations, InstructionDurations):
+        durations = BoundScheduleDurations(durations)
 
-    aliases, restore = _target_alias_passes(target, calibrate=True)
     scheduler = ALAPScheduleAnalysis(
         durations=durations, target=target if durations is None else None
+    )
+    aliases, restore = _target_alias_passes(
+        target, scheduler_durations=scheduler.durations
     )
     pad = PadDelay(target=target)
     if durations is not None:
@@ -792,7 +861,7 @@ def build_timing_pass_manager(target: Any, *, durations: Any = None) -> Any:
     manager = PassManager([*aliases, scheduler])
     _append_timing_alignment(manager, target, durations)
     manager.append([pad, *restore])
-    preserve_padding_clbits(manager)
+    prepare_stock_padding(manager)
     return manager
 
 
@@ -838,9 +907,7 @@ def build_dd_pass_manager(
     # Backend positionally makes the scheduler treat it as an iterable duration
     # table and fails for BackendV2 implementations such as GenericBackendV2.
     target = getattr(backend, "target", None)
-    original_durations = durations
-    durations = _dd_clock_durations(target, durations)
-    check_tick_conversion = durations is not original_durations
+    durations, check_tick_conversion = _dd_clock_durations(target, durations)
     dd_seq = resolve_dd_sequence(backend, sequence, durations=durations)
     if target is None:
         # Older backends may only expose a basis-gate list.  Keep translator
@@ -878,11 +945,14 @@ def build_dd_pass_manager(
                 **padding_options,
             )
         else:
-            from qbalance.transpile._dd_padding import pad_with_durations
+            from qbalance.transpile._dd_padding import (
+                dd_pulse_durations,
+                pad_with_durations,
+            )
 
             schedule_pass = ALAPScheduleAnalysis(durations=durations)
             dd_pass = pad(
-                durations=durations,
+                durations=dd_pulse_durations(durations, dd_seq, qubits),
                 dd_sequence=dd_seq,
                 pulse_alignment=target.pulse_alignment,
                 **padding_options,
@@ -896,9 +966,18 @@ def build_dd_pass_manager(
         pm.append(aliases)
     pm.append(Unroll3qOrMore(target=target, basis_gates=basis or None))
     if basis:
-        pm.append(BasisTranslator(SessionEquivalenceLibrary, basis, target=target))
+        translator = BasisTranslator(SessionEquivalenceLibrary, basis, target=target)
+        if target is not None:
+            from qbalance.transpile._basis_translation import (
+                preserve_timed_global_basis,
+            )
+
+            preserve_timed_global_basis(translator)
+        pm.append(translator)
     if aliases:
-        timed, _ = _target_alias_passes(target, calibrate=True)
+        timed, _ = _target_alias_passes(
+            target, scheduler_durations=schedule_pass.durations
+        )
         pm.append(timed)
     if check_tick_conversion:
         from qbalance.transpile._dd_padding import CheckDDDeviceClock
@@ -911,9 +990,9 @@ def build_dd_pass_manager(
     if restore:
         pm.append(restore)
     if callable(getattr(pm, "to_flow_controller", None)):
-        from qbalance.transpile._dd_padding import preserve_padding_clbits
+        from qbalance.transpile._dd_padding import prepare_stock_padding
 
-        preserve_padding_clbits(pm)
+        prepare_stock_padding(pm)
     return pm
 
 

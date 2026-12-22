@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from numbers import Integral
+from operator import ge, gt, le, lt
 from typing import Any
 
 from qiskit.circuit import ClassicalRegister, Clbit, ControlFlowOp, Measure
@@ -41,7 +42,18 @@ _ZEROS = _ZERO | _MEASURED_ZERO
 _ONES = _ONE | _MEASURED_ONE
 _MEASURED = _MEASURED_ZERO | _MEASURED_ONE
 _COMPARISONS = frozenset({expr.Binary.Op.EQUAL, expr.Binary.Op.NOT_EQUAL})
+_ORDERED_COMPARISONS = {
+    expr.Binary.Op.LESS: lt,
+    expr.Binary.Op.LESS_EQUAL: le,
+    expr.Binary.Op.GREATER: gt,
+    expr.Binary.Op.GREATER_EQUAL: ge,
+}
 _LOGICAL = frozenset({expr.Binary.Op.LOGIC_AND, expr.Binary.Op.LOGIC_OR})
+_BOOL_BITWISE = {
+    expr.Binary.Op.BIT_AND: expr.Binary.Op.LOGIC_AND,
+    expr.Binary.Op.BIT_OR: expr.Binary.Op.LOGIC_OR,
+    expr.Binary.Op.BIT_XOR: expr.Binary.Op.BIT_XOR,
+}
 
 _State = dict[Any, int]
 _Paths = dict[str, _State]
@@ -108,6 +120,23 @@ def _register_value_bits(value: Any) -> tuple[Clbit, ...] | None:
     return None
 
 
+def _is_boolean_negation(value: Any) -> bool:
+    """Recognize logical negation and the bitwise complement of a Bool."""
+    return isinstance(value, expr.Unary) and (
+        value.op == expr.Unary.Op.LOGIC_NOT
+        or (value.op == expr.Unary.Op.BIT_NOT and isinstance(value.type, types.Bool))
+    )
+
+
+def _boolean_operator(value: expr.Binary) -> expr.Binary.Op | None:
+    """Treat bitwise operators on Bool expressions as Boolean operations."""
+    if value.op in _LOGICAL:
+        return value.op
+    if isinstance(value.type, types.Bool):
+        return _BOOL_BITWISE.get(value.op)
+    return None
+
+
 def _known_value(value: Any, state: _State) -> int | None:
     """Evaluate direct reads and simple deterministic expressions when known."""
     if isinstance(value, expr.Var):
@@ -150,7 +179,7 @@ def _known_value(value: Any, state: _State) -> int | None:
                 if operand.bit_length() <= width
                 else operand & ((1 << width) - 1)
             )
-    if isinstance(value, expr.Unary) and value.op == expr.Unary.Op.LOGIC_NOT:
+    if _is_boolean_negation(value):
         operand = _known_value(value.operand, state)
         return int(not operand) if operand is not None else None
     if isinstance(value, expr.Binary) and value.op in _COMPARISONS:
@@ -168,10 +197,20 @@ def _known_value(value: Any, state: _State) -> int | None:
         right = _known_value(value.right, state)
         if left is not None and right is not None:
             return int((left == right) == equality)
-    if isinstance(value, expr.Binary) and value.op in _LOGICAL:
+    if isinstance(value, expr.Binary) and value.op in _ORDERED_COMPARISONS:
         left = _known_value(value.left, state)
         right = _known_value(value.right, state)
-        decisive = int(value.op == expr.Binary.Op.LOGIC_OR)
+        if left is not None and right is not None:
+            return int(_ORDERED_COMPARISONS[value.op](left, right))
+    if (
+        isinstance(value, expr.Binary)
+        and (logical := _boolean_operator(value)) is not None
+    ):
+        left = _known_value(value.left, state)
+        right = _known_value(value.right, state)
+        if logical == expr.Binary.Op.BIT_XOR:
+            return left ^ right if left is not None and right is not None else None
+        decisive = int(logical == expr.Binary.Op.LOGIC_OR)
         if decisive in (left, right):
             return decisive
         if left is not None and right is not None:
@@ -225,6 +264,58 @@ def _register_value_paths(
     return state | matching, unequal
 
 
+def _less_than_paths(
+    value: Any, bound: int, state: _State
+) -> tuple[_State | None, _State | None]:
+    """Refine bit possibilities below and at or above an unsigned bound."""
+    bits = _register_value_bits(value)
+    if bits is None:
+        bit = _one_bit_slot(value, state)
+        if bit is None:
+            return state, state
+        bits = (bit,)
+    if any(bit not in state for bit in bits):
+        return state, state
+
+    minimum = sum(
+        1 << index for index, bit in enumerate(bits) if not state[bit] & _ZEROS
+    )
+    maximum = sum(1 << index for index, bit in enumerate(bits) if state[bit] & _ONES)
+    if maximum < bound:
+        return state, None
+    if minimum >= bound:
+        return None, state
+
+    below, at_or_above = state.copy(), state.copy()
+    for index, bit in enumerate(bits):
+        place = 1 << index
+        # Force this bit in the most favorable value for each path. If the
+        # comparison still fails, that bit value can't occur on the path.
+        if (minimum | place) >= bound:
+            below[bit] &= _ZEROS
+        if (maximum & ~place) < bound:
+            at_or_above[bit] &= _ONES
+    return below, at_or_above
+
+
+def _ordered_comparison_paths(
+    value: expr.Binary, state: _State
+) -> tuple[_State | None, _State | None]:
+    """Split an unsigned ordering comparison with one known operand."""
+    left, right = value.left, value.right
+    if value.op in {expr.Binary.Op.GREATER, expr.Binary.Op.GREATER_EQUAL}:
+        left, right = right, left
+    inclusive = value.op in {expr.Binary.Op.LESS_EQUAL, expr.Binary.Op.GREATER_EQUAL}
+    bound = _known_value(right, state)
+    if bound is not None:
+        return _less_than_paths(left, bound + int(inclusive), state)
+    bound = _known_value(left, state)
+    if bound is None:
+        return state, state
+    below, at_or_above = _less_than_paths(right, bound + int(not inclusive), state)
+    return at_or_above, below
+
+
 def _value_paths(
     value: Any, expected: int, state: _State
 ) -> tuple[_State | None, _State | None]:
@@ -233,7 +324,7 @@ def _value_paths(
     if known is not None:
         return (state, None) if known == expected else (None, state)
 
-    if isinstance(value, expr.Unary) and value.op == expr.Unary.Op.LOGIC_NOT:
+    if _is_boolean_negation(value):
         if expected not in (0, 1):
             return None, state
         if isinstance(value.operand.type, types.Bool):
@@ -249,12 +340,28 @@ def _value_paths(
             equal, unequal = _value_paths(operand, reference, state)
             requires_equal = (value.op == expr.Binary.Op.EQUAL) == bool(expected)
             return (equal, unequal) if requires_equal else (unequal, equal)
-    if isinstance(value, expr.Binary) and value.op in _LOGICAL:
+    if isinstance(value, expr.Binary) and value.op in _ORDERED_COMPARISONS:
         if expected not in (0, 1):
             return None, state
+        true, false = _ordered_comparison_paths(value, state)
+        return (true, false) if expected else (false, true)
+    if (
+        isinstance(value, expr.Binary)
+        and (logical := _boolean_operator(value)) is not None
+    ):
+        if expected not in (0, 1):
+            return None, state
+        if logical == expr.Binary.Op.BIT_XOR:
+            left = _known_value(value.left, state)
+            if left is not None:
+                return _value_paths(value.right, expected ^ left, state)
+            right = _known_value(value.right, state)
+            if right is not None:
+                return _value_paths(value.left, expected ^ right, state)
+            return state, state
         # OR is true if either operand is true, and AND is false if either
         # is false. The other result requires both operands to agree.
-        decisive = int(value.op == expr.Binary.Op.LOGIC_OR)
+        decisive = int(logical == expr.Binary.Op.LOGIC_OR)
         matching, remaining = _value_paths(value.left, decisive, state)
         other = None
         if remaining is not None:

@@ -4,14 +4,22 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Transport vector-backed loop binders through native QPY."""
+"""Transport loop indices and vector-backed binders through native QPY."""
 
 from __future__ import annotations
 
 from typing import Any
 from uuid import UUID, uuid4
 
+import numpy as np
+
+from qbalance._qpy_scalar_arguments import (
+    decode_scalar_argument,
+    encode_scalar_argument,
+)
+
 _PLACEHOLDER_PREFIX = "_qbalance_loop_"
+_INVALID_INDICES = "Invalid QBalance QPY loop indices"
 LoopParameterAliases = dict[tuple[str, str], tuple[Any, bool]]
 
 
@@ -39,6 +47,83 @@ def vector_element(vector: Any, index: int, identity: UUID) -> Any:
     except TypeError:
         pass
     return ParameterVectorElement(vector, index, uuid=identity)
+
+
+def _replace_indices(operation: Any, values: tuple[Any, ...]) -> Any:
+    _, binder, body = operation.params
+    rewritten = operation.copy()
+    rewritten.params = [values, binder, body]
+    return rewritten
+
+
+def encode_loop_indices(operation: Any) -> tuple[Any, dict[str, list[Any]]]:
+    values = operation.params[0]
+    if not isinstance(values, tuple):
+        return operation, {}
+    carriers = []
+    records: dict[str, list[Any]] = {}
+    for index, value in enumerate(values):
+        if isinstance(value, np.integer):
+            # Both writers need an ordinary integer here. Legacy readers
+            # turn a NumPy scalar payload into an unbindable array.
+            carrier, record = encode_scalar_argument(value, rust_writer=True)
+            if type(carrier) is int and record is not None:
+                carriers.append(carrier)
+                records[str(index)] = record
+                continue
+        carriers.append(value)
+    if not records:
+        return operation, {}
+    return _replace_indices(operation, tuple(carriers)), records
+
+
+def decode_loop_indices(operation: Any, records: Any) -> Any:
+    from qiskit.circuit import ForLoopOp
+
+    if (
+        type(operation) is not ForLoopOp
+        or not isinstance(values := operation.params[0], tuple)
+        or not isinstance(records, dict)
+        or not records
+    ):
+        raise ValueError(_INVALID_INDICES)
+    restored = list(values)
+    pending = set(records)
+    for index, carrier in enumerate(values):
+        key = str(index)
+        if key in pending:
+            value = decode_scalar_argument(carrier, records[key])
+            if type(carrier) is not int or not isinstance(value, np.integer):
+                raise ValueError(_INVALID_INDICES)
+            restored[index] = value
+            pending.remove(key)
+    if pending:
+        raise ValueError(_INVALID_INDICES)
+    return _replace_indices(operation, tuple(restored))
+
+
+def restore_legacy_loop_indices(operation: Any) -> Any:
+    from qiskit.circuit import ForLoopOp
+
+    if type(operation) is not ForLoopOp or not isinstance(
+        values := operation.params[0], tuple
+    ):
+        return operation
+    restored = tuple(
+        (
+            value[()]
+            if isinstance(value, np.ndarray)
+            and value.ndim == 0
+            and np.issubdtype(value.dtype, np.integer)
+            else value
+        )
+        for value in values
+    )
+    # Python QPY read old NumPy integer scalars as 0-D arrays. They need to
+    # be scalars again before a loop pass can bind them to its parameter.
+    if any(value is not new for value, new in zip(values, restored, strict=True)):
+        return _replace_indices(operation, restored)
+    return operation
 
 
 def _restore_block_names(original: Any, rewritten: Any) -> None:

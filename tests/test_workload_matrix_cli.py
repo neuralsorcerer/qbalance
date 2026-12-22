@@ -257,10 +257,8 @@ def test_additional_branch_coverage(monkeypatch, tmp_path):
     assert resolver_mod.resolve_backend("x:1") == "x:1"
 
     # matrix exec_error branch
-    ds = types.SimpleNamespace(
-        records=[types.SimpleNamespace(name="c0")],
-        load_circuits=lambda: [_Circ()],
-    )
+    ds = wl.CircuitDataset(tmp_path, [wl.CircuitRecord("c0", "c0.qpy", "qpy")])
+    monkeypatch.setattr(ds, "load_circuits", lambda: [_Circ()])
     monkeypatch.setattr(matrix_mod, "load_dataset", lambda p: ds)
     monkeypatch.setattr(matrix_mod, "resolve_backend", lambda b: object())
     monkeypatch.setattr(
@@ -347,8 +345,8 @@ def test_additional_branch_coverage(monkeypatch, tmp_path):
 
 def test_cli_full_commands(monkeypatch, tmp_path):
 
-    rec = types.SimpleNamespace(name="c0", artifact="c0.qpy")
-    ds = types.SimpleNamespace(records=[rec], load_circuits=lambda: [_Circ()])
+    ds = wl.CircuitDataset(tmp_path, [wl.CircuitRecord("c0", "c0.qpy", "qpy")])
+    monkeypatch.setattr(ds, "load_circuits", lambda: [_Circ()])
 
     class BW:
         def save(self, out, overwrite=False):
@@ -520,10 +518,8 @@ def test_run_matrix_validates_dataset_lengths_and_precomputes_strategies(
     monkeypatch, tmp_path
 ):
 
-    ds_bad = types.SimpleNamespace(
-        records=[types.SimpleNamespace(name="c0")],
-        load_circuits=lambda: [],
-    )
+    ds_bad = wl.CircuitDataset(tmp_path, [wl.CircuitRecord("c0", "c0.qpy", "qpy")])
+    monkeypatch.setattr(ds_bad, "load_circuits", lambda: [])
     monkeypatch.setattr(matrix_mod, "load_dataset", lambda p: ds_bad)
     with pytest.raises(ValueError, match="length mismatch"):
         matrix_mod.run_matrix(tmp_path, ["b"], [StrategySpec()], tmp_path / "bad.json")
@@ -538,10 +534,14 @@ def test_run_matrix_validates_dataset_lengths_and_precomputes_strategies(
         return real_dump(self, *args, **kwargs)
 
     monkeypatch.setattr(StrategySpec, "model_dump", counting_dump)
-    ds_ok = types.SimpleNamespace(
-        records=[types.SimpleNamespace(name="c0"), types.SimpleNamespace(name="c1")],
-        load_circuits=lambda: [_Circ(), _Circ()],
+    ds_ok = wl.CircuitDataset(
+        tmp_path,
+        [
+            wl.CircuitRecord("c0", "c0.qpy", "qpy"),
+            wl.CircuitRecord("c1", "c1.qpy", "qpy"),
+        ],
     )
+    monkeypatch.setattr(ds_ok, "load_circuits", lambda: [_Circ(), _Circ()])
     monkeypatch.setattr(matrix_mod, "load_dataset", lambda p: ds_ok)
     monkeypatch.setattr(matrix_mod, "resolve_backend", lambda b: object())
     monkeypatch.setattr(
@@ -1477,10 +1477,8 @@ def test_run_matrix_rejects_empty_or_string_sequences(tmp_path):
 
 
 def test_run_matrix_writes_reproducibility_metadata(monkeypatch, tmp_path):
-    ds = types.SimpleNamespace(
-        records=[types.SimpleNamespace(name="c0")],
-        load_circuits=lambda: [_Circ()],
-    )
+    ds = wl.CircuitDataset(tmp_path, [wl.CircuitRecord("c0", "c0.qpy", "qpy")])
+    monkeypatch.setattr(ds, "load_circuits", lambda: [_Circ()])
     monkeypatch.setattr(matrix_mod, "load_dataset", lambda p: ds)
     monkeypatch.setattr(matrix_mod, "resolve_backend", lambda b: object())
     monkeypatch.setattr(
@@ -2996,6 +2994,84 @@ def test_matrix_output_is_written_atomically(tmp_path, monkeypatch):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["ds_atomic", "matrix.json"]
 
 
+@pytest.mark.parametrize("output_dir", ["reports", "dataset/reports"])
+def test_matrix_anchors_relative_paths_before_backend_resolution(
+    tmp_path, monkeypatch, output_dir
+):
+    from qiskit import QuantumCircuit
+
+    from qbalance.dataset import save_dataset
+
+    caller = tmp_path / "caller"
+    provider = tmp_path / "provider"
+    save_dataset(caller / "dataset", [QuantumCircuit(1, name="caller")])
+    save_dataset(provider / "dataset", [QuantumCircuit(1, name="provider")])
+    relative_output = Path(output_dir) / "matrix.json"
+    other_output = provider / relative_output
+    other_output.parent.mkdir()
+    other_output.write_text("provider results", encoding="utf-8")
+    monkeypatch.chdir(caller)
+
+    def resolve_backend(spec):
+        monkeypatch.chdir(provider)
+        return object()
+
+    monkeypatch.setattr(matrix_mod, "resolve_backend", resolve_backend)
+    monkeypatch.setattr(matrix_mod, "_evaluate_trial", lambda *a, **k: {"depth": 1})
+
+    result = matrix_mod.run_matrix(
+        Path("dataset"), ["b"], [StrategySpec()], relative_output
+    )
+
+    assert result == relative_output
+    assert other_output.read_text(encoding="utf-8") == "provider results"
+    payload = json.loads((caller / relative_output).read_text(encoding="utf-8"))
+    assert payload["metadata"]["dataset_dir"] == "dataset"
+    assert [row["circuit"] for row in payload["results"]] == ["caller"]
+
+
+@pytest.mark.parametrize("moved_by", ["backends", "strategies"])
+def test_matrix_anchors_qasm_include_lookup_before_consuming_iterables(
+    tmp_path, monkeypatch, moved_by
+):
+    caller = tmp_path / "caller"
+    alternate = tmp_path / "alternate"
+    dataset = tmp_path / "dataset"
+    for directory in (caller, alternate, dataset):
+        directory.mkdir()
+    (caller / "rotation.inc").write_text("gate rotate a { x a; }", encoding="utf-8")
+    (alternate / "rotation.inc").write_text("gate rotate a { }", encoding="utf-8")
+    (dataset / "trial.qasm").write_text(
+        'OPENQASM 2.0; include "qelib1.inc"; include "rotation.inc"; '
+        "qreg q[1]; rotate q[0];",
+        encoding="utf-8",
+    )
+    (dataset / "qbalance_dataset.json").write_text(
+        json.dumps(
+            {"records": [{"name": "trial", "artifact": "trial.qasm", "format": "qasm"}]}
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(caller)
+
+    def backends():
+        if moved_by == "backends":
+            monkeypatch.chdir(alternate)
+        yield "fake:generic:2"
+
+    def strategies():
+        if moved_by == "strategies":
+            monkeypatch.chdir(alternate)
+        yield StrategySpec(optimization_level=0)
+
+    output = matrix_mod.run_matrix(
+        dataset, backends(), strategies(), tmp_path / "run.json"
+    )
+
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["results"][0]["metrics"]["depth"] == 1
+
+
 @pytest.mark.parametrize("redirect_output", [False, True])
 def test_matrix_checks_source_generation_for_output_in_a_subdirectory(
     tmp_path, monkeypatch, redirect_output
@@ -3861,6 +3937,26 @@ def test_matrix_rejects_a_directory_as_output_before_running(tmp_path, monkeypat
         )
 
 
+def test_matrix_rejects_an_output_directory_symlink_loop(tmp_path, monkeypatch):
+    from qiskit import QuantumCircuit
+
+    from qbalance.dataset import save_dataset
+
+    dataset = save_dataset(tmp_path / "dataset", [QuantumCircuit(1, name="input")])
+    output = tmp_path / "output"
+    try:
+        output.symlink_to(output.name, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlinks are unavailable")
+
+    def unexpected_backend(spec):
+        pytest.fail("the invalid output should be rejected before backend resolution")
+
+    monkeypatch.setattr(matrix_mod, "resolve_backend", unexpected_backend)
+    with pytest.raises(OSError, match="output"):
+        matrix_mod.run_matrix(dataset.root, ["b"], [StrategySpec()], output / "m.json")
+
+
 def test_matrix_records_a_cutting_error_instead_of_crashing(tmp_path, monkeypatch):
     from qiskit import QuantumCircuit
 
@@ -3887,7 +3983,10 @@ def test_matrix_records_a_cutting_error_instead_of_crashing(tmp_path, monkeypatc
     assert row["metrics"] == {"cutting_error": "mid-circuit"}
 
 
-def test_matrix_records_which_cut_failed_to_compile(tmp_path, monkeypatch):
+@pytest.mark.parametrize("incomplete_metrics", [False, True])
+def test_matrix_records_which_cut_failed_to_compile(
+    tmp_path, monkeypatch, incomplete_metrics
+):
     """A cut whose subexperiments cannot compile keeps the cut's description.
 
     ``adjust`` records the same keys for the same failure, so a matrix row and
@@ -3913,10 +4012,12 @@ def test_matrix_records_which_cut_failed_to_compile(tmp_path, monkeypatch):
         matrix_mod, "prepare_cutting_experiment", lambda circuit, width: experiment
     )
 
-    def _fail(*a, **k):
+    def compile_cut(circuit, **kwargs):
+        if incomplete_metrics:
+            return [circuit], {"width": 1}
         raise RuntimeError("subcircuit is wider than the device")
 
-    monkeypatch.setattr(matrix_mod, "compile_ensemble", _fail)
+    monkeypatch.setattr(matrix_mod, "compile_ensemble", compile_cut)
 
     out = matrix_mod.run_matrix(
         tmp_path / "ds",
@@ -3928,7 +4029,9 @@ def test_matrix_records_which_cut_failed_to_compile(tmp_path, monkeypatch):
 
     row = json.loads(out.read_text(encoding="utf-8"))["results"][0]
     assert row["metrics"] == {
-        "compile_error": "subcircuit is wider than the device",
+        "compile_error": (
+            "'depth'" if incomplete_metrics else "subcircuit is wider than the device"
+        ),
         "cut_count": 1,
         "sampling_overhead": 9.0,
     }
