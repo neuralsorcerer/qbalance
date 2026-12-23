@@ -3655,16 +3655,19 @@ def test_suppression_respects_a_provider_scheduler_with_custom_duration_lookup(
 @pytest.mark.parametrize(
     "untimed_alias", [False, True], ids=["native", "untimed-alias"]
 )
+@pytest.mark.parametrize("bound_duration", [False, True], ids=["integer", "expression"])
 def test_suppression_pads_with_the_provider_targets_effective_table(
-    target_clock, mode, untimed_alias
+    target_clock, mode, untimed_alias, bound_duration
 ):
     class ProviderTarget(Target):
         def durations(self):
             return durations
 
     dt = 1e-9
+    ticks = Parameter("pulse_ticks")
+    pulse_duration = (ticks + 2).bind({ticks: 6}) if bound_duration else 8
     durations = InstructionDurations(
-        [("x", (0,), 8, "dt"), ("measure", (0,), 8, "dt")], dt=dt
+        [("x", (0,), pulse_duration, "dt"), ("measure", (0,), 8, "dt")], dt=dt
     )
     target = ProviderTarget(
         num_qubits=1,
@@ -3732,12 +3735,84 @@ def test_suppression_pads_with_the_provider_targets_effective_table(
         if isinstance(entry.operation, Delay)
     ] == expected_delays
     assert target.durations() is durations
-    assert durations.get("x", 0) == 8
+    assert durations.get("x", 0) is pulse_duration
     if untimed_alias:
         assert target["x"][(0,)] is None
         assert target["x_fast"][(0,)].duration == 4e-9
     else:
         assert target["x"][(0,)].duration == 4e-9
+    if mode != "twirl":
+        assert Operator(without_final_measurements(compiled)).data == pytest.approx(
+            Operator(without_final_measurements(circuit)).data, abs=1e-14
+        )
+
+
+@pytest.mark.parametrize("target_dt", [1e-9, None], ids=["target-dt", "table-dt"])
+@pytest.mark.parametrize("mode", ["timing", "preset", "twirl"])
+@pytest.mark.parametrize("registration", ["canonical", "optional", "required"])
+@pytest.mark.parametrize("unbound", [False, True], ids=["missing", "unbound"])
+def test_scheduling_selects_an_alternative_alias_in_the_provider_table(
+    target_dt, mode, registration, unbound
+):
+    class ProviderTarget(Target):
+        def durations(self):
+            return durations
+
+    preferred = "x" if registration == "canonical" else "x_fast"
+    duration_rows = [("x_slow", (0,), 8, "dt"), ("measure", (0,), 8, "dt")]
+    unresolved = Parameter("drive_duration")
+    if unbound:
+        duration_rows.append((preferred, (0,), unresolved, "dt"))
+    durations = InstructionDurations(duration_rows, dt=1e-9)
+    target = ProviderTarget(
+        num_qubits=1, dt=target_dt, pulse_alignment=4, acquire_alignment=8
+    )
+    if registration == "optional":
+        target.add_instruction(XGate(), {(0,): None})
+    target.add_instruction(
+        XGate(), {(0,): InstructionProperties(duration=4e-9)}, name=preferred
+    )
+    target.add_instruction(
+        XGate(), {(0,): InstructionProperties(duration=8e-9)}, name="x_slow"
+    )
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8e-9)})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    circuit = QuantumCircuit(1, 1, global_phase=0.37)
+    circuit.append(XGate(label="prepare"), [0])
+    circuit.measure(0, 0)
+
+    if mode == "timing":
+        compiled = build_timing_pass_manager(target).run(circuit)
+    else:
+        compiled, metrics = pipeline.compile_one(
+            circuit,
+            _AlapScheduledBackend(target),
+            StrategySpec(
+                optimization_level=0,
+                measurement_twirling=mode == "twirl",
+                seed_suppression=0,
+            ),
+        )
+        if mode == "twirl":
+            assert metrics["measurement_flip_map"] == {0: 1}
+            simulation = compiled.decompose(gates_to_decompose="x_slow")
+            counts = BasicSimulator().run(simulation, shots=8).result().get_counts()
+            assert apply_measurement_untwirl_counts(
+                counts, metrics["measurement_flip_map"]
+            ) == {"1": 8}
+
+    num_x = 2 if mode == "twirl" else 1
+    assert [entry.operation.name for entry in compiled.data] == ["x_slow"] * num_x + [
+        "measure"
+    ]
+    assert compiled.data[0].operation.label == "prepare"
+    assert compiled.op_start_times == list(range(0, (num_x + 1) * 8, 8))
+    assert compiled._unit == "dt"
+    assert compiled._duration == (num_x + 1) * 8
+    assert target[preferred][(0,)].duration == 4e-9
+    assert target.durations() is durations
+    if unbound:
+        assert durations.get(preferred, 0) is unresolved
     if mode != "twirl":
         assert Operator(without_final_measurements(compiled)).data == pytest.approx(
             Operator(without_final_measurements(circuit)).data, abs=1e-14

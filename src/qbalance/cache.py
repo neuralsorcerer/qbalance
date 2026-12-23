@@ -153,7 +153,7 @@ def _validate_flip_maps(metrics: dict[str, Any], circuits: Sequence[Any]) -> Non
             )
 
 
-def _decode_cache_metadata(payload: str) -> Any:
+def _decode_cache_metadata(payload: str | bytes) -> Any:
     return json.loads(
         payload,
         object_pairs_hook=lambda pairs: _unique_json_object(
@@ -170,7 +170,8 @@ def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]
 
     Returns:
         ``(circuits, meta)``, or ``None`` when the entry is incomplete or its
-        digest does not match. Digest hex digits may use either case.
+        digest does not match. Digest hex digits may use either case. JSON
+        metadata can include a UTF-8, UTF-16, or UTF-32 byte-order mark.
 
     Raises:
         OptionalDependencyError: If qiskit is unavailable.
@@ -189,7 +190,7 @@ def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]
     # consistent during its first update to the new format.
     try:
         payload = qpy_path.read_bytes()
-        stored = _decode_cache_metadata(meta.read_text(encoding="utf-8"))
+        stored = _decode_cache_metadata(meta.read_bytes())
     except FileNotFoundError:
         return None
 

@@ -32,6 +32,7 @@ from qbalance.transpile.suppression import (
 from qbalance.utils import (
     measured_output_clbits,
     measurement_mitigation_layout,
+    validate_flag,
     validate_integral,
 )
 
@@ -226,10 +227,12 @@ def run_ensemble(
         The merged counts plus each requested mitigation's estimate or error.
 
     Raises:
-        ValueError: If sampled instances have incompatible classical layouts.
+        ValueError: If ``mthree`` is not a boolean or sampled instances have
+            incompatible classical layouts.
         Exception: Whatever the unmitigated runs raise.  A mitigation failure
             is recorded in the result instead, so it keeps the counts.
     """
+    mthree = validate_flag("mthree", mthree)
     seed = validate_integral("seed", seed, non_negative=True)
     flip_maps = instance_flip_maps(metrics, len(instances))
     runs = [
@@ -287,8 +290,12 @@ def run_ensemble(
             )
         except Exception as e:
             result.mthree_error = error_message(e)
-    if len(zne_factors):
-        try:
+    try:
+        if zne_factors is None or isinstance(
+            zne_factors, (str, bytes, bytearray, Mapping)
+        ):
+            raise ValueError("zne_factors must be a sequence of noise scale factors")
+        if len(zne_factors):
             if result.parity_error is not None:
                 raise ValueError(
                     f"ZNE cannot extrapolate parity. {result.parity_error}"
@@ -348,6 +355,6 @@ def run_ensemble(
             result.zne_probs = zne_extrapolate_counts(
                 realized, counts_per_factor, **fit_kwargs
             )
-        except Exception as e:
-            result.zne_error = error_message(e)
+    except Exception as e:
+        result.zne_error = error_message(e)
     return result

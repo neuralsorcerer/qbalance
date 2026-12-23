@@ -46,8 +46,10 @@ _NATIVE_LABEL_GATES = (
 )
 _NATIVE_LIBRARY_NAMES = {
     "DiagonalGate": "diagonal",
+    "HamiltonianGate": "hamiltonian",
     "Initialize": "initialize",
     "PauliEvolutionGate": "PauliEvolution",
+    "PauliGate": "pauli",
     "PauliProductMeasurement": "pauli_product_measurement",
     "PauliProductRotationGate": "pauli_product_rotation",
     "PermutationGate": "permutation",
@@ -114,6 +116,7 @@ def library_instruction_types() -> dict[str, type[Any]]:
             "PauliEvolutionGate",
             "PiecewiseChebyshevGate",
             "QuadraticFormGate",
+            "QFTGate",
             "RVGate",
             "StatePreparation",
             "UCGate",
@@ -141,6 +144,8 @@ def needs_library_transport(operation: Any) -> bool:
         return needs_pauli_evolution_transport(operation)
     if kind is classes.get("LinearFunction"):
         return operation.original_circuit is not None
+    if kind is classes.get("QFTGate"):
+        return False  # Only legacy QPY records for embedded bases need a carrier.
     return kind in classes.values()
 
 
@@ -314,7 +319,7 @@ def encode_library_instruction(
     *,
     fingerprint: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
-    from qiskit.circuit import ControlledGate, Instruction, QuantumCircuit
+    from qiskit.circuit import ControlledGate, Gate, Instruction, QuantumCircuit
 
     kind = type(operation).__name__
     record: dict[str, Any] = {
@@ -440,6 +445,14 @@ def encode_library_instruction(
         # Stock QPY rebuilds this gate from its matrix and drops the original
         # circuit. Keep the circuit opaque inside an ordinary instruction.
         params = [operation.linear, (operation.original_circuit,)]
+    elif kind == "QFTGate":
+        definition = operation._definition
+        record["definition_supplied"] = definition is not None
+        if definition is None and not fingerprint:
+            definition = operation.copy().definition
+        carrier = Gate(_CARRIER_NAME, operation.num_qubits, [])
+        carrier.definition = definition
+        return carrier, record
     elif kind == "LinearAmplitudeFunctionGate":
         record["state_qubits"] = (
             operation.num_qubits - 1 - (len(operation.breakpoints) > 1)
@@ -495,7 +508,7 @@ def encode_library_instruction(
 def decode_library_instruction(
     carrier: Any, record: Any, generators: DriftGenerators
 ) -> Any:
-    from qiskit.circuit import ControlledGate, Instruction, QuantumCircuit
+    from qiskit.circuit import ControlledGate, Gate, Instruction, QuantumCircuit
 
     if (
         not isinstance(record, dict)
@@ -505,10 +518,10 @@ def decode_library_instruction(
         raise ValueError(_INVALID)
 
     kind = record.get("class")
-    constructor = (
-        library_instruction_types().get(kind) if isinstance(kind, str) else None
-    )
-    expected = ControlledGate if kind == "MCMTGate" else Instruction
+    if not isinstance(kind, str):
+        raise ValueError(_INVALID)
+    constructor = library_instruction_types().get(kind)
+    expected = {"MCMTGate": ControlledGate, "QFTGate": Gate}.get(kind, Instruction)
     if (
         constructor is None
         or type(carrier) is not expected
@@ -539,6 +552,13 @@ def decode_library_instruction(
         ):
             raise ValueError(_INVALID)
         operation = constructor(carrier.base_gate, controls, targets, ctrl_state=state)
+        if not supplied:
+            definition = None
+    elif kind == "QFTGate":
+        supplied = record.get("definition_supplied")
+        if carrier.params or type(supplied) is not bool or definition is None:
+            raise ValueError(_INVALID)
+        operation = constructor(carrier.num_qubits)
         if not supplied:
             definition = None
     elif kind == "LinearFunction":

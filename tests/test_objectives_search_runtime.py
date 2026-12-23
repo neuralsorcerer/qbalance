@@ -69,6 +69,31 @@ def test_bandit_proposes_the_original_candidate_from_a_valid_list():
     assert searcher.propose(candidates, np.random.default_rng(7)) is candidates[0]
 
 
+def test_bandit_proposes_from_a_numpy_candidate_pool():
+    candidates = np.asarray(
+        [StrategySpec(optimization_level=0), StrategySpec(optimization_level=3)],
+        dtype=object,
+    )
+    searcher = BanditSearcher()
+    searcher.observe(candidates[1], 1.0)
+    expected = searcher.propose(candidates.tolist(), np.random.default_rng(7))
+
+    assert searcher.propose(candidates, np.random.default_rng(7)) is expected
+
+
+def test_bandit_rejects_an_empty_numpy_candidate_pool_without_drawing():
+    searcher = BanditSearcher()
+    rng = np.random.default_rng(7)
+    before = rng.bit_generator.state
+
+    with pytest.raises(
+        ValueError, match="candidates must contain at least one strategy"
+    ):
+        searcher.propose(np.empty(0, dtype=object), rng)
+
+    assert rng.bit_generator.state == before
+
+
 @pytest.mark.parametrize("backends", [None, 3])
 def test_run_matrix_rejects_non_iterable_backend_specs(tmp_path, backends):
     with pytest.raises(ValueError, match="backend_specs must be a sequence"):
@@ -870,10 +895,23 @@ def test_bandit_preserves_a_weakly_observed_twirl_direction():
     )
 
 
-def test_bandit_preserves_unobserved_draw_with_balanced_columns():
-    centered = BanditSearcher(sigma2=1e-14)
-    measured = BanditSearcher(sigma2=1e-14)
-    for count, score in [(10**8, 1e30), (10**8 + 1, 0.0)]:
+@pytest.mark.parametrize(
+    ("alpha", "variance", "high_score"),
+    [
+        (1.0, 1e-14, 1e30),
+        (1.0, 1e-34, 1e308),
+        (1e60, 1e-58, 1e308),
+        # Exact rescaling can cancel the factor of three in only some weights.
+        (1.0, 1e-34, 3.0 * 2.0**1022),
+    ],
+    ids=["rounded-mean", "subnormal-rhs", "subnormal-weight", "mixed-denominators"],
+)
+def test_bandit_preserves_unobserved_draw_with_balanced_columns(
+    alpha, variance, high_score
+):
+    centered = BanditSearcher(alpha=alpha, sigma2=variance)
+    measured = BanditSearcher(alpha=alpha, sigma2=variance)
+    for count, score in [(10**8, high_score), (10**8 + 1, 0.0)]:
         spec = StrategySpec(
             optimization_level=0,
             routing_method="sabre",

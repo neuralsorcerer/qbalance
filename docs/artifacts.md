@@ -21,7 +21,7 @@ Each index record contains:
 
 When a QPY circuit is scheduled, its version 2 index record stores `schedule` with the instruction start times, circuit duration, time unit, and `qpy_sha256`. `CircuitDataset.load_circuits()` verifies the exact artifact bytes it deserializes against any recorded digest. Workload saves verify the copied bytes before publication and retain the digest in the copied index. Older indexes without either digest still load.
 
-Schedule validation checks delays and boxes with known durations for overlaps and overruns. It uses Qiskit's device-tick rounding for delay expressions and can leave stretch-dependent durations unresolved. Changing a box's duration invalidates the previous schedule.
+Schedule validation checks delays and boxes with known durations for overlaps and overruns. With zero or default classical-write latency, measurements into the same classical bit must start in circuit order. Validation uses Qiskit's device-tick rounding for delay expressions and can leave stretch-dependent durations unresolved. Changing a box duration, control-flow condition, or switch selector invalidates the previous schedule.
 
 The dataset loader supports index versions 1 and 2. An index without a version is read as version 1.
 
@@ -43,7 +43,7 @@ QPY export rejects circuit metadata whose keys collide when encoded as JSON. Thi
 
 When saving with the legacy Python QPY writer, QBalance preserves operand order in compound subtraction, division, and exponentiation. Those expressions can also be read and bound by plain Qiskit QPY readers.
 
-For Python QPY v14 and v15, QBalance writes symbolic substitutions and partial numeric bindings as ordinary expression records. It saves fully bound values as scalars. Python QPY readers can bind the remaining parameters using their original identities. If rewriting fails, QBalance keeps the original replay only when the current reader recovers the same expression and parameters. Otherwise it reports a serialization error.
+For Python QPY v14 and v15, QBalance writes symbolic substitutions and partial numeric bindings as ordinary expression records. It also rewrites legacy gradient records that still refer to parameters removed by differentiation. Fully bound values are saved as scalars. Python QPY readers can bind the remaining parameters using their original identities. If rewriting fails, QBalance keeps the original replay only when the current reader recovers the same expression and parameters. Otherwise it reports a serialization error.
 
 QBalance loads QPY v14 through v16 with the Python reader to preserve the real and imaginary components of complex constants in parameter expressions. For QPY v13, v17, and v18, QBalance repairs complex operands in recognized replay records before loading them with an affected Rust reader. If QBalance cannot inspect the entire file, it raises a repair error when an affected operand appears during the scan or in the native reader's result. Exports to native QPY v17 and v18 reject affected expressions to keep the resulting artifacts readable by plain Qiskit. The workload compilation cache bypasses circuits with those expressions. Plain complex instruction arguments use a separate representation.
 
@@ -75,6 +75,8 @@ QBalance preserves explicit empty instruction labels, including inside nested ci
 
 QBalance preserves exact integer and Boolean arguments of ordinary custom gates and instructions, along with standard NumPy numeric scalar types. It restores integers that native QPY would convert to floating point. For generic instructions, integers outside the signed 64-bit range appear as hexadecimal strings to plain Qiskit readers. QBalance loaders recover the exact integers, including inside tuples and annotations.
 
+List arguments on ordinary custom gates and instructions appear as tuples to plain Qiskit readers. QBalance loaders restore the original list and tuple nesting, including nested circuits and scalar arguments.
+
 QBalance stores the register widths of arithmetic adders and multipliers and the piecewise parameters of linear amplitude function gates. It also preserves Boolean gate flags, exact XOR masks, comparator thresholds and directions, weighted sums, and quadratic form coefficients. A `LinearFunction` constructed from a circuit retains both its captured matrix and its original circuit. QBalance restores the base gate, control state, target count, and label of multi-controlled multi-target gates. Rotation vector gates retain their Euler decomposition basis, and Mølmer–Sørensen gates retain scalar and matrix interaction angles. When reading stock QPY v17 on Qiskit 2.4, QBalance also restores Pauli product measurements and bindable Pauli product rotations.
 
 For QPY versions 14 through 16, QBalance stores sparse observable Pauli evolution operators as exact arrays with their synthesis settings. Use the QBalance loader to reconstruct those gates. For QPY v17, QBalance translates the sparse observable lengths recorded by the writer into the format the local Qiskit reader expects.
@@ -101,15 +103,17 @@ QBalance restores authored base-gate names and labels when a native controlled g
 
 Annotated controls with masks wider than 32 bits are stored as equivalent consecutive controls. QBalance loaders restore the original modifier list.
 
+Legacy QPY exports keep annotated `QFTGate` operations executable in plain Qiskit. QBalance restores the base gate's width and label, including from native QFT base records in historical Python QPY files.
+
 QBalance restores annotated integer powers as integers, including when native QPY stores the exponent as a float. Plain Qiskit readers load native powers as floats. Integer powers with magnitude at least `2**53` require the QBalance loader to restore the exact exponent and parameter bindings. Plain Qiskit readers see those powers as opaque instructions and cannot execute them.
 
 Plain Qiskit QPY readers see concrete non-tick delays as native duration expressions. Use the qbalance reader for unbound delays, or bind their parameters before exporting for use with plain Qiskit. Older artifacts whose writer discarded units need to be regenerated from the original circuits to recover those units.
 
-The Python QPY writer represents negative tick literals in delay and box duration expressions as subtraction. Plain Qiskit can read and evaluate the subtraction, and QBalance restores the original signed literals.
+The Python QPY writer represents negative tick literals as subtraction in delay and box duration expressions, store values, typed `if` and `while` conditions, and switch selectors. Plain Qiskit can read the subtraction, and QBalance restores the original signed literals.
 
 When exporting with the Rust QPY writer, QBalance saves large integer box durations as native duration expressions up to the signed 64-bit tick limit. The QBalance loader restores the original integer tick value and `dt` unit.
 
-QBalance exports positive fractional box durations in device ticks as native duration expressions. Plain Qiskit readers retain the timing as an expression, and QBalance restores the original float and `dt` unit. Stock QPY v17 and v18 writers stored bare fractional tick durations as integers. Recovering the fractions from those files requires the source circuits.
+QBalance exports positive fractional box durations in device ticks as native duration expressions. Plain Qiskit readers retain the timing as an expression. QBalance restores the `dt` unit and the original floating-point value, including the dtype for NumPy `float16`, `float32`, and `float64` scalars. Stock QPY v17 and v18 writers stored bare fractional tick durations as integers. Recovering the fractions from those files requires the source circuits.
 
 ## Balanced workload output
 

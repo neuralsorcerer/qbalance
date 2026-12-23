@@ -251,6 +251,50 @@ def test_zne_distinguishes_zero_from_positive_duration_literals(length):
         assert zne.fold_global(circuit, 3).count_ops() == {"delay": 3, "measure": 1}
 
 
+def test_ensemble_rejects_text_mthree_flag_before_running():
+    from qiskit import QuantumCircuit
+
+    from qbalance.execution.ensemble import run_ensemble
+
+    class NoSubmissionBackend:
+        def run(self, *args, **kwargs):
+            pytest.fail("an invalid mitigation flag reached the backend")
+
+    circuit = QuantumCircuit(1, 1)
+    circuit.measure(0, 0)
+
+    with pytest.raises(ValueError, match="mthree must be a boolean"):
+        run_ensemble(
+            NoSubmissionBackend(), [circuit], {}, shots=8, seed=0, mthree="false"
+        )
+
+
+@pytest.mark.parametrize("factors", ["13", b"13", {1: 0, 3: 0}, None])
+def test_ensemble_preserves_raw_counts_for_invalid_zne_factor_collections(factors):
+    from qiskit import QuantumCircuit
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    from qbalance.execution.ensemble import run_ensemble
+
+    class RawOnlySimulator(BasicSimulator):
+        def run(self, circuit, **options):
+            assert dict(circuit.count_ops()) == {"x": 1, "measure": 1}
+            return super().run(circuit, **options)
+
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+
+    result = run_ensemble(
+        RawOnlySimulator(), [circuit], {}, shots=8, seed=0, zne_factors=factors
+    )
+
+    assert result.counts == {"1": 8}
+    assert result.zne_error == "zne_factors must be a sequence of noise scale factors"
+    assert result.zne_realized_factors is None
+    assert result.zne_probs is None
+
+
 def test_preparation_only_ensemble_preserves_raw_counts_without_zne():
     pytest.importorskip("qiskit_aer")
     from qiskit import QuantumCircuit
@@ -473,7 +517,8 @@ def test_fold_global_still_rejects_post_measurement_computation():
 
 
 @pytest.mark.parametrize(
-    "control", ["if", "bit-not-if", "bit-and-if", "ordered-if", "while", "switch"]
+    "control",
+    ["if", "bit-not-if", "bit-and-if", "ordered-if", "shift-if", "while", "switch"],
 )
 @pytest.mark.parametrize("renamed", [False, True], ids=["native-name", "renamed"])
 def test_inactive_control_flow_leaves_measurement_terminal(control, renamed):
@@ -504,6 +549,9 @@ def test_inactive_control_flow_leaves_measurement_terminal(control, renamed):
             "bit-not-if": expr.bit_not(True),
             "bit-and-if": expr.bit_and(circuit.clbits[0], False),
             "ordered-if": expr.less(2, 1),
+            "shift-if": expr.not_equal(
+                expr.shift_right(expr.cast(circuit.cregs[0], types.Uint(3)), 2), 0
+            ),
         }.get(control, expr.lift(False))
         with branch(condition):
             circuit.x(0)
@@ -653,6 +701,139 @@ def test_unsigned_comparison_can_fix_a_register_bit_on_one_readout_path(
     assert (
         zne.parity_expectation_value(result.counts, clbits=result.parity_clbits)
         == parity
+    )
+
+
+@pytest.mark.parametrize(
+    ("operator", "left", "right", "expected"),
+    [
+        ("bit_and", 6, 3, 2),
+        ("bit_or", 4, 1, 5),
+        ("bit_xor", 6, 3, 5),
+        ("bit_and", None, 0, 0),
+        ("bit_or", None, 7, 7),
+    ],
+    ids=["and", "or", "xor", "register-and-zero", "register-or-all-ones"],
+)
+def test_known_unsigned_bitwise_condition_leaves_terminal_measurement(
+    operator, left, right, expected
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    from qbalance.execution import run_counts
+    from qbalance.metrics import extract_circuit_metrics
+    from qbalance.utils import measurement_mitigation_layout
+
+    circuit = QuantumCircuit(1, 3)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    operand = circuit.cregs[0] if left is None else left
+    condition = expr.not_equal(getattr(expr, operator)(operand, right), expected)
+    with circuit.if_test(condition):
+        circuit.reset(0)
+
+    backend = aer.AerSimulator(max_parallel_threads=1)
+    assert run_counts(backend, circuit, shots=8, seed_simulator=0) == {"001": 8}
+    metrics = extract_circuit_metrics(circuit)
+    assert metrics["depth"] == metrics["size"] == 2
+    assert measurement_mitigation_layout(circuit) == ([0], [0])
+    folded = zne.fold_global_for_backend(circuit, backend, 3)
+    assert dict(folded.count_ops()) == {"x": 3, "measure": 1}
+    assert run_counts(backend, folded, shots=8, seed_simulator=0) == {"001": 8}
+
+
+def test_shifted_register_switch_resolves_conditional_readout():
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    from qbalance.execution.ensemble import run_ensemble
+
+    circuit = QuantumCircuit(3)
+    selector = ClassicalRegister(2, "selector")
+    output = ClassicalRegister(1, "output")
+    circuit.add_register(selector, output)
+    circuit.h(0)
+    circuit.h(1)
+    circuit.x(2)
+    circuit.measure([0, 1], selector)
+    with circuit.switch(expr.shift_right(selector, 1)) as case:
+        with case(0):
+            circuit.store(output[0], selector[1])
+        with case(1):
+            circuit.measure(2, output[0])
+
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1), [circuit], {}, shots=256, seed=4
+    )
+    assert set(result.counts) == {"0 00", "0 01", "1 10", "1 11"}
+    assert result.parity_error is None
+    # The selected high bit and the conditional readout match in every shot.
+    expected = (
+        sum((-1) ** int(key[-1]) * count for key, count in result.counts.items()) / 256
+    )
+    assert (
+        zne.parity_expectation_value(result.counts, clbits=result.parity_clbits)
+        == expected
+    )
+
+
+@pytest.mark.parametrize("control", ["if", "switch"])
+@pytest.mark.parametrize(
+    ("operator", "mask", "matching", "outcomes"),
+    [
+        ("bit_and", 2, 0, {"0 00", "0 01", "1 10", "1 11"}),
+        ("bit_or", 1, 1, {"0 00", "0 01", "1 10", "1 11"}),
+        ("bit_xor", 1, 1, {"0 00", "1 01", "1 10", "1 11"}),
+    ],
+    ids=["and", "or", "xor"],
+)
+def test_register_mask_refines_the_conditional_readout(
+    control, operator, mask, matching, outcomes
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    from qbalance.execution.ensemble import run_ensemble
+
+    circuit = QuantumCircuit(3)
+    selector = ClassicalRegister(2, "selector")
+    output = ClassicalRegister(1, "output")
+    circuit.add_register(selector, output)
+    circuit.h(0)
+    circuit.h(1)
+    circuit.x(2)
+    circuit.measure([0, 1], selector)
+    combine = getattr(expr, operator)
+    if control == "if":
+        with circuit.if_test(
+            expr.equal(combine(selector, mask), matching)
+        ) as otherwise:
+            circuit.store(output[0], selector[1])
+        with otherwise:
+            circuit.measure(2, output[0])
+    else:
+        with circuit.switch(combine(mask, selector)) as case:
+            with case(matching):
+                circuit.store(output[0], selector[1])
+            with case(case.DEFAULT):
+                circuit.measure(2, output[0])
+
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1), [circuit], {}, shots=256, seed=4
+    )
+    assert set(result.counts) == outcomes
+    assert result.parity_error is None
+    expected = (
+        sum((-1) ** key.count("1") * count for key, count in result.counts.items())
+        / 256
+    )
+    assert (
+        zne.parity_expectation_value(result.counts, clbits=result.parity_clbits)
+        == expected
     )
 
 

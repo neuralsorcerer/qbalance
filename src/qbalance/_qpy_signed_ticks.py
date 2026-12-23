@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import copy
 from typing import Any
 
 _MIN_TICKS = -(1 << 63)
@@ -96,3 +97,51 @@ def decode_signed_ticks(expression: Any, positions: Any) -> Any:
     if pending:
         raise ValueError(_INVALID)
     return restored
+
+
+def _classical_expression(operation: Any) -> Any:
+    from qiskit.circuit import IfElseOp, Store, SwitchCaseOp, WhileLoopOp
+
+    if type(operation) is Store:
+        return operation.rvalue
+    if type(operation) is SwitchCaseOp:
+        return operation.target
+    if type(operation) in (IfElseOp, WhileLoopOp):
+        return operation.condition
+    return None
+
+
+def _with_classical_expression(operation: Any, expression: Any) -> Any:
+    from qiskit.circuit import Store, SwitchCaseOp
+
+    restored = copy(operation)
+    if type(restored) is Store:
+        restored.params = [operation.lvalue, expression]
+    elif type(restored) is SwitchCaseOp:
+        restored.target = expression
+    else:
+        restored.condition = expression
+    return restored
+
+
+def encode_classical_signed_ticks(operation: Any) -> tuple[Any, dict[str, int]]:
+    from qiskit.circuit.classical import expr
+
+    expression = _classical_expression(operation)
+    if not isinstance(expression, expr.Expr):
+        return operation, {}
+    carrier, positions = encode_signed_ticks(expression)
+    if not positions:
+        return operation, positions
+    return _with_classical_expression(operation, carrier), positions
+
+
+def decode_classical_signed_ticks(operation: Any, positions: Any) -> Any:
+    from qiskit.circuit.classical import expr
+
+    expression = _classical_expression(operation)
+    if not isinstance(expression, expr.Expr):
+        raise ValueError(_INVALID)
+    return _with_classical_expression(
+        operation, decode_signed_ticks(expression, positions)
+    )

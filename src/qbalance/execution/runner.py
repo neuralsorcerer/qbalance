@@ -11,6 +11,7 @@ import re
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import reduce
+from graphlib import CycleError, TopologicalSorter
 from numbers import Integral
 from operator import and_, or_, xor
 from typing import Any, Dict, Optional, Self
@@ -394,7 +395,7 @@ def _aer_classical_requirements(
             # Keep the jump and drop any dead instructions that follow it.
             rewrite = True
             break
-        lowered = _lower_aer_out_of_range_condition(operation)
+        lowered = _lower_aer_constant_control_flow(operation)
         rewrite = rewrite or lowered is not operation
         operation = lowered
         if _is_inactive_control_flow(operation):
@@ -500,15 +501,16 @@ def _aer_register_copy_stores(
             current = next_bit
 
 
-def _aer_uint_store_source(
-    value: Any, output_width: int
-) -> list[tuple[Clbit | None, bool]] | None:
-    """Resolve register stores with a constant or single-bit source per bit."""
+def _aer_uint_store_writes(
+    value: Any, register: Any
+) -> Iterable[tuple[Clbit, Any]] | None:
+    """Resolve an unsigned register store into equivalent per-bit writes."""
     from qiskit.circuit import ClassicalRegister
     from qiskit.circuit.classical import expr, types
 
     if _has_aer_literal_shift(value):
-        return _aer_projected_store_source(value, output_width)
+        return _aer_projected_register_stores(value, register)
+    output_width = len(register)
     transformations = []
     widest = output_width
     source = value
@@ -540,7 +542,7 @@ def _aer_uint_store_source(
             )
         )
     ):
-        return _aer_projected_store_source(value, output_width)
+        return _aer_projected_register_stores(value, register)
     if not (
         widest > _AER_UINT_REGISTER_READ_BITS
         and isinstance(source, expr.Var)
@@ -559,7 +561,9 @@ def _aer_uint_store_source(
             # Only bits that can survive to the destination need storage.
             del bits[width:]
             bits.extend([(None, False)] * (width - len(bits)))
-    return bits
+    if len(bits) != output_width:
+        return None
+    return _aer_register_copy_stores(register, bits)
 
 
 def _aer_wide_register_store(operation: Any) -> Iterable[tuple[Clbit, Any]] | None:
@@ -589,35 +593,48 @@ def _aer_wide_register_store(operation: Any) -> Iterable[tuple[Clbit, Any]] | No
             (bit, digit == "1") for bit, digit in zip(register, digits, strict=True)
         )
 
-    source = _aer_uint_store_source(value, len(register))
-    if source is None or len(source) != len(register):
-        return None
-    return _aer_register_copy_stores(register, source)
+    return _aer_uint_store_writes(value, register)
 
 
-def _lower_aer_out_of_range_condition(operation: Any) -> Any:
-    """Prevent Aer from masking impossible legacy register comparisons."""
-    condition = getattr(operation, "condition", None)
-    if not isinstance(condition, tuple):
+def _lower_aer_constant_control_flow(operation: Any) -> Any:
+    """Resolve branches proved independent of runtime reads before Aer preflight."""
+    if not isinstance(operation, ControlFlowOp):
         return operation
 
-    from qiskit.circuit import ClassicalRegister, IfElseOp, WhileLoopOp
+    from qiskit.circuit import ClassicalRegister, IfElseOp, SwitchCaseOp, WhileLoopOp
     from qiskit.circuit.classical import expr
 
+    if isinstance(operation, SwitchCaseOp):
+        blocks, known = _readout_blocks(operation, resolve_constants=True)
+        if known is not None and blocks:
+            return IfElseOp(expr.lift(True), blocks[0], label=operation.label)
+        return operation
     if not isinstance(operation, (IfElseOp, WhileLoopOp)):
         return operation
-    register, expected = condition
-    if (
-        isinstance(register, ClassicalRegister)
-        and isinstance(expected, Integral)
-        and (expected < 0 or int(expected).bit_length() > len(register))
+    condition = operation.condition
+    if isinstance(condition, tuple):
+        register, expected = condition
+        if not (
+            isinstance(register, ClassicalRegister)
+            and isinstance(expected, Integral)
+            and (expected < 0 or int(expected).bit_length() > len(register))
+        ):
+            return operation
+        # Legacy comparisons can match the low bits of an impossible value.
+        literal = False
+    elif isinstance(condition, expr.Expr) and not isinstance(
+        condition, (expr.Value, expr.Var)
     ):
-        # A classical register is unsigned. Its value cannot equal this
-        # literal, even if the low bits match Aer's masked operand.
-        if isinstance(operation, IfElseOp):
-            return IfElseOp(expr.lift(False), *operation.blocks, label=operation.label)
-        return WhileLoopOp(expr.lift(False), operation.blocks[0], label=operation.label)
-    return operation
+        _, known = _readout_blocks(operation, resolve_constants=True)
+        if known is None:
+            return operation
+        literal = known
+    else:
+        return operation
+    predicate = expr.lift(literal)
+    if isinstance(operation, IfElseOp):
+        return IfElseOp(predicate, *operation.blocks, label=operation.label)
+    return WhileLoopOp(predicate, operation.blocks[0], label=operation.label)
 
 
 def _reduce_aer_comparison_tree(
@@ -764,23 +781,41 @@ def _aer_store_bit_source(bit: Any) -> tuple[Clbit | None, bool] | None:
     return source if zero != one else None, zero
 
 
-def _aer_projected_store_source(
-    value: Any, width: int
-) -> list[tuple[Clbit | None, bool]] | None:
-    """Resolve projected bits into an injective source map for safe stores."""
-    projected = _aer_uint_comparison_bits(value, width)
-    if projected is None:
+def _aer_projected_register_stores(
+    value: Any, register: Any
+) -> Iterable[tuple[Clbit, Any]] | None:
+    """Schedule projected Boolean writes against the original register values."""
+    from qiskit.circuit.classical import expr
+
+    projected = _aer_uint_comparison_bits(value, len(register))
+    if projected is None or len(projected) != len(register):
         return None
     sources: list[tuple[Clbit | None, bool]] = []
     used: set[Clbit] = set()
     for bit in projected:
         source = _aer_store_bit_source(bit)
         if source is None or source[0] in used:
-            return None
+            break
         if source[0] is not None:
             used.add(source[0])
         sources.append(source)
-    return sources
+    else:
+        return _aer_register_copy_stores(register, sources)
+
+    # A write that reads another destination must run before that bit is
+    # overwritten. Reading the destination itself is safe within the store.
+    writes: dict[Clbit, Any] = dict(zip(register, projected, strict=True))
+    predecessors: dict[Clbit, set[Clbit]] = {bit: set() for bit in writes}
+    for destination, expression in writes.items():
+        for variable in expr.iter_vars(expression):
+            read = variable.var
+            if read in predecessors and read != destination:
+                predecessors[read].add(destination)
+    try:
+        order = tuple(TopologicalSorter(predecessors).static_order())
+    except CycleError:
+        return None
+    return ((bit, writes[bit]) for bit in order)
 
 
 def _aer_uint_significant_width(operand: Any) -> int | None:
@@ -1317,7 +1352,7 @@ def _copy_aer_classical_circuit(
     for operation, qubits, clbits in executable_instruction_parts(
         circuit.data, include_loop_jump=True
     ):
-        operation = _lower_aer_out_of_range_condition(operation)
+        operation = _lower_aer_constant_control_flow(operation)
         if _is_inactive_control_flow(operation):
             continue
         if nested and _aer_needs_initialize_expansion(operation):

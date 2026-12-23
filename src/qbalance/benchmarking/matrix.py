@@ -84,7 +84,8 @@ def run_matrix(
         profile (default: False): Whether pass-level transpiler profiling is enabled.
 
     Returns:
-        ``out_json``.
+        The path to the published matrix. A relative ``out_json`` is returned
+        if it still identifies that file, otherwise the absolute publication path.
 
     Raises:
         ValueError: If ``shots`` is not a positive integer, ``seed`` not a
@@ -229,7 +230,12 @@ def run_matrix(
                 dataset_path, DATASET_INDEX, source_identity, "Dataset"
             )
         atomic_write_bytes(destination, output)
-    return out_json
+    if out_json.is_absolute():
+        return out_json
+    with suppress(OSError):
+        if out_json.samefile(destination):
+            return out_json
+    return destination
 
 
 def _resolve_output_parent(path: Path) -> Path:

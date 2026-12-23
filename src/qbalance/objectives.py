@@ -13,7 +13,7 @@ from fractions import Fraction
 from numbers import Integral
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Collection, Iterator, Mapping, Tuple
+from typing import Any, Collection, Iterable, Iterator, Mapping, Tuple
 
 import numpy as np
 
@@ -45,6 +45,16 @@ def _rounded_score(total: Fraction) -> float:
         return float(total)
     except OverflowError:
         return math.inf if total > 0 else -math.inf
+
+
+def _custom_term_totals(terms: Iterable[tuple[str, float]]) -> dict[str, Fraction]:
+    """Combine named contributions before rounding or comparing their totals."""
+    totals: dict[str, Fraction] = {}
+    for key, term in terms:
+        value = _objective_metric_value(term)
+        if value is not None:
+            totals[key] = totals.get(key, Fraction()) + Fraction(value)
+    return totals
 
 
 @dataclass(frozen=True)
@@ -120,7 +130,13 @@ class Objective:
         """Return the aggregate score and float terms for reporting."""
         if type(self)._terms is not Objective._terms:
             measured = list(self._terms(metrics))
-            return _sum_finite_terms([term for _, term in measured]), dict(measured)
+            score = _sum_finite_terms([term for _, term in measured])
+            reported = {
+                key: rounded
+                for key, total in _custom_term_totals(measured).items()
+                if math.isfinite(rounded := _rounded_score(total))
+            }
+            return score, reported
 
         total = Fraction()
         terms: dict[str, float] = {}

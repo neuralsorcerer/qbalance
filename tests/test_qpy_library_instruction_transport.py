@@ -21,6 +21,7 @@ from qiskit.circuit import (
     Clbit,
     ContinueLoopOp,
     ControlledGate,
+    ControlModifier,
     Delay,
     Duration,
     ForLoopOp,
@@ -53,13 +54,14 @@ from qiskit.synthesis.evolution import (
     QDrift,
     SuzukiTrotter,
 )
-from qiskit.transpiler import PassManager
+from qiskit.transpiler import PassManager, Target
 from qiskit.transpiler.passes import TimeUnitConversion
 
 from qbalance import load_qpy_circuits, save_dataset
 from qbalance._qpy import _uses_rust_qpy, dump_qpy, load_qpy
 from qbalance._qpy_cache_safety import cache_safe_circuit
 from qbalance._qpy_open_controls import native_qpy_readable_payload
+from qbalance._qpy_wide_switch import _target_from_selector
 from qbalance.cache import (
     fingerprint_circuit,
     get_entry,
@@ -149,6 +151,50 @@ def test_qpy_preserves_uniformly_controlled_pauli_rotation():
     assert type(result) is UCPauliRotGate
     assert result.rot_axes == "Y"
     assert result.params == [0.25, 0.5]
+    assert Operator(restored).equiv(Operator(source))
+
+
+@pytest.mark.parametrize("modifier", [InverseModifier(), ControlModifier(1, 0)])
+def test_qpy_preserves_annotated_qft_width(modifier):
+    gate = library.QFTGate(2)
+    gate.label = "transform"
+    source = _circuit(AnnotatedOperation(gate, modifier))
+    baseline = fingerprint_circuit(source)
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    (plain,) = qpy.load(BytesIO(stream.getvalue()))
+    (restored,) = load_qpy(qpy, BytesIO(stream.getvalue()))
+
+    operation = restored.data[0].operation
+    assert type(operation.base_op) is library.QFTGate
+    assert operation.base_op.num_qubits == 2
+    assert operation.base_op.label == "transform"
+    assert operation.modifiers == [modifier]
+    assert operation.base_op._definition is None
+    assert fingerprint_circuit(restored) == baseline
+    expected = Operator(source)
+    assert Operator(plain).equiv(expected)
+    assert Operator(restored).equiv(expected)
+
+
+def test_qpy_reads_stock_legacy_annotated_qft_base():
+    source = QuantumCircuit(3, name="historical")
+    source.append(library.QFTGate(3), [0, 1, 2])
+    base = library.QFTGate(2)
+    base.label = "embedded transform"
+    source.append(AnnotatedOperation(base, InverseModifier()), [0, 1])
+    stream = BytesIO()
+    qpy.dump(source, stream, version=14)
+    stream.seek(0)
+    (restored,) = load_qpy(qpy, stream)
+
+    direct, annotated = (entry.operation for entry in restored.data)
+    assert type(direct) is library.QFTGate
+    assert direct.num_qubits == 3
+    assert type(annotated.base_op) is library.QFTGate
+    assert annotated.base_op.num_qubits == 2
+    assert annotated.base_op.label == "embedded transform"
+    assert annotated.modifiers == [InverseModifier()]
     assert Operator(restored).equiv(Operator(source))
 
 
@@ -819,6 +865,87 @@ def test_qpy_preserves_qdrift_streams_across_top_level_circuits(mode):
     assert Operator(actual_second.definition).equiv(expected[1])
 
 
+def test_qpy_preserves_signed_ticks_in_classical_expressions():
+    source = QuantumCircuit(1, name="classical_ticks")
+    offset = source.add_var("offset", Duration.dt(-2))
+    with source.if_test(expr.less(offset, Duration.dt(-1))):
+        with source.while_loop(expr.greater(offset, Duration.dt(-3))):
+            source.x(0)
+            source.store(offset, expr.add(offset, Duration.dt(-2)))
+
+    def expressions(circuit):
+        initial, branch = (entry.operation for entry in circuit.data)
+        loop = branch.blocks[0].data[0].operation
+        store = loop.blocks[0].data[-1].operation
+        assert tuple(loop.blocks[0].iter_captures()) == (offset,)
+        assert initial.lvalue == store.lvalue == offset
+        return initial.rvalue, branch.condition, loop.condition, store.rvalue
+
+    expected = expressions(source)
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    (plain,) = qpy.load(BytesIO(stream.getvalue()))
+    (restored,) = load_qpy(qpy, BytesIO(stream.getvalue()))
+    assert expressions(source) == expressions(restored) == expected
+    assert qasm3.dumps(restored) == qasm3.dumps(source)
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    if _uses_rust_qpy(qpy):
+        assert expressions(plain) == expected
+    else:
+        zero = Duration.dt(0)
+        one = expr.sub(zero, Duration.dt(1))
+        two = expr.sub(zero, Duration.dt(2))
+        three = expr.sub(zero, Duration.dt(3))
+        assert expressions(plain) == (
+            two,
+            expr.less(offset, one),
+            expr.greater(offset, three),
+            expr.add(offset, two),
+        )
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_qpy_preserves_signed_ticks_in_switch_selectors(wide):
+    source = QuantumCircuit(1, name="timed_switch")
+    offset = source.add_var("offset", Duration.dt(0))
+    value = 1 << 63 if wide else 1
+
+    def selector(limit):
+        comparison = expr.less(offset, limit)
+        if not wide:
+            return comparison
+        width = types.Uint(64)
+        return expr.mul(expr.cast(comparison, width), expr.Value(value, width))
+
+    target = selector(Duration.dt(-1))
+    with source.switch(target, label="timing") as case:
+        with case(value):
+            source.store(offset, Duration.dt(2))
+            source.x(0)
+        with case(case.DEFAULT):
+            source.z(0)
+
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    (plain,) = qpy.load(BytesIO(stream.getvalue()))
+    (restored,) = load_qpy(qpy, BytesIO(stream.getvalue()))
+
+    switch = restored.data[-1].operation
+    assert switch.target == target
+    assert switch.label == "timing"
+    assert list(switch.cases()) == [value, CASE_DEFAULT]
+    assert tuple(switch.blocks[0].iter_captured_vars()) == (offset,)
+    assert qasm3.dumps(restored) == qasm3.dumps(source)
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+
+    wire = plain.data[-1].operation
+    wire_selector = _target_from_selector(wire.target) if wide else wire.target
+    if _uses_rust_qpy(qpy):
+        assert wire_selector == target
+    else:
+        assert wire_selector == selector(expr.sub(Duration.dt(0), Duration.dt(1)))
+
+
 @pytest.mark.parametrize("negative", [-2, -(1 << 63)])
 def test_qpy_preserves_signed_tick_literals_in_delay_expressions(negative):
     duration = expr.add(
@@ -927,8 +1054,9 @@ def test_qpy_preserves_large_integer_box_duration(nested):
         assert (box(plain).duration, box(plain).unit) == (ticks, "dt")
 
 
-def test_qpy_preserves_fractional_box_ticks():
-    ticks = 29.5
+@pytest.mark.parametrize("dtype", [float, np.float16, np.float32, np.float64])
+def test_qpy_preserves_fractional_box_ticks(dtype):
+    ticks = dtype(29.5)
     body = QuantumCircuit(1, name="box_body")
     body.x(0)
 
@@ -943,7 +1071,7 @@ def test_qpy_preserves_fractional_box_ticks():
     (plain,) = qpy.load(BytesIO(stream.getvalue()))
     (restored,) = load_qpy(qpy, BytesIO(stream.getvalue()))
     operation = restored.data[0].operation
-    assert type(operation.duration) is float
+    assert type(operation.duration) is dtype
     assert (operation.duration, operation.unit, operation.label) == (
         ticks,
         "dt",
@@ -953,10 +1081,12 @@ def test_qpy_preserves_fractional_box_ticks():
     assert qasm3.dumps(restored) == qasm3.dumps(source)
     assert fingerprint_circuit(restored) == fingerprint_circuit(source)
     assert fingerprint_circuit(source) != fingerprint_circuit(program(int(ticks)))
+    if dtype is not float:
+        assert fingerprint_circuit(source) != fingerprint_circuit(program(float(ticks)))
 
     carrier = plain.data[0].operation
     assert (carrier.duration, carrier.unit) == (
-        expr.mul(Duration.dt(1), ticks),
+        expr.mul(Duration.dt(1), float(ticks)),
         "expr",
     )
 
@@ -1702,6 +1832,44 @@ def test_qpy_preserves_generic_controlled_gate_labels(state):
     expected = Operator(source.assign_parameters({angle: 0.4}))
     for circuit in (plain, restored):
         assert Operator(circuit.assign_parameters({angle: 0.4})).equiv(expected)
+
+
+@pytest.mark.parametrize(
+    ("constructor", "args"),
+    [
+        (library.HamiltonianGate, (np.diag([1.0, -1.0]), 0.2)),
+        (library.PauliGate, ("YZ",)),
+    ],
+)
+def test_qpy_preserves_native_library_names_used_by_targets(constructor, args):
+    canonical = constructor(*args)
+    canonical.label = "calibrated gate"
+    gate = canonical.copy()
+    gate.name = f"calibrated_{canonical.name}"
+    source = _circuit(gate)
+    target = Target(num_qubits=gate.num_qubits)
+    target.add_instruction(
+        canonical, {tuple(range(gate.num_qubits)): None}, name=gate.name
+    )
+
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    (plain,) = qpy.load(BytesIO(stream.getvalue()))
+    (restored,) = load_qpy(qpy, BytesIO(stream.getvalue()))
+    restored_gate = restored.data[0].operation
+    assert type(restored_gate) is constructor
+    assert restored_gate.name == gate.name
+    assert restored_gate.label == gate.label
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(source) != fingerprint_circuit(_circuit(canonical))
+
+    for circuit in (source, restored):
+        compiled = transpile(circuit, target=target, optimization_level=0)
+        assert compiled.count_ops() == {gate.name: 1}
+    assert type(plain.data[0].operation) is constructor
+    assert plain.data[0].operation.name == canonical.name
+    assert Operator(plain).equiv(Operator(source))
+    assert Operator(restored).equiv(Operator(source))
 
 
 def test_qpy_preserves_native_names_in_nested_definitions():

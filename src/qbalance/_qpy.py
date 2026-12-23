@@ -58,6 +58,7 @@ from qbalance._qpy_open_controls import (
     native_control_template,
     native_gate_label_key,
     native_qpy_readable_payload,
+    python_qft_base_header,
     python_variable_control_header,
     restore_native_gate,
 )
@@ -65,7 +66,12 @@ from qbalance._qpy_scalar_arguments import (
     decode_scalar_argument,
     encode_scalar_argument,
 )
-from qbalance._qpy_signed_ticks import decode_signed_ticks, encode_signed_ticks
+from qbalance._qpy_signed_ticks import (
+    decode_classical_signed_ticks,
+    decode_signed_ticks,
+    encode_classical_signed_ticks,
+    encode_signed_ticks,
+)
 from qbalance._qpy_sparse_observable import (
     DriftGenerators,
     pauli_evolution_for_native_qpy,
@@ -129,9 +135,9 @@ def _has_unsafe_complex_replay(value: Any, visiting: set[int] | None = None) -> 
         ParameterExpression,
     )
 
-    if isinstance(value, tuple):
-        return any(_has_unsafe_complex_replay(item, visiting) for item in value)
-    if isinstance(value, (QuantumCircuit, AnnotatedOperation, Instruction)):
+    if isinstance(
+        value, (tuple, list, QuantumCircuit, AnnotatedOperation, Instruction)
+    ):
         return _has_unsafe_complex_graph(value, set() if visiting is None else visiting)
     if not isinstance(value, ParameterExpression) or isinstance(value, Parameter):
         return False
@@ -161,6 +167,8 @@ def _has_unsafe_complex_graph(value: Any, visiting: set[int]) -> bool:
     visiting.add(identity)
     try:
         contains_replay = partial(_has_unsafe_complex_replay, visiting=visiting)
+        if isinstance(value, (tuple, list)):
+            return any(contains_replay(item) for item in value)
         if isinstance(value, QuantumCircuit):
             return contains_replay(value.global_phase) or any(
                 contains_replay(entry.operation) for entry in value.data
@@ -338,20 +346,28 @@ def _rewrite_literal_argument(
     path: str,
     rewrite_circuit: Callable[[str, Any], Any],
     rewrite_scalar: Callable[[str, Any], Any] | None = None,
+    *,
+    rewrite_sequence: Callable[[str, Any], Any] | None = None,
 ) -> Any:
     from qiskit import QuantumCircuit
 
     if isinstance(value, QuantumCircuit):
         return rewrite_circuit(path, value)
-    if isinstance(value, tuple):
+    if isinstance(value, tuple) or type(value) is list:
         rewritten = tuple(
             _rewrite_literal_argument(
-                item, f"{path}.{index}", rewrite_circuit, rewrite_scalar
+                item,
+                f"{path}.{index}",
+                rewrite_circuit,
+                rewrite_scalar,
+                rewrite_sequence=rewrite_sequence,
             )
             for index, item in enumerate(value)
         )
         if any(a is not b for a, b in zip(value, rewritten, strict=True)):
-            return rewritten
+            value = list(rewritten) if type(value) is list else rewritten
+        if rewrite_sequence is not None:
+            return rewrite_sequence(path, value)
     elif rewrite_scalar is not None:
         return rewrite_scalar(path, value)
     return value
@@ -391,11 +407,12 @@ def _encode_operations(
         IfElseOp,
         Instruction,
         ParameterExpression,
+        Store,
         SwitchCaseOp,
         WhileLoopOp,
     )
     from qiskit.circuit.classical import expr
-    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.circuit.library import PauliEvolutionGate, QFTGate
     from qiskit.circuit.parametervector import ParameterVectorElement
 
     from qbalance._qpy_ancillas import encode_ancillas
@@ -406,7 +423,8 @@ def _encode_operations(
     records: dict[str, Any] = {}
     box_durations: dict[str, int] = {}
     box_signed_ticks: dict[str, dict[str, int]] = {}
-    box_fractional_ticks: dict[str, float] = {}
+    box_fractional_ticks: dict[str, float | dict[str, Any]] = {}
+    classical_signed_ticks: dict[str, dict[str, int]] = {}
     wide_conditions: dict[str, int] = {}
     legacy_register_references: dict[str, int | None] = {}
     wide_switches: dict[str, dict[str, Any]] = {}
@@ -423,6 +441,7 @@ def _encode_operations(
     empty_labels: dict[str, str] = {}
     instruction_names: dict[str, dict[str, str]] = {}
     circuit_arguments: list[str] = []
+    list_arguments: list[str] = []
     scalar_arguments: dict[str, list[Any]] = {}
     children: dict[str, Any] = {}
     # QPY v18 identifies vector table rows by root alone. Preserve conflicting
@@ -502,8 +521,30 @@ def _encode_operations(
             scalar_arguments[path] = record
         return carrier
 
+    def encode_sequence(path: str, value: Any) -> Any:
+        if type(value) is list:
+            # Preserve the list shape while using the native tuple record.
+            list_arguments.append(path)
+            return tuple(value)
+        return value
+
     def prepare_operation(index: str, operation: Any) -> Any:
+        if (
+            native_version is None
+            and index.endswith(".base")
+            and type(operation) is QFTGate
+        ):
+            # The Python reader constructs a native QFT from its operands,
+            # which are absent when it is stored as an annotation base.
+            operation, library_instructions[index] = encode_library_instruction(
+                operation, register_rng, fingerprint=fingerprint
+            )
         if type(operation) is SwitchCaseOp and index.isdecimal():
+            if native_version is None:
+                # Record literal positions in the selector before wide case lowering.
+                operation, signed_ticks = encode_classical_signed_ticks(operation)
+                if signed_ticks:
+                    classical_signed_ticks[index] = signed_ticks
             entry = circuit.data[int(index)]
             operation, record, clbits = encode_wide_switch(operation, entry)
             if record is not None:
@@ -560,7 +601,13 @@ def _encode_operations(
                     )
 
                 value = _rewrite_literal_argument(
-                    remap_parameter(value, key), key, encode_literal, rewrite_scalar
+                    remap_parameter(value, key),
+                    key,
+                    encode_literal,
+                    rewrite_scalar,
+                    rewrite_sequence=(
+                        encode_sequence if type(operation) is Instruction else None
+                    ),
                 )
                 if wrap_circuits and isinstance(value, QuantumCircuit):
                     # Rust otherwise loads the entire list as control-flow blocks.
@@ -602,6 +649,10 @@ def _encode_operations(
                     "Rust QPY cannot serialize a wrapped control-flow operation"
                 )
             return operation
+        if native_version is None and type(operation) in (IfElseOp, Store, WhileLoopOp):
+            operation, signed_ticks = encode_classical_signed_ticks(operation)
+            if signed_ticks:
+                classical_signed_ticks[index] = signed_ticks
         if (
             legacy_registers
             and type(operation) is SwitchCaseOp
@@ -682,16 +733,17 @@ def _encode_operations(
                 box_signed_ticks[index] = signed_ticks
                 operation = copy(operation)
                 operation.duration = duration
-        if (
-            type(operation) is BoxOp
-            and operation.unit == "dt"
-            and (duration := _fractional_tick_duration(operation.duration)) is not None
-        ):
-            # The Rust reader rebuilds bare numeric dt durations as integers.
-            box_fractional_ticks[index] = operation.duration
-            operation = copy(operation)
-            operation.duration, operation.unit = duration, "expr"
-            return operation
+        if type(operation) is BoxOp and operation.unit == "dt":
+            ticks, scalar = encode_scalar_argument(operation.duration, rust_writer=True)
+            duration = _fractional_tick_duration(ticks)
+            if duration is not None:
+                # The Rust reader rebuilds bare numeric dt durations as integers.
+                box_fractional_ticks[index] = (
+                    ticks if scalar is None else {"value": ticks, "scalar": scalar}
+                )
+                operation = copy(operation)
+                operation.duration, operation.unit = duration, "expr"
+                return operation
         if (
             native_loops
             and type(operation) is BoxOp
@@ -780,6 +832,8 @@ def _encode_operations(
         details["box_signed_ticks"] = box_signed_ticks
     if box_fractional_ticks:
         details["box_fractional_ticks"] = box_fractional_ticks
+    if classical_signed_ticks:
+        details["classical_signed_ticks"] = classical_signed_ticks
     if wide_conditions:
         details["wide_conditions"] = wide_conditions
     if legacy_register_references:
@@ -810,6 +864,8 @@ def _encode_operations(
         details["instruction_names"] = instruction_names
     if circuit_arguments:
         details["circuit_arguments"] = circuit_arguments
+    if list_arguments:
+        details["list_arguments"] = list_arguments
     if scalar_arguments:
         details["scalar_arguments"] = scalar_arguments
     if vector_parameters:
@@ -902,6 +958,7 @@ def _decode_operations(
     box_durations = encoding.get("box_durations", {})
     box_signed_ticks = encoding.get("box_signed_ticks", {})
     box_fractional_ticks = encoding.get("box_fractional_ticks", {})
+    classical_signed_ticks = encoding.get("classical_signed_ticks", {})
     wide_conditions = encoding.get("wide_conditions", {})
     legacy_register_references = encoding.get("legacy_register_references", {})
     wide_switches = encoding.get("wide_switches", {})
@@ -918,6 +975,7 @@ def _decode_operations(
     empty_labels = encoding.get("empty_labels", {})
     instruction_names = encoding.get("instruction_names", {})
     circuit_arguments = encoding.get("circuit_arguments", [])
+    list_arguments = encoding.get("list_arguments", [])
     scalar_arguments = encoding.get("scalar_arguments", {})
     vector_parameters = encoding.get("vector_parameters", {})
     vector_uses = encoding.get("vector_parameter_uses", {})
@@ -938,6 +996,10 @@ def _decode_operations(
         or wide_conditions.keys() & legacy_register_references.keys()
     ):
         raise ValueError("Invalid QBalance QPY register predicates")
+    if not isinstance(classical_signed_ticks, dict) or classical_signed_ticks.keys() & (
+        wide_conditions.keys() | legacy_register_references.keys()
+    ):
+        raise ValueError("Invalid QBalance QPY classical signed ticks")
     if not isinstance(wide_switches, dict):
         raise ValueError("Invalid QBalance QPY wide switches")
     if not isinstance(annotated_controls, dict):
@@ -968,6 +1030,12 @@ def _decode_operations(
         or len(circuit_arguments) != len(set(circuit_arguments))
     ):
         raise ValueError("Invalid QBalance QPY circuit arguments")
+    if (
+        not isinstance(list_arguments, list)
+        or not all(isinstance(path, str) for path in list_arguments)
+        or len(list_arguments) != len(set(list_arguments))
+    ):
+        raise ValueError("Invalid QBalance QPY list arguments")
     if not isinstance(open_cx_labels, dict):
         raise ValueError("Invalid QBalance QPY open CX labels")
     if not isinstance(control_labels, dict) or control_labels.keys() & open_cx_labels:
@@ -984,6 +1052,7 @@ def _decode_operations(
         set(box_durations) | set(box_signed_ticks) | set(box_fractional_ticks)
     )
     unrestored_registers = set(wide_conditions) | set(legacy_register_references)
+    unrestored_classical_ticks = set(classical_signed_ticks)
     unrestored_wide_switches = set(wide_switches)
     unrestored_annotations = set(annotated_controls)
     unrestored_powers = set(annotated_powers) | set(integer_powers)
@@ -997,6 +1066,7 @@ def _decode_operations(
     unrestored_empty_labels = set(empty_labels)
     unrestored_names = set(instruction_names)
     unrestored_circuits = set(circuit_arguments)
+    unrestored_lists = set(list_arguments)
     unrestored_scalars = set(scalar_arguments)
     has_vector_records = bool(vector_parameters or vector_uses)
     active_aliases = {} if loop_aliases is None else loop_aliases
@@ -1036,6 +1106,16 @@ def _decode_operations(
         unrestored_scalars.remove(path)
         return decode_scalar_argument(value, scalar_arguments[path])
 
+    def decode_sequence(path: str, value: Any) -> Any:
+        if path not in unrestored_lists:
+            return value
+        if type(value) is not tuple:
+            raise ValueError(
+                "QBalance QPY list argument does not match its instruction"
+            )
+        unrestored_lists.remove(path)
+        return list(value)
+
     def decode(index: str, operation: Any) -> Any:
         if index in annotated_controls:
             unrestored_annotations.remove(index)
@@ -1068,6 +1148,11 @@ def _decode_operations(
                     key,
                     decode_child,
                     decode_scalar if scalar_arguments else None,
+                    rewrite_sequence=(
+                        decode_sequence
+                        if type(operation) is Instruction and list_arguments
+                        else None
+                    ),
                 )
 
             operation = remap_operation(operation, decode_argument)
@@ -1145,6 +1230,11 @@ def _decode_operations(
                 operation.condition = decode_legacy_register_condition(
                     operation.condition, legacy_register_references[index]
                 )
+        if index in classical_signed_ticks:
+            unrestored_classical_ticks.remove(index)
+            operation = decode_classical_signed_ticks(
+                operation, classical_signed_ticks[index]
+            )
         if index in box_signed_ticks:
             if type(operation) is not BoxOp or not isinstance(
                 operation.duration, expr.Expr
@@ -1156,7 +1246,8 @@ def _decode_operations(
                 operation.duration, box_signed_ticks[index]
             )
         elif index in box_fractional_ticks:
-            magnitude = box_fractional_ticks[index]
+            record = box_fractional_ticks[index]
+            magnitude = record.get("value") if isinstance(record, dict) else record
             duration = _fractional_tick_duration(magnitude)
             if (
                 type(operation) is not BoxOp
@@ -1169,6 +1260,10 @@ def _decode_operations(
                 )
             unrestored_boxes.remove(index)
             operation = copy(operation)
+            if isinstance(record, dict):
+                magnitude = decode_scalar_argument(
+                    magnitude, record.get("scalar"), numpy_float_only=True
+                )
             operation.duration, operation.unit = magnitude, "dt"
         elif index in box_durations:
             ticks = box_durations[index]
@@ -1260,6 +1355,10 @@ def _decode_operations(
         raise ValueError("QBalance QPY delay record refers to a missing instruction")
     if unrestored_boxes:
         raise ValueError("QBalance QPY box duration refers to a missing instruction")
+    if unrestored_classical_ticks:
+        raise ValueError(
+            "QBalance QPY classical signed ticks refer to a missing instruction"
+        )
     if unrestored_registers:
         raise ValueError(
             "QBalance QPY register reference refers to a missing instruction"
@@ -1288,6 +1387,8 @@ def _decode_operations(
         raise ValueError(
             "QBalance QPY circuit argument refers to a missing instruction"
         )
+    if unrestored_lists:
+        raise ValueError("QBalance QPY list argument refers to a missing instruction")
     if unrestored_scalars:
         raise ValueError("QBalance QPY scalar argument refers to a missing instruction")
     if unrestored_controls:
@@ -1857,7 +1958,20 @@ def _legacy_qpy_loader(
     read_instruction = circuits.get("_read_instruction")
     if isinstance(read_instruction, FunctionType):
 
-        def read_with_control_state(
+        def reader_with_constructor(
+            kind: type[Any], construct: Callable[..., Any]
+        ) -> FunctionType:
+            constructor = type(
+                kind.__name__, (kind,), {"__new__": staticmethod(construct)}
+            )
+            library = SimpleNamespace(
+                **{**vars(circuits["library"]), kind.__name__: constructor}
+            )
+            return _copy_writer_function(
+                read_instruction, {**circuits, "library": library}
+            )
+
+        def read_with_gate_fields(
             file_obj: BinaryIO,
             circuit: Any,
             registers: Any,
@@ -1867,9 +1981,25 @@ def _legacy_qpy_loader(
             **kwargs: Any,
         ) -> Any:
             reader = read_instruction
+            qft = (
+                python_qft_base_header(file_obj, custom_operations)
+                if circuit is None and 13 <= version <= 17
+                else None
+            )
+            if qft is not None:
+                from qiskit.circuit.library import QFTGate
+
+                width, label = qft
+
+                def construct_qft(_cls: type[Any], _num_operands: int) -> Any:
+                    gate = QFTGate(width)
+                    gate.label = label
+                    return gate
+
+                reader = reader_with_constructor(QFTGate, construct_qft)
             control = (
                 python_variable_control_header(file_obj, custom_operations)
-                if 13 <= version <= 17
+                if qft is None and 13 <= version <= 17
                 else None
             )
             if control is not None:
@@ -1893,15 +2023,7 @@ def _legacy_qpy_loader(
                             return kind(*params, ctrl_state=state, **options)
                     return kind(*params, ctrl_state=state, **options)
 
-                constructor = type(
-                    kind.__name__, (kind,), {"__new__": staticmethod(construct)}
-                )
-                library = SimpleNamespace(
-                    **{**vars(circuits["library"]), kind.__name__: constructor}
-                )
-                reader = _copy_writer_function(
-                    read_instruction, {**circuits, "library": library}
-                )
+                reader = reader_with_constructor(kind, construct)
             return reader(
                 file_obj,
                 circuit,
@@ -1912,7 +2034,7 @@ def _legacy_qpy_loader(
                 **kwargs,
             )
 
-        circuits["_read_instruction"] = read_with_control_state
+        circuits["_read_instruction"] = read_with_gate_fields
     read_modern_circuit = circuits["read_circuit"]
 
     def read_by_version(file_obj: BinaryIO, version: int, **kwargs: Any) -> Any:

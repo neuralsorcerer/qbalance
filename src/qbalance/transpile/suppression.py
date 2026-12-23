@@ -268,7 +268,7 @@ def _target_alias_passes(
         return [], []
 
     from qbalance.transpile._target_aliases import (
-        RestoreTimedNativeGates,
+        SelectTimedNativeGates,
         TargetGateNames,
     )
 
@@ -278,9 +278,9 @@ def _target_alias_passes(
         )
     ]
     if scheduler_durations is not None:
-        # An optional alias advertised in the raw Target may be missing from
+        # A gate alias advertised in the raw Target may be missing from
         # the selected table used by scheduling and padding.
-        rename.append(RestoreTimedNativeGates(target, scheduler_durations))
+        rename.append(SelectTimedNativeGates(target, aliases, scheduler_durations))
     return rename, [TargetGateNames()]
 
 
@@ -945,12 +945,20 @@ def build_dd_pass_manager(
                 **padding_options,
             )
         else:
+            from qiskit.transpiler import InstructionDurations
+
             from qbalance.transpile._dd_padding import (
+                BoundScheduleDurations,
                 dd_pulse_durations,
                 pad_with_durations,
             )
 
-            schedule_pass = ALAPScheduleAnalysis(durations=durations)
+            schedule_durations = (
+                BoundScheduleDurations(durations)
+                if isinstance(durations, InstructionDurations)
+                else durations
+            )
+            schedule_pass = ALAPScheduleAnalysis(durations=schedule_durations)
             dd_pass = pad(
                 durations=dd_pulse_durations(durations, dd_seq, qubits),
                 dd_sequence=dd_seq,
@@ -958,7 +966,7 @@ def build_dd_pass_manager(
                 **padding_options,
             )
             dd_pass.target = target
-            pad_with_durations(dd_pass, durations)
+            pad_with_durations(dd_pass, schedule_durations)
 
     aliases, restore = _target_alias_passes(target)
     pm = PassManager()

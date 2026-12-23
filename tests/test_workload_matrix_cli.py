@@ -2995,8 +2995,9 @@ def test_matrix_output_is_written_atomically(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("output_dir", ["reports", "dataset/reports"])
+@pytest.mark.parametrize("move_cwd", [False, True])
 def test_matrix_anchors_relative_paths_before_backend_resolution(
-    tmp_path, monkeypatch, output_dir
+    tmp_path, monkeypatch, output_dir, move_cwd
 ):
     from qiskit import QuantumCircuit
 
@@ -3013,7 +3014,8 @@ def test_matrix_anchors_relative_paths_before_backend_resolution(
     monkeypatch.chdir(caller)
 
     def resolve_backend(spec):
-        monkeypatch.chdir(provider)
+        if move_cwd:
+            monkeypatch.chdir(provider)
         return object()
 
     monkeypatch.setattr(matrix_mod, "resolve_backend", resolve_backend)
@@ -3023,9 +3025,13 @@ def test_matrix_anchors_relative_paths_before_backend_resolution(
         Path("dataset"), ["b"], [StrategySpec()], relative_output
     )
 
-    assert result == relative_output
+    if move_cwd:
+        assert result.is_absolute()
+    else:
+        assert result == relative_output
+    assert result.samefile(caller / relative_output)
     assert other_output.read_text(encoding="utf-8") == "provider results"
-    payload = json.loads((caller / relative_output).read_text(encoding="utf-8"))
+    payload = json.loads(result.read_text(encoding="utf-8"))
     assert payload["metadata"]["dataset_dir"] == "dataset"
     assert [row["circuit"] for row in payload["results"]] == ["caller"]
 

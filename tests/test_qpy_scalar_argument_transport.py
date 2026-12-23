@@ -104,6 +104,47 @@ def test_dataset_preserves_legacy_named_register_instruction_arguments(tmp_path)
     assert plain_instruction.definition == definition
 
 
+def test_dataset_preserves_list_instruction_arguments(tmp_path):
+    definition = QuantumCircuit(1, name="implementation")
+    definition.x(0)
+    child = QuantumCircuit(1, name="argument", metadata={"kind": "list payload"})
+    child.z(0)
+    number = np.float32(0.25)
+
+    def program(value):
+        source = QuantumCircuit(1, name="list_arguments")
+        instruction = Instruction("opaque_payload", 1, 0, [value])
+        instruction.definition = definition
+        source.append(instruction, [0])
+        return source
+
+    source = program([True, (number, [], child), [0, False]])
+    saved = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = load_dataset(saved.root).load_circuits()
+    (argument,) = restored.data[0].operation.params
+    assert type(argument) is list
+    assert type(argument[1]) is tuple
+    assert type(argument[1][0]) is np.float32 and argument[1][0] == number
+    assert argument[1][1] == []
+    assert argument[1][2] == child
+    assert argument[1][2].name == child.name
+    assert argument[1][2].metadata == child.metadata
+    assert type(argument[2]) is list
+    assert argument[0] is True and argument[2][1] is False
+    assert fingerprint_circuit(source) == fingerprint_circuit(restored)
+    assert fingerprint_circuit(source) != fingerprint_circuit(
+        program((True, (number, (), child), (0, False)))
+    )
+
+    with (saved.root / saved.records[0].artifact).open("rb") as stream:
+        (plain,) = qpy.load(stream)
+    (carrier,) = plain.data[0].operation.params
+    assert type(carrier) is tuple
+    assert carrier[1][1] == () and carrier[2] == (0, False)
+    assert Operator(plain).equiv(Operator(XGate()))
+    assert Operator(restored).equiv(Operator(XGate()))
+
+
 @pytest.mark.parametrize("kind", [Instruction, Gate])
 def test_qpy_fingerprint_distinguishes_exact_integer_arguments(kind):
     integer = (1 << 53) + 1

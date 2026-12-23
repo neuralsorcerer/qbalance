@@ -548,6 +548,74 @@ def test_cut_sampler_validates_classical_writes_to_the_qpd_register(
         run_cutting_experiment(experiment, compiled, backend, shots=8, seed=1)
 
 
+def test_cut_sampler_allows_conditional_measurements_into_ancillary_slots():
+    pytest.importorskip("qiskit_addon_cutting")
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.x([0, 1])
+    circuit.measure([0, 1], [0, 1])
+    experiment = prepare_cutting_experiment(circuit, 1)
+    compiled = {
+        label: [part.copy() for part in group]
+        for label, group in experiment.subexperiments.items()
+    }
+    first = next(iter(compiled.values()))[0]
+    observable = next(
+        reg for reg in first.cregs if reg.name == "observable_measurements"
+    )
+    ancillary = ClassicalRegister(1, "ancillary")
+    first.add_register(ancillary)
+    with first.if_test((observable[0], 1)):
+        first.measure(0, ancillary[0])
+
+    assert (
+        run_cutting_experiment(
+            experiment,
+            compiled,
+            aer.AerSimulator(max_parallel_threads=1),
+            shots=8,
+            seed=1,
+        )
+        == 1.0
+    )
+
+
+def test_cut_sampler_rejects_a_reconstruction_slot_measured_on_only_some_paths():
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit import ClassicalRegister
+
+    class NoSubmissionBackend(BasicSimulator):
+        def run(self, *args, **kwargs):
+            pytest.fail(
+                "a conditionally missing reconstruction readout reached the backend"
+            )
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.x([0, 1])
+    circuit.measure([0, 1], [0, 1])
+    experiment = prepare_cutting_experiment(circuit, 1)
+    compiled = {
+        label: list(group) for label, group in experiment.subexperiments.items()
+    }
+    first = next(iter(compiled.values()))
+    conditional = first[0].copy_empty_like()
+    observable = next(
+        reg for reg in conditional.cregs if reg.name == "observable_measurements"
+    )
+    selector = ClassicalRegister(1, "selector")
+    conditional.add_register(selector)
+    conditional.h(0)
+    conditional.measure(0, selector[0])
+    with conditional.if_test((selector[0], 1)):
+        conditional.measure(0, observable[0])
+    first[0] = conditional
+
+    with pytest.raises(ValueError, match="reconstruction readout"):
+        run_cutting_experiment(experiment, compiled, NoSubmissionBackend(), shots=8)
+
+
 @pytest.mark.parametrize(
     ("clear_flag", "measure", "expected"),
     [(False, False, None), (True, False, 1.0), (False, True, -1.0)],
@@ -801,6 +869,45 @@ def test_cut_sampler_seeds_each_backend_batch_separately():
         == result
     )
     assert backend.seeds == before * 2
+
+
+@pytest.mark.parametrize("limit", [None, 2], ids=["run-only", "legacy-limit"])
+def test_cut_sampler_runs_backends_without_backendv2_properties(limit):
+    pytest.importorskip("qiskit_addon_cutting")
+    batches = []
+
+    class RunnableBackend:
+        def run(self, circuits, *, shots, memory, seed_simulator):
+            batches.append(len(circuits))
+            return BasicSimulator().run(
+                circuits, shots=shots, memory=memory, seed_simulator=seed_simulator
+            )
+
+    class LimitedLegacyBackend(RunnableBackend):
+        def configuration(self):
+            return SimpleNamespace(max_experiments=limit)
+
+    class ReferenceSimulator(BasicSimulator):
+        @property
+        def max_circuits(self):
+            return limit
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.h(0)
+    circuit.cx(0, 1)
+    circuit.measure([0, 1], [0, 1])
+    experiment = prepare_cutting_experiment(circuit, 1)
+    reference = run_cutting_experiment(
+        experiment, experiment.subexperiments, ReferenceSimulator(), shots=16, seed=7
+    )
+    backend = RunnableBackend() if limit is None else LimitedLegacyBackend()
+
+    reconstructed = run_cutting_experiment(
+        experiment, experiment.subexperiments, backend, shots=16, seed=7
+    )
+
+    assert batches == ([6, 6] if limit is None else [2] * 6)
+    assert reconstructed == reference
 
 
 @pytest.mark.parametrize("seed", [None, 7], ids=["backend-default", "explicit"])
@@ -2023,6 +2130,61 @@ def test_cut_ignores_store_to_an_unmeasured_bit(store_name):
         experiment, experiment.subexperiments, BasicSimulator(), shots=4, seed=5
     ) == pytest.approx(-1.0)
     assert circuit.data[-1].operation.name == store_name
+
+
+@pytest.mark.parametrize("storage", ["memory", "variable"])
+@pytest.mark.parametrize("after_readout", [False, True])
+def test_cutting_ignores_independent_stores_and_barriers_in_static_loops(
+    storage, after_readout
+):
+    pytest.importorskip("qiskit_addon_cutting")
+    aer = pytest.importorskip("qiskit_aer")
+
+    circuit = QuantumCircuit(3, 2)
+    flag = circuit.clbits[1] if storage == "memory" else circuit.add_var("flag", False)
+    circuit.x(0)
+    if after_readout:
+        circuit.measure(0, 0)
+    with circuit.for_loop(range(2)):
+        circuit.z(1)
+        with circuit.for_loop(range(3)):
+            circuit.h(2)
+            circuit.barrier()
+            circuit.store(flag, True)
+    if not after_readout:
+        circuit.measure(0, 0)
+    authored = circuit.copy()
+
+    experiment = prepare_cutting_experiment(circuit, 1)
+
+    assert experiment.measured_qubits == [0]
+    assert experiment.metadata["cut_count"] == 0
+    assert experiment.metadata["subcircuit_widths"] == [1, 1, 1]
+    assert run_cutting_experiment(
+        experiment,
+        experiment.subexperiments,
+        aer.AerSimulator(max_parallel_threads=1),
+        shots=8,
+        seed=5,
+    ) == pytest.approx(-1.0)
+    assert circuit == authored
+
+
+@pytest.mark.parametrize("operation", ["gate", "store"])
+def test_cutting_rejects_a_static_loop_that_changes_a_readout(operation):
+    pytest.importorskip("qiskit_addon_cutting")
+
+    circuit = QuantumCircuit(2, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    with circuit.for_loop(range(2)):
+        if operation == "gate":
+            circuit.x(0)
+        else:
+            circuit.store(circuit.clbits[0], False)
+
+    with pytest.raises(ValueError, match="supports only terminal measurements"):
+        prepare_cutting_experiment(circuit, 1)
 
 
 @pytest.mark.parametrize(

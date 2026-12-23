@@ -44,7 +44,6 @@ from qbalance.utils import (
     finite_float_or_none,
     instruction_parts,
     is_terminal_measurement,
-    measured_clbits,
     restore_circuit_schedule,
     validate_flag,
     validate_integral,
@@ -358,6 +357,39 @@ def _cutting_name_pass() -> Any:
     )
 
 
+def _cut_quantum_instruction(operation: Any, clbits: tuple[Any, ...]) -> Any | None:
+    """Project an instruction into the quantum part of the cut problem."""
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import ForLoopOp, Store
+
+    if (
+        operation.name in SCHEDULING_DIRECTIVES
+        or isinstance(operation, Store)
+        or _is_inactive_control_flow(operation)
+    ):
+        return None
+    if isinstance(operation, ForLoopOp):
+        (body,) = operation.blocks
+        if body.num_clbits or body.num_vars or body.num_stretches:
+            # Preserve the loop and its binder. Terminality is checked on the
+            # original circuit, including reads and writes in this body.
+            quantum = QuantumCircuit(
+                name=body.name, global_phase=body.global_phase, metadata=body.metadata
+            )
+            quantum.add_bits(body.qubits)
+            quantum.add_register(*body.qregs)
+            for entry in body.data:
+                child = _cut_quantum_instruction(entry.operation, entry.clbits)
+                if child is not None:
+                    quantum.append(child, entry.qubits, copy=False)
+            return operation.replace_blocks([quantum])
+    if _uses_classical_data(operation, clbits):
+        raise ValueError(
+            f"Circuit cutting does not support {operation.name!r}, which uses classical data."
+        )
+    return operation
+
+
 def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
     """Return the circuit without readouts, plus the qubit feeding each final slot.
 
@@ -409,23 +441,14 @@ def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
     )
     readouts: dict[Any, int] = {}
     for index, (inst, qargs, cargs) in enumerate(data):
-        name = getattr(inst, "name", "")
         if isinstance(inst, Measure):
             if not is_terminal_measurement(data, index, within_readout_group=True):
                 raise ValueError("Circuit cutting supports only terminal measurements.")
             readouts[cargs[0]] = bit_index(circuit, qargs[0])
             continue
-        if (
-            name in SCHEDULING_DIRECTIVES
-            or isinstance(inst, Store)
-            or _is_inactive_control_flow(inst)
-        ):
-            continue
-        if _uses_classical_data(inst, cargs):
-            raise ValueError(
-                f"Circuit cutting does not support {name!r}, which uses classical data."
-            )
-        unitary.append(inst, [bit_index(circuit, qubit) for qubit in qargs])
+        operation = _cut_quantum_instruction(inst, cargs)
+        if operation is not None:
+            unitary.append(operation, [bit_index(circuit, qubit) for qubit in qargs])
     return PassManager([Unroll3qOrMore(), resolve_names]).run(unitary), list(
         readouts.values()
     )
@@ -1306,7 +1329,7 @@ def _cut_sampler_input(circuit: Any, shots: int) -> Any:
 
 def _reconstruction_readouts(circuit: Any) -> dict[str, tuple[tuple[bool, bool], ...]]:
     """Identify reconstruction measurements and classical QPD flags."""
-    from qbalance._readout_provenance import _possible_classical_one_bits
+    from qbalance._readout_provenance import _MEASURED, _ONE, _ZERO, _output_bit_state
 
     registers = [
         register
@@ -1315,18 +1338,24 @@ def _reconstruction_readouts(circuit: Any) -> dict[str, tuple[tuple[bool, bool],
     ]
     if not registers:
         return {}
-    measured = set(measured_clbits(circuit) or ())
-    classical_ones = _possible_classical_one_bits(circuit)
-    return {
-        register.name: tuple(
-            (
-                bit_index(circuit, bit) in measured,
-                register.name == "qpd_measurements" and bit in classical_ones,
+    origins = _output_bit_state(circuit)
+    readouts = {}
+    for register in registers:
+        slots = []
+        for bit in register:
+            possible = origins.get(bit, 0)
+            measured = bool(possible & _MEASURED)
+            if measured and possible & (_ZERO | _ONE):
+                raise ValueError(
+                    "A reconstruction readout must reach its final measurement "
+                    "slot on every path."
+                )
+            classical_one = register.name == "qpd_measurements" and bool(
+                possible & _ONE
             )
-            for bit in register
-        )
-        for register in registers
-    }
+            slots.append((measured, classical_one))
+        readouts[register.name] = tuple(slots)
+    return readouts
 
 
 def _validate_compiled_subexperiments(
@@ -1508,7 +1537,8 @@ def run_cutting_experiment(
         experiment: The cutting experiment.
         compiled: Compiled subexperiments per partition label, in the order of
             ``experiment.subexperiments``, with disjoint classical registers.
-        backend: Backend to run on.
+        backend: Backend to run on. For runnable legacy backends, the sampler
+            uses ``configuration().max_experiments`` when available.
         shots: Shots per subexperiment.
         seed (default: None): Non-negative base simulator seed. If omitted, use
             a non-negative seed configured on the backend when available. Each
@@ -1581,11 +1611,17 @@ def run_cutting_experiment(
 
         @property
         def target(self) -> Any:
-            return runnable.target
+            return getattr(runnable, "target", None)
 
         @property
         def max_circuits(self) -> Any:
-            return runnable.max_circuits
+            try:
+                return runnable.max_circuits
+            except AttributeError:
+                configuration = getattr(runnable, "configuration", None)
+                if callable(configuration):
+                    return getattr(configuration(), "max_experiments", None)
+                return None
 
         @classmethod
         def _default_options(cls) -> Any:

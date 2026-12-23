@@ -6,7 +6,7 @@
 
 from typing import Any
 
-from qiskit.circuit import Barrier, ControlFlowOp, Gate, Store
+from qiskit.circuit import Barrier, ControlFlowOp, Gate, ParameterExpression, Store
 from qiskit.circuit.library import CXGate, RXGate, SwapGate, XGate
 from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.transpiler import AnalysisPass, TransformationPass
@@ -44,7 +44,7 @@ def _uses_legacy_open_cx_registration(
 class _TargetNamedGate(Gate):
     """A gate carrying its target name while Qiskit looks up its calibration."""
 
-    def __init__(self, name: str, original: Any, *, keep_if_scheduled: bool) -> None:
+    def __init__(self, name: str, original: Gate, *, keep_if_scheduled: bool) -> None:
         super().__init__(
             name, original.num_qubits, original.params, label=original.label
         )
@@ -52,36 +52,76 @@ class _TargetNamedGate(Gate):
         self.keep_if_scheduled = keep_if_scheduled
 
 
-class RestoreTimedNativeGates(TransformationPass):
-    """Restore a native gate when the selected scheduler cannot time its alias."""
+class SelectTimedNativeGates(TransformationPass):
+    """Use a timed target registration when the chosen gate has no duration."""
 
-    def __init__(self, target: Any, durations: Any) -> None:
+    def __init__(
+        self, target: Any, aliases: dict[str, list[str]], durations: Any
+    ) -> None:
         super().__init__()
         self._target = target
+        self._aliases = aliases
+        self._alias_names = {
+            name
+            for intrinsic, names in aliases.items()
+            for name in names
+            if name != intrinsic
+        }
         self._durations = durations
 
     def _has_duration(self, name: str, qubits: tuple[int, ...], unit: str) -> bool:
         try:
-            return self._durations.get(name, list(qubits), unit=unit) is not None
+            duration = self._durations.get(name, list(qubits), unit=unit)
         except TranspilerError:
             return False
+        return duration is not None and not (
+            isinstance(duration, ParameterExpression) and duration.parameters
+        )
+
+    def _source_gate(self, gate: Gate) -> Gate | None:
+        if isinstance(gate, _TargetNamedGate):
+            return gate.original if gate.keep_if_scheduled else None
+        if type(gate) is Gate and gate.name in self._alias_names:
+            registered = self._target.operation_from_name(gate.name)
+            return target_alias_source(gate, gate.name, registered)
+        return gate if gate.name in self._aliases else None
+
+    def _timed_replacement(
+        self, gate: Gate, original: Gate, qubits: tuple[int, ...], unit: str
+    ) -> Gate:
+        if original.label != gate.label:
+            original = original.to_mutable()
+            original.label = gate.label
+        if (
+            original.name != gate.name
+            and _gate_registration_supported(
+                self._target, original.name, original, qubits
+            )
+            and self._has_duration(original.name, qubits, unit)
+        ):
+            return original
+        for name in self._aliases.get(original.name, ()):
+            if (
+                name not in (gate.name, original.name)
+                and target_alias_name_is_safe(name, original)
+                and _gate_registration_supported(self._target, name, original, qubits)
+                and self._has_duration(name, qubits, unit)
+            ):
+                return make_target_alias_gate(name, original)
+        return gate
 
     def run(self, dag: Any) -> Any:
         unit = "s" if self._durations.dt is None else "dt"
-        for node in dag.op_nodes(op=_TargetNamedGate):
+        for node in dag.gate_nodes():
             gate = node.op
-            if not gate.keep_if_scheduled:
+            original = self._source_gate(gate)
+            if original is None:
                 continue
             qubits = tuple(dag.find_bit(bit).index for bit in node.qargs)
-            original = gate.original
-            if (
-                not self._has_duration(gate.name, qubits, unit)
-                and _gate_registration_supported(
-                    self._target, original.name, original, qubits
-                )
-                and self._has_duration(original.name, qubits, unit)
-            ):
-                dag.substitute_node(node, original, inplace=True)
+            if not self._has_duration(gate.name, qubits, unit):
+                replacement = self._timed_replacement(gate, original, qubits, unit)
+                if replacement is not gate:
+                    dag.substitute_node(node, replacement, inplace=True)
         return dag
 
 

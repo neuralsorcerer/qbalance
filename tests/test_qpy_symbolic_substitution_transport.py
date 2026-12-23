@@ -84,6 +84,31 @@ def test_qpy_preserves_symbolic_substitution_after_a_gradient(tmp_path):
     _assert_rotation_round_trip(tmp_path, circuit, {final_angle: 0.375}, [0.75])
 
 
+@pytest.mark.parametrize("keeps_derivative_parameter", [False, True])
+def test_qpy_preserves_gradients_when_parameters_disappear(
+    tmp_path, keeps_derivative_parameter
+):
+    x = Parameter("x")
+    y, z = ParameterVector("angles", 2)
+    if keeps_derivative_parameter:
+        angle = (x * x + z).gradient(x)
+        inactive = z
+        values = {x: 0.375}
+        expected = 0.75
+    else:
+        angle = (x * y + x * z).gradient(x)
+        inactive = x
+        values = {y: 0.25, z: 0.375}
+        expected = 0.625
+    circuit = QuantumCircuit(1, name="gradient_rotation")
+    circuit.ry(angle, 0)
+
+    # Some Qiskit versions still expose the inactive symbol for binding.
+    if inactive in circuit.parameters:
+        values[inactive] = 0.125
+    _assert_rotation_round_trip(tmp_path, circuit, values, [expected])
+
+
 def test_qpy_keeps_substituted_angle_evaluation_order(tmp_path):
     angles = ParameterVector("angles", 2)
     temporary = Parameter("temporary")

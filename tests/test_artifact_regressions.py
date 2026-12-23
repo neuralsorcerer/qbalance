@@ -2433,6 +2433,103 @@ def test_export_keeps_external_float_timing_with_roundoff():
     assert _circuit_schedule(external)["start_times"] == external.op_start_times
 
 
+@pytest.mark.parametrize(
+    ("length", "gate_gap", "total_gap", "valid"),
+    [
+        pytest.param(1, 0.0, 1.0, False, id="same-start"),
+        pytest.param(1, None, 0.0, False, id="same-end"),
+        pytest.param(1, 2e-12, 1.0, True, id="later-gate"),
+        pytest.param(0, 0.0, 0.0, True, id="zero-duration"),
+    ],
+)
+def test_artifact_requires_time_to_advance_during_a_positive_delay(
+    circuit_round_trip, length, gate_gap, total_gap, valid
+):
+    circuit = QuantumCircuit(1)
+    circuit.delay(length, 0, "ps")
+    start = 1800.125
+    starts = [start]
+    if gate_gap is not None:
+        circuit.x(0)
+        starts.append(start + gate_gap)
+    circuit._op_start_times = starts
+    circuit._duration = start + total_gap
+    circuit._unit = "s"
+
+    restored = circuit_round_trip(circuit)
+
+    assert restored.data == circuit.data
+    assert getattr(restored, "op_start_times", None) == (starts if valid else None)
+
+
+@pytest.mark.parametrize(
+    ("second_clbit", "starts", "write_latency", "valid"),
+    [
+        pytest.param(0, [10, 0], None, False, id="reversed-writes"),
+        pytest.param(0, [0, 10], None, True, id="ordered-writes"),
+        pytest.param(1, [10, 0], None, True, id="independent-writes"),
+        pytest.param(0, [10, 2], 16, True, id="delayed-writes"),
+    ],
+)
+def test_artifact_validates_measurement_write_order(
+    circuit_round_trip, second_clbit, starts, write_latency, valid
+):
+    circuit = QuantumCircuit(2, 2)
+    circuit.measure(0, 0)
+    circuit.measure(1, second_clbit)
+    circuit._op_start_times = starts
+    circuit._duration = 20
+    circuit._unit = "dt"
+    if write_latency is not None:
+        circuit._clbit_write_latency = write_latency
+
+    restored = circuit_round_trip(circuit)
+
+    assert restored.data == circuit.data
+    assert getattr(restored, "op_start_times", None) == (starts if valid else None)
+    if write_latency is not None:
+        assert restored._clbit_write_latency == write_latency
+
+
+@pytest.mark.parametrize("kind", ["condition", "selector"])
+@pytest.mark.parametrize("edit_read_bit", [False, True], ids=["label", "read-bit"])
+def test_artifact_tracks_classical_controls_used_by_a_schedule(
+    circuit_round_trip, kind, edit_read_bit
+):
+    from qiskit.circuit import IfElseOp, SwitchCaseOp
+
+    def controlled_operation(clbit, body, label=None):
+        if kind == "condition":
+            return IfElseOp((clbit, 1), body, label=label)
+        return SwitchCaseOp(clbit, [(1, body)], label=label)
+
+    circuit = QuantumCircuit(3, 2)
+    circuit.measure(0, 0)
+    circuit.measure(1, 1)
+    body = QuantumCircuit(1, 2)
+    body.x(0)
+    circuit.append(controlled_operation(circuit.clbits[0], body), [2], circuit.clbits)
+    starts = [0, 20, 10]
+    circuit._op_start_times = starts
+    circuit._duration = 40
+    circuit._unit = "dt"
+    restored = circuit_round_trip(circuit)
+    assert restored.op_start_times == starts
+
+    entry = restored.data[-1]
+    replacement = controlled_operation(
+        restored.clbits[int(edit_read_bit)], entry.operation.blocks[0], label="edited"
+    )
+    restored.data[-1] = entry.replace(operation=replacement)
+
+    replayed = circuit_round_trip(restored)
+
+    assert replayed.data == restored.data
+    assert getattr(replayed, "op_start_times", None) == (
+        None if edit_read_bit else starts
+    )
+
+
 def test_export_rejects_explicit_delay_overlap_in_compatible_si_units():
     from qbalance.utils import _circuit_schedule
 
@@ -3035,6 +3132,33 @@ def test_cache_accepts_uppercase_hex_digest(tmp_path):
     assert load_compiled(entry) == (circuit, metrics)
 
 
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16", "utf-32"])
+@pytest.mark.parametrize("legacy", [False, True], ids=["digest", "legacy"])
+def test_cache_loads_bom_tagged_metadata(tmp_path, encoding, legacy):
+    entry = get_entry("encoded-metadata", tmp_path)
+    circuit = QuantumCircuit(1, name="sample")
+    circuit.delay(10, 0)
+    circuit.x(0)
+    circuit._op_start_times = [0, 10]
+    circuit._duration = 20
+    circuit._unit = "dt"
+    metrics = {"description": "échantillon"}
+    save_compiled(entry, circuit, metrics)
+
+    path = entry.dir / "meta.json"
+    stored = json.loads(path.read_bytes())
+    payload = stored[1] if legacy else stored
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding=encoding)
+
+    restored, restored_metrics = load_compiled(entry)
+
+    assert restored == circuit
+    assert restored_metrics == metrics
+    assert getattr(restored, "op_start_times", None) == (
+        None if legacy else circuit.op_start_times
+    )
+
+
 def test_cache_read_during_first_update_of_legacy_metadata(tmp_path, monkeypatch):
     from pathlib import Path
 
@@ -3047,7 +3171,7 @@ def test_cache_read_during_first_update_of_legacy_metadata(tmp_path, monkeypatch
     with (entry.dir / "compiled.qpy").open("wb") as stream:
         qpy.dump(QuantumCircuit(1, name="legacy"), stream)
 
-    original_read = Path.read_text
+    original_read = Path.read_bytes
     original_write = cache.atomic_write_bytes
     between_writes = []
 
@@ -3059,12 +3183,12 @@ def test_cache_read_during_first_update_of_legacy_metadata(tmp_path, monkeypatch
     def finish_update_after_reading_metadata(path, *args, **kwargs):
         data = original_read(path, *args, **kwargs)
         if path == metadata:
-            monkeypatch.setattr(Path, "read_text", original_read)
+            monkeypatch.setattr(Path, "read_bytes", original_read)
             save_compiled(entry, QuantumCircuit(2, name="new"), {"source": "new"})
         return data
 
     monkeypatch.setattr(cache, "atomic_write_bytes", observe_publication)
-    monkeypatch.setattr(Path, "read_text", finish_update_after_reading_metadata)
+    monkeypatch.setattr(Path, "read_bytes", finish_update_after_reading_metadata)
     circuit, metrics = load_compiled(entry)
     assert circuit.name == metrics["source"] == "legacy"
     assert between_writes == [None]

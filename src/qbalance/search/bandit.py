@@ -209,14 +209,27 @@ class BanditSearcher:
         return std * std
 
     def _combine_posterior_draw(
-        self, mean: np.ndarray, deviation: np.ndarray
+        self,
+        mean: np.ndarray,
+        deviation: np.ndarray,
+        *,
+        scale: float = 1.0,
+        draw_scale: float = 1.0,
     ) -> np.ndarray:
         """Keep small stochastic terms available for exact candidate ranking."""
-        if not np.any(np.abs(deviation) < np.abs(mean) * _RELATIVE_ROUNDING_TOLERANCE):
-            return mean + deviation
+        ratio = draw_scale / scale
+        scaled = deviation if ratio == 1.0 else deviation * ratio
+        subnormal = ratio < 1.0 and np.any(
+            (deviation != 0.0) & (np.abs(scaled) < np.finfo(float).tiny)
+        )
+        if not subnormal and not np.any(
+            np.abs(scaled) < np.abs(mean) * _RELATIVE_ROUNDING_TOLERANCE
+        ):
+            return mean + scaled
+        exact_ratio = Fraction(draw_scale) / Fraction(scale)
         return self._combine_exact_posterior_draw(
             (Fraction(float(value)) for value in mean),
-            (Fraction(float(value)) for value in deviation),
+            (Fraction(float(value)) * exact_ratio for value in deviation),
         )
 
     def _combine_exact_posterior_draw(
@@ -299,15 +312,22 @@ class BanditSearcher:
                             projected = q[: len(X)].T @ normalized
                         else:
                             projected = np.linalg.solve(r.T, recovered[0] / columns)
-                        # Keep the mean and stochastic RHS separate so large
-                        # observations cannot erase a distinguishing draw.
+                        # Solve the stochastic RHS before bringing it to the
+                        # score's scale, where it could otherwise underflow.
+                        draw_scale = min(scale, max(1.0, noise_scale))
                         targets = np.column_stack(
-                            (projected * (score_scale / scale), z / scale / inverse_std)
+                            (
+                                projected * (score_scale / scale),
+                                z / draw_scale / inverse_std,
+                            )
                         )
                         weights = np.linalg.solve(r, targets) / columns[:, None]
                         if np.all(np.isfinite(weights)):
                             return self._combine_posterior_draw(
-                                weights[:, 0], weights[:, 1]
+                                weights[:, 0],
+                                weights[:, 1],
+                                scale=scale,
+                                draw_scale=draw_scale,
                             )
                 except (FloatingPointError, np.linalg.LinAlgError):
                     pass
@@ -377,7 +397,7 @@ class BanditSearcher:
         Raises:
             ValueError: If ``candidates`` is empty or contains an invalid strategy.
         """
-        if not candidates:
+        if len(candidates) == 0:
             raise ValueError("candidates must contain at least one strategy")
 
         features = np.asarray(
@@ -393,11 +413,11 @@ class BanditSearcher:
         if not np.any(varying):
             return candidates[0]
 
-        # The features are integer-valued and each sampled weight has a
-        # power-of-two denominator. Compare the scores as integers with a
-        # common denominator so neither rounding nor overflow can change ranks.
+        # Exact rescaling can give sampled weights different rational
+        # denominators. Use their least common multiple to rank integer
+        # feature vectors without rounding or overflow.
         ratios = [weight.as_integer_ratio() for weight in w[varying]]
-        scale = max(denominator for _, denominator in ratios)
+        scale = math.lcm(*(denominator for _, denominator in ratios))
         weights = [
             numerator * (scale // denominator) for numerator, denominator in ratios
         ]

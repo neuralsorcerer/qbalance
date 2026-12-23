@@ -897,6 +897,12 @@ def _schedule_inputs(circuit: Any) -> tuple[Any, ...]:
             qubits,
             clbits,
             (
+                operation.condition
+                if isinstance(operation, (IfElseOp, WhileLoopOp))
+                else None
+            ),
+            operation.target if isinstance(operation, SwitchCaseOp) else None,
+            (
                 (operation.duration, operation.unit)
                 if isinstance(operation, (Delay, BoxOp))
                 else None
@@ -1018,7 +1024,13 @@ def _circuit_schedule(circuit: Any) -> dict[str, Any] | None:
         or (duration is not None and not _is_schedule_time(duration))
         or not isinstance(unit, str)
         or not all(_is_schedule_time(value) for value in latencies.values())
-        or _schedule_timing_conflicts(circuit, starts, duration, unit)
+        or _schedule_timing_conflicts(
+            circuit,
+            starts,
+            duration,
+            unit,
+            clbit_write_latency=latencies.get("clbit_write_latency", 0),
+        )
     ):
         return None
     schedule = {"start_times": starts, "duration": duration, "unit": unit, **latencies}
@@ -1111,19 +1123,33 @@ def _schedule_instruction_duration(operation: Delay | BoxOp) -> tuple[Any, str]:
 
 
 def _schedule_timing_conflicts(
-    circuit: Any, starts: list[Any], duration: int | float | None, unit: str
+    circuit: Any,
+    starts: list[Any],
+    duration: int | float | None,
+    unit: str,
+    *,
+    clbit_write_latency: int | float,
 ) -> bool:
     """Find impossible starts and conflicts with declared durations."""
-    explicit_ends: dict[Any, int | float | Fraction] = {}
+    explicit_intervals: dict[Any, tuple[int | float, int | float | Fraction]] = {}
     last_starts: dict[Any, int | float] = {}
     for entry, start in zip(circuit.data, starts, strict=True):
-        operation, qubits, _ = instruction_parts(entry)
+        operation, qubits, clbits = instruction_parts(entry)
         if duration is not None and _time_after(start, duration):
             return True
-        if any(_time_after(last_starts.get(bit, 0), start) for bit in qubits):
-            return True
-        if any(_time_after(explicit_ends.get(bit, 0), start) for bit in qubits):
-            return True
+        wires = qubits
+        if isinstance(operation, Measure) and clbit_write_latency == 0:
+            # These measurements occupy their destination bits from the start.
+            wires += clbits
+        for bit in wires:
+            if _time_after(last_starts.get(bit, 0), start):
+                return True
+            if (interval := explicit_intervals.get(bit)) is not None:
+                begin, end = interval
+                # A positive duration needs time to advance even when the
+                # computed end rounds to its start.
+                if start <= begin or _time_after(end, start):
+                    return True
         if isinstance(operation, (Delay, BoxOp)):
             length, duration_unit = _schedule_instruction_duration(operation)
             length = strict_json_value(length)
@@ -1140,11 +1166,13 @@ def _schedule_timing_conflicts(
                     exponent = None
                 if exponent is not None:
                     end = _schedule_instruction_end(start, length, exponent)
-                    if duration is not None and _time_after(end, duration):
+                    if duration is not None and (
+                        duration <= start or _time_after(end, duration)
+                    ):
                         return True
                     for bit in qubits:
-                        explicit_ends[bit] = end
-        for bit in qubits:
+                        explicit_intervals[bit] = start, end
+        for bit in wires:
             last_starts[bit] = max(start, last_starts.get(bit, 0))
     return False
 
@@ -1191,7 +1219,13 @@ def restore_circuit_schedule(circuit: Any, schedule: Any) -> None:
         or (duration is not None and not _is_schedule_time(duration))
         or not isinstance(unit, str)
         or not all(_is_schedule_time(value) for value in latencies.values())
-        or _schedule_timing_conflicts(circuit, starts, duration, unit)
+        or _schedule_timing_conflicts(
+            circuit,
+            starts,
+            duration,
+            unit,
+            clbit_write_latency=latencies.get("clbit_write_latency", 0),
+        )
     ):
         raise ValueError("Invalid circuit schedule")
     slots = _load_schedule_parameter_slots(circuit, schedule.get("parameter_slots", []))
@@ -1441,8 +1475,12 @@ def _uses_measured_wires(
             or (within_readout_group and _is_measurement(operation))
         ):
             continue
-        if isinstance(operation, (IfElseOp, SwitchCaseOp)):
-            blocks, known = _statically_reachable_blocks(operation)
+        if isinstance(operation, (ForLoopOp, IfElseOp, SwitchCaseOp)):
+            if isinstance(operation, ForLoopOp):
+                blocks = () if _is_zero_trip_loop(operation) else operation.blocks
+                known = True
+            else:
+                blocks, known = _statically_reachable_blocks(operation)
             if known:
                 if not blocks:
                     continue
@@ -2031,13 +2069,49 @@ def _lower_literal_clbit_indices(expression: Any) -> Any:
     return expression
 
 
+def _neutral_store_operand(source: expr.Binary) -> expr.Expr | None:
+    """Remove a same-width Boolean or bitwise neutral literal."""
+    from qiskit.circuit.classical import types
+
+    operand, literal = source.left, source.right
+    if isinstance(operand, expr.Value):
+        operand, literal = literal, operand
+    if (
+        not isinstance(literal, expr.Value)
+        or operand.type != source.type
+        or literal.type != source.type
+        or not isinstance(literal.value, Integral)
+    ):
+        return None
+
+    op = source.op
+    constant = int(literal.value)
+    if isinstance(source.type, types.Bool):
+        if op in (expr.Binary.Op.LOGIC_AND, expr.Binary.Op.BIT_AND):
+            return operand if constant == 1 else None
+        if op in (
+            expr.Binary.Op.LOGIC_OR,
+            expr.Binary.Op.BIT_OR,
+            expr.Binary.Op.BIT_XOR,
+        ):
+            return operand if constant == 0 else None
+    if isinstance(source.type, types.Uint):
+        if op == expr.Binary.Op.BIT_AND:
+            if (
+                constant >= 0
+                and constant.bit_count() == constant.bit_length() == source.type.width
+            ):
+                return operand
+        elif op in (expr.Binary.Op.BIT_OR, expr.Binary.Op.BIT_XOR) and constant == 0:
+            return operand
+    return None
+
+
 def _is_identity_store(operation: Any) -> bool:
     """Recognize self-copies of classical memory with a fixed destination."""
     store = _classical_store_operation(operation)
     if store is None:
         return False
-
-    from qiskit.circuit.classical import expr
 
     destination = _lower_literal_clbit_indices(store.lvalue)
     if not isinstance(destination, expr.Var) or destination.standalone:
@@ -2045,15 +2119,22 @@ def _is_identity_store(operation: Any) -> bool:
     source = _lower_literal_clbit_indices(store.rvalue)
     # Applying the same Boolean negation or fixed-width complement twice
     # preserves every bit. A width change or cast in between need not.
-    while (
-        isinstance(source, expr.Unary)
-        and isinstance(source.operand, expr.Unary)
-        and source.op == source.operand.op
-        and source.op in (expr.Unary.Op.LOGIC_NOT, expr.Unary.Op.BIT_NOT)
-        and source.type == source.operand.type == source.operand.operand.type
-    ):
-        source = source.operand.operand
-    return bool(destination == source)
+    while True:
+        if (
+            isinstance(source, expr.Unary)
+            and isinstance(source.operand, expr.Unary)
+            and source.op == source.operand.op
+            and source.op in (expr.Unary.Op.LOGIC_NOT, expr.Unary.Op.BIT_NOT)
+            and source.type == source.operand.type == source.operand.operand.type
+        ):
+            source = source.operand.operand
+        elif isinstance(source, expr.Binary):
+            operand = _neutral_store_operand(source)
+            if operand is None:
+                return False
+            source = operand
+        else:
+            return bool(destination == source)
 
 
 def _reachable_measurement_blocks(operation: Any) -> tuple[Any, ...]:

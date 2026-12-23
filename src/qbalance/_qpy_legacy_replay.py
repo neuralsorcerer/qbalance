@@ -4,7 +4,7 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Remove substitution records from legacy QPY expression replays."""
+"""Normalize legacy QPY replays that cannot retain their original symbols."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ _SYMBOLIC_UNARY = {
     "sign": "sign",
     "conjugate": "conjugate",
 }
-_UNSAFE = "Cannot preserve a substitution in a legacy QPY parameter expression"
+_UNSAFE = "Cannot preserve a legacy QPY parameter expression replay"
 
 
 @dataclass(frozen=True)
@@ -66,7 +66,16 @@ class _Operation:
 type _Operand = Parameter | int | float | complex | _Operation
 
 
-def _has_substitution(expression: ParameterExpression) -> bool:
+def _needs_rebuilt_replay(expression: ParameterExpression) -> bool:
+    # Legacy SymEngine gradients keep their pre-derivative replay even when
+    # the final expression's parameter table no longer has those symbols.
+    parameters = (
+        set(expression.parameters)
+        if type(expression._symbol_expr).__module__.startswith("symengine")
+        else None
+    )
+    has_gradient = False
+    has_missing_parameter = False
     pending = [expression]
     seen: set[int] = set()
     while pending:
@@ -77,12 +86,16 @@ def _has_substitution(expression: ParameterExpression) -> bool:
         for entry in current._qpy_replay:
             if getattr(entry, "binds", None) is not None:
                 return True
-            pending.extend(
-                operand
-                for operand in (entry.lhs, entry.rhs)
-                if isinstance(operand, ParameterExpression)
-            )
-    return False
+            if parameters is not None and int(entry.op) == 13:
+                has_gradient = True
+            for operand in (entry.lhs, entry.rhs):
+                if isinstance(operand, ParameterExpression):
+                    pending.append(operand)
+                    if parameters is not None and not parameters.issuperset(
+                        operand.parameters
+                    ):
+                        has_missing_parameter = True
+    return has_gradient and has_missing_parameter
 
 
 def _number(value: Any) -> int | float | complex:
@@ -276,8 +289,8 @@ def _from_symengine(
 def normalize_legacy_replay(
     expression: ParameterExpression,
 ) -> ParameterExpression | int | float | complex:
-    """Rebuild a legacy replay without symbolic or numeric substitutions."""
-    if not _has_substitution(expression):
+    """Rebuild a legacy replay with substitutions or stale gradient symbols."""
+    if not _needs_rebuilt_replay(expression):
         return expression
     parameters = sorted(
         expression.parameters, key=lambda parameter: parameter.uuid.bytes

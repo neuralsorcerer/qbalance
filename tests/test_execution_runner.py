@@ -1280,6 +1280,78 @@ def test_aer_masked_register_store_uses_original_bits_through_aliases():
     assert runner.run_counts(backend, circuit, shots=4) == {f"{high | 2:041b}": 4}
 
 
+@pytest.mark.parametrize("width", [40, 70])
+@pytest.mark.parametrize("operation", ["bit_and", "bit_or", "bit_xor"])
+@pytest.mark.parametrize("in_place", [False, True])
+def test_aer_stores_wide_bitwise_expressions_between_registers(
+    width, operation, in_place
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr
+
+    left = ClassicalRegister(width, "left")
+    right = ClassicalRegister(width, "right")
+    destination = left if in_place else ClassicalRegister(width, "destination")
+    output = ClassicalRegister(1, "out")
+    circuit = QuantumCircuit(QuantumRegister(1), left, right)
+    if not in_place:
+        circuit.add_register(destination)
+    circuit.add_register(output)
+    a = (1 << (width - 1)) | 1
+    b = (1 << (width - 1)) | (1 << (width - 2)) | 6
+    expected = {"bit_and": a & b, "bit_or": a | b, "bit_xor": a ^ b}[operation]
+    circuit.store(left, a)
+    circuit.store(right, b)
+    circuit.store(destination, getattr(expr, operation)(left, right))
+    circuit.measure(0, output[0])
+    original = circuit.copy()
+    key = (
+        f"0 {b:0{width}b} {expected:0{width}b}"
+        if in_place
+        else f"0 {expected:0{width}b} {b:0{width}b} {a:0{width}b}"
+    )
+
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
+    ) == {key: 4}
+    assert circuit == original
+
+
+def test_aer_schedules_wide_bitwise_stores_before_overwriting_aliased_reads():
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit import Clbit
+    from qiskit.circuit.classical import expr
+
+    source = ClassicalRegister(40, "source")
+    shifted = ClassicalRegister(bits=[Clbit(), *source[:-1]], name="shifted")
+    output = ClassicalRegister(1, "out")
+    circuit = QuantumCircuit(QuantumRegister(1), source, shifted, output)
+    high = 1 << 39
+    circuit.store(source, high | 1)
+    circuit.store(source, expr.bit_or(source, shifted))
+    circuit.measure(0, output[0])
+    backend = aer.AerSimulator(max_parallel_threads=1)
+    (submitted,) = runner._prepare_aer_classical_circuits(backend, [circuit])
+
+    assert submitted.clbits == circuit.clbits
+    assert submitted.cregs == circuit.cregs
+    assert runner.run_counts(backend, circuit, shots=4) == {f"{high | 3:042b}": 4}
+
+
+def test_aer_does_not_lower_a_multi_source_store_with_cyclic_aliases():
+    from qiskit import ClassicalRegister, QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    source = ClassicalRegister(40, "source")
+    rotated = ClassicalRegister(bits=[*source[1:], source[0]], name="rotated")
+    circuit = QuantumCircuit(source, rotated)
+    circuit.store(source, expr.bit_or(source, rotated))
+
+    assert runner._aer_wide_register_store(circuit.data[0].operation) is None
+
+
 @pytest.mark.parametrize("layout", ["chain", "cycle", "mixed"])
 @pytest.mark.parametrize("complement", [False, True])
 def test_aer_wide_store_reads_original_overlapping_register_bits(layout, complement):
@@ -2285,6 +2357,110 @@ def test_affected_aer_skips_unsupported_inactive_classical_flow(
     original = circuit.copy()
 
     assert runner.run_counts(aer.AerSimulator(), circuit, shots=4) == {"01": 4}
+    assert circuit == original
+
+
+@pytest.mark.parametrize(
+    ("control", "use_standalone"),
+    [
+        ("if", True),
+        ("true_if_else", False),
+        ("false_if_else", True),
+        ("while", True),
+    ],
+)
+def test_aer_resolves_computed_constant_conditions_before_submission(
+    control, use_standalone
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Instruction
+    from qiskit.circuit.classical import expr
+
+    circuit = QuantumCircuit(1, 1)
+    flag = circuit.add_var("flag", False) if use_standalone else circuit.clbits[0]
+    always_true = expr.logic_or(True, flag)
+    always_false = expr.logic_and(False, flag)
+    unsupported = Instruction("unsupported_dead_operation", 1, 0, [])
+    if control == "if":
+        with circuit.if_test(always_true):
+            circuit.x(0)
+    elif control == "while":
+        with circuit.while_loop(always_true):
+            circuit.x(0)
+            circuit.break_loop()
+    elif control == "true_if_else":
+        with circuit.if_test(always_true) as otherwise:
+            circuit.x(0)
+        with otherwise:
+            circuit.append(unsupported, [0])
+    else:
+        with circuit.if_test(always_false) as otherwise:
+            circuit.append(unsupported, [0])
+        with otherwise:
+            circuit.x(0)
+    circuit.measure(0, 0)
+    original = circuit.copy()
+
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=4
+    ) == {"1": 4}
+    assert circuit == original
+
+
+def test_aer_keeps_the_guard_for_unknown_computed_conditions(monkeypatch):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    monkeypatch.setattr(aer, "__version__", "0.18.4")
+    circuit = QuantumCircuit(1, 1)
+    flag = circuit.add_var("flag", False)
+    with circuit.if_test(expr.logic_and(True, flag)):
+        circuit.x(0)
+    circuit.measure(0, 0)
+
+    with pytest.raises(ValueError, match="cannot safely execute reads of standalone"):
+        runner.run_counts(aer.AerSimulator(max_parallel_threads=1), circuit, shots=4)
+
+
+@pytest.mark.parametrize("selection", ["named", "default", "standalone_bool"])
+@pytest.mark.parametrize("in_loop", [False, True])
+def test_aer_resolves_computed_constant_switches_before_submission(selection, in_loop):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Instruction
+    from qiskit.circuit.classical import expr
+
+    circuit = QuantumCircuit(1, 1)
+    if selection == "standalone_bool":
+        selector = expr.logic_or(True, circuit.add_var("flag", False))
+        dead_label, live_label = False, True
+    else:
+        selector = expr.bit_or(expr.lift(2), 1)
+        dead_label, live_label = 0, 3
+
+    def append_switch():
+        with circuit.switch(selector, label="computed_switch") as case:
+            with case(dead_label):
+                circuit.append(Instruction("unsupported_dead_case", 1, 0, []), [0])
+            with case(case.DEFAULT if selection == "default" else live_label):
+                circuit.x(0)
+                if in_loop:
+                    circuit.break_loop()
+
+    if in_loop:
+        with circuit.for_loop(range(2)):
+            append_switch()
+            circuit.x(0)
+    else:
+        append_switch()
+    circuit.measure(0, 0)
+    original = circuit.copy()
+
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=4
+    ) == {"1": 4}
     assert circuit == original
 
 

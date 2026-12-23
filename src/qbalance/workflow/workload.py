@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from importlib.metadata import Distribution, entry_points
 from itertools import groupby
-from numbers import Integral
+from numbers import Integral, Number
 from operator import itemgetter
 from pathlib import Path
 from statistics import mean
@@ -89,7 +89,7 @@ from qbalance.errors import QBalanceError, error_message
 from qbalance.execution.ensemble import run_ensemble
 from qbalance.logging import get_logger
 from qbalance.mitigation.zne import parity_expectation_value
-from qbalance.objectives import Objective, default_objective
+from qbalance.objectives import Objective, _custom_term_totals, default_objective
 from qbalance.search import BanditSearcher, default_candidate_strategies, pareto_front
 from qbalance.strategies import Strategy, StrategySpec, coerce_strategy_specs
 from qbalance.transpile.noise_aware_layout import _physical_qubit_count
@@ -482,10 +482,20 @@ class BalancedWorkload:
         dataset = copy.copy(self.dataset)
         dataset._verify_root()
         dataset.records = copy.deepcopy(dataset.records)
+        # Objective has already converted usable numeric weights to native
+        # values. Record the remaining non-native numbers as skipped in JSON.
+        weights = {
+            key: (
+                None
+                if isinstance(value, Number) and not isinstance(value, (int, float))
+                else value
+            )
+            for key, value in self.objective.weights.items()
+        }
         results = {
             "backend_spec": _require_backend_spec(self.backend_spec),
             "dataset_index_sha256": None,
-            "objective": dict(self.objective.weights),
+            "objective": weights,
             "selections": {
                 name: {"spec": s.spec.model_dump(), "metrics": s.metrics}
                 for name, s in self.selections.items()
@@ -1540,15 +1550,25 @@ def _shared_term_delta(
     Subtract before multiplying, and round only the final reported delta.
     """
     if type(objective)._terms is not Objective._terms:
-        # Custom objectives define their own terms. Comparing raw metrics
-        # against the base weights would discard that transformation.
-        first_terms = _objective_metric_terms(objective, baseline)
-        second_terms = _objective_metric_terms(objective, selected)
+        # Compare the custom contributions before rounding their shared totals.
+        shared_names = set(shared)
+
+        def exact_terms(metrics: Mapping[str, Any]) -> dict[str, Fraction]:
+            measured = {
+                key: value
+                for key, value in metrics.items()
+                if key not in _OBJECTIVE_METADATA_KEYS
+            }
+            return _custom_term_totals(
+                (key, term)
+                for key, term in objective._terms(measured)
+                if key in shared_names
+            )
+
+        first_terms = exact_terms(baseline)
+        second_terms = exact_terms(selected)
         return sum(
-            (
-                Fraction(second_terms[key]) - Fraction(first_terms[key])
-                for key in shared
-            ),
+            (second_terms[key] - first_terms[key] for key in shared_names),
             Fraction(),
         )
 
@@ -1983,7 +2003,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 
 # Bump when compilation output, cache keys, or artifact transport changes.
-_COMPILE_CACHE_VERSION = 99
+_COMPILE_CACHE_VERSION = 105
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:

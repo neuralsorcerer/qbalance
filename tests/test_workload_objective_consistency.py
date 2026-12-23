@@ -68,6 +68,49 @@ def test_adjust_compares_custom_objective_terms_in_the_regression_guard(
     assert "no finite contribution" not in caplog.text
 
 
+@pytest.mark.parametrize("allow_regression", [False, True])
+@pytest.mark.parametrize("two_qubit_ops", [1, 2**56])
+def test_adjust_combines_custom_contributions_with_the_same_term_name(
+    measured_workload, monkeypatch, allow_regression, two_qubit_ops
+):
+    class CostObjective(Objective):
+        def _terms(self, metrics):
+            yield "operation_cost", float(metrics["depth"])
+            yield "operation_cost", float(metrics["two_qubit_ops"])
+            if "candidate_bonus" in metrics:
+                yield "candidate_bonus", metrics["candidate_bonus"]
+
+    baseline = StrategySpec(optimization_level=1, routing_method="sabre")
+    candidate = StrategySpec(optimization_level=0)
+
+    def compile_for_score(circuit, backend, spec, **options):
+        metrics = {"depth": 2, "two_qubit_ops": two_qubit_ops}
+        if spec == candidate:
+            metrics.update(depth=5, candidate_bonus=-10.0)
+        return [circuit], metrics
+
+    monkeypatch.setattr(workload, "_compile_cached", compile_for_score)
+    result = measured_workload.adjust(
+        objective=CostObjective({}),
+        strategies=[candidate],
+        allow_regression=allow_regression,
+    )
+
+    diagnostics = result.selection_diagnostics()["trial"]
+    expected_spec = candidate if allow_regression else baseline
+    assert result.selections["trial"].spec == expected_spec
+    assert diagnostics["objective_terms"]["baseline"] == {
+        "operation_cost": float(two_qubit_ops + 2)
+    }
+    assert diagnostics["objective_delta"] == (3.0 if allow_regression else 0.0)
+    trial = result.candidate_rankings()["trial"][0]
+    assert trial["objective_score"] == float(two_qubit_ops - 5)
+    assert trial["objective_terms"] == {
+        "operation_cost": float(two_qubit_ops + 5),
+        "candidate_bonus": -10.0,
+    }
+
+
 def test_adjust_preserves_the_backend_used_when_retargeted_during_selection(
     measured_workload, tmp_path
 ):
@@ -394,6 +437,34 @@ def test_workload_saves_an_objective_with_float_coercible_weights(
     result.save(output)
     restored = workload.load_balanced_workload(output)
     assert restored.objective.weights == {"depth": 2.0}
+    assert restored.selection_diagnostics() == result.selection_diagnostics()
+    assert restored.candidate_rankings() == result.candidate_rankings()
+
+
+@pytest.mark.parametrize(
+    "weight",
+    [Decimal("NaN"), Decimal("1e400"), Fraction(10**400)],
+    ids=["decimal-nan", "decimal-overflow", "fraction-overflow"],
+)
+def test_workload_saves_an_objective_with_unusable_numeric_weights(
+    measured_workload, tmp_path, weight
+):
+    objective = Objective({"depth": 2.0, "estimated_error": weight, "note": "skipped"})
+    result = measured_workload.adjust(
+        objective=objective,
+        strategies=[StrategySpec(optimization_level=0)],
+        cache_root=tmp_path / "cache",
+    )
+    assert result.objective.weights["estimated_error"] is weight
+
+    output = tmp_path / "results"
+    result.save(output)
+    restored = workload.load_balanced_workload(output)
+    assert restored.objective.weights == {
+        "depth": 2.0,
+        "estimated_error": None,
+        "note": "skipped",
+    }
     assert restored.selection_diagnostics() == result.selection_diagnostics()
     assert restored.candidate_rankings() == result.candidate_rankings()
 

@@ -86,17 +86,15 @@ def _replace_parameters(value: Any, mapping: dict[Any, Any]) -> Any:
     return value.subs(used) if used else value
 
 
-def _remap_tuple(
-    value: tuple[Any, ...], path: str, remap: Callable[[Any, str], Any]
-) -> tuple[Any, ...]:
+def _remap_literal_sequence(
+    value: tuple[Any, ...] | list[Any], path: str, remap: Callable[[Any, str], Any]
+) -> tuple[Any, ...] | list[Any]:
     rewritten = tuple(
         remap(item, f"{path}.{index}") for index, item in enumerate(value)
     )
-    return (
-        value
-        if all(old is new for old, new in zip(value, rewritten, strict=True))
-        else rewritten
-    )
+    if all(old is new for old, new in zip(value, rewritten, strict=True)):
+        return value
+    return list(rewritten) if isinstance(value, list) else rewritten
 
 
 def remap_operation(operation: Any, remap: Callable[[Any], Any]) -> Any:
@@ -142,10 +140,11 @@ def vector_parameter_encoder(
     lexical_binders = {parameter: parameter for parameter in loop_binders}
 
     def remap(value: Any, path: str, *, honor_scope: bool = True) -> Any:
-        if isinstance(value, tuple):
-            # Qiskit stores tuples as literal arguments. A loop binding does
-            # not rewrite vector elements stored inside them.
-            return _remap_tuple(value, path, partial(remap, honor_scope=False))
+        if isinstance(value, (tuple, list)):
+            # Loop binding does not rewrite vector elements inside literal sequences.
+            return _remap_literal_sequence(
+                value, path, partial(remap, honor_scope=False)
+            )
         if not isinstance(value, ParameterExpression):
             return value
         local = {}
@@ -248,7 +247,7 @@ def vector_parameter_decoder(
 
     def remap(value: Any, path: str) -> Any:
         if isinstance(value, tuple):
-            return _remap_tuple(value, path, remap)
+            return _remap_literal_sequence(value, path, remap)
         if not isinstance(value, ParameterExpression):
             return value
         local_records = uses.get(path, {})

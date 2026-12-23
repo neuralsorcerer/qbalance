@@ -2030,7 +2030,17 @@ def test_ensemble_checks_parity_provenance_of_every_sampled_instance(shots):
 
 
 @pytest.mark.parametrize(
-    "destination", ["bit", "register", "literal_index", "aer_store"]
+    "destination",
+    [
+        "bit",
+        "register",
+        "literal_index",
+        "aer_store",
+        "xor_false",
+        "and_true",
+        "or_false",
+        "register_bit_and",
+    ],
 )
 def test_identity_classical_store_keeps_measurement_parity_and_mitigation(destination):
     pytest.importorskip("mthree")
@@ -2050,6 +2060,14 @@ def test_identity_classical_store_keeps_measurement_parity_and_mitigation(destin
         circuit.store(expr.index(circuit.cregs[0], 0), circuit.clbits[0])
     elif destination == "aer_store":
         _append_aer_store(circuit, 0, 0, circuit.clbits[0])
+    elif destination == "xor_false":
+        circuit.store(circuit.clbits[0], expr.bit_xor(circuit.clbits[0], False))
+    elif destination == "and_true":
+        circuit.store(circuit.clbits[0], expr.logic_and(True, circuit.clbits[0]))
+    elif destination == "or_false":
+        circuit.store(circuit.clbits[0], expr.logic_or(False, circuit.clbits[0]))
+    elif destination == "register_bit_and":
+        circuit.store(circuit.cregs[0], expr.bit_and(3, circuit.cregs[0]))
     else:
         circuit.store(circuit.clbits[0], circuit.clbits[0])
 
@@ -2075,6 +2093,36 @@ def test_identity_classical_store_keeps_measurement_parity_and_mitigation(destin
     assert result.zne_error is None
     assert result.zne_realized_factors == [1.0, 3.0]
     assert result.zne_probs == {"01": 1.0}
+
+
+@pytest.mark.parametrize("runtime_operand", [False, True], ids=["mask", "runtime"])
+def test_non_neutral_store_does_not_keep_measurement_provenance(runtime_operand):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    circuit = QuantumCircuit(1, 2)
+    scratch, readout = circuit.clbits
+    circuit.x(0)
+    circuit.measure(0, readout)
+    if runtime_operand:
+        circuit.store(scratch, True)
+        circuit.store(readout, expr.bit_xor(readout, scratch))
+    else:
+        register = circuit.cregs[0]
+        circuit.store(register, expr.bit_and(register, 1))
+
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1),
+        [circuit],
+        {},
+        shots=8,
+        seed=0,
+        zne_factors=(1, 3),
+    )
+    assert result.counts == ({"01": 8} if runtime_operand else {"00": 8})
+    assert result.parity_clbits == ()
+    assert "all measurements are terminal" in result.zne_error
 
 
 def test_parity_ignores_a_measurement_slot_overwritten_in_every_shot():

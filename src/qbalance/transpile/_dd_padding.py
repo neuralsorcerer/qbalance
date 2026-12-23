@@ -29,7 +29,7 @@ from qiskit.transpiler.passes import (
 )
 
 from qbalance.transpile._target_aliases import (
-    RestoreTimedNativeGates,
+    SelectTimedNativeGates,
     TargetGateNames,
     _uses_legacy_open_cx_registration,
 )
@@ -80,7 +80,7 @@ def prepare_global_target_durations(target: Any) -> InstructionDurations | None:
 def _recorded_scheduler_run(
     task: Any,
     scheduler: type[ALAPScheduleAnalysis] | type[ASAPScheduleAnalysis],
-    calibration_target: Any,
+    calibration: TargetGateNames | None,
 ) -> Callable[[DAGCircuit], Any]:
     run = task.run
     # Provider subclasses can inherit both methods or supply their own
@@ -91,18 +91,32 @@ def _recorded_scheduler_run(
         and getattr(task._get_node_duration, "__func__", None)
         is scheduler._get_node_duration
     )
-    if uses_standard_timing and calibration_target is not None:
+    if (
+        uses_standard_timing
+        and calibration is not None
+        and calibration._target is not None
+    ):
         # A prerequisite runs only for the scheduler whose branch executes.
         task.requires.insert(
-            0, RestoreTimedNativeGates(calibration_target, task.durations)
+            0,
+            SelectTimedNativeGates(
+                calibration._target, calibration._aliases, task.durations
+            ),
         )
 
     @wraps(run)
     def record(dag: DAGCircuit) -> Any:
-        result = run(dag)
-        task.property_set[SCHEDULING_DURATIONS] = (
-            task.durations if uses_standard_timing else None
-        )
+        durations = task.durations if uses_standard_timing else None
+        if isinstance(durations, InstructionDurations):
+            # Older stock schedulers reject even fully bound expressions.
+            task.durations = BoundScheduleDurations(durations)
+            try:
+                result = run(dag)
+            finally:
+                task.durations = durations
+        else:
+            result = run(dag)
+        task.property_set[SCHEDULING_DURATIONS] = durations
         return result
 
     return record
@@ -112,7 +126,7 @@ def record_preset_scheduling_durations(manager: Any) -> None:
     """Record the duration table from the preset scheduler that executes."""
     tasks = []
     schedulers = []
-    calibration_target = None
+    calibration = None
     for name in ("pre_scheduling", "scheduling", "post_scheduling"):
         stage = getattr(manager, name, None)
         controller = getattr(stage, "to_flow_controller", None)
@@ -123,7 +137,7 @@ def record_preset_scheduling_durations(manager: Any) -> None:
         if isinstance(task, BaseController):
             tasks.extend(getattr(task, "tasks", ()))
         elif type(task) is TargetGateNames and task._calibrate:
-            calibration_target = task._target
+            calibration = task
         elif isinstance(
             task, (ALAPScheduleAnalysis, ASAPScheduleAnalysis)
         ) and not getattr(task, "_qbalance_records_durations", False):
@@ -134,7 +148,7 @@ def record_preset_scheduling_durations(manager: Any) -> None:
             if isinstance(task, ALAPScheduleAnalysis)
             else ASAPScheduleAnalysis
         )
-        task.run = _recorded_scheduler_run(task, scheduler, calibration_target)
+        task.run = _recorded_scheduler_run(task, scheduler, calibration)
         task._qbalance_records_durations = True
 
 
@@ -183,7 +197,7 @@ class _SuppressionDurations(InstructionDurations):
 
 
 class BoundScheduleDurations(InstructionDurations):
-    """Resolve bound results from the duration lookup used for rescheduling."""
+    """Resolve bound expressions returned by the effective duration table."""
 
     def __init__(self, durations: InstructionDurations) -> None:
         super().__init__(durations, dt=durations.dt)

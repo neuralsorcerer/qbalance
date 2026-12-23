@@ -103,8 +103,14 @@ def _matches_carrier(value: Any, restored: Any) -> bool:
     return False
 
 
-def decode_scalar_argument(value: Any, record: Any) -> Any:
-    if not isinstance(record, list) or not record:
+def decode_scalar_argument(
+    value: Any, record: Any, *, numpy_float_only: bool = False
+) -> Any:
+    if (
+        not isinstance(record, list)
+        or not record
+        or (numpy_float_only and record[0] != "numpy")
+    ):
         raise ValueError(_INVALID)
     result: Any
     try:
@@ -124,6 +130,7 @@ def decode_scalar_argument(value: Any, record: Any) -> Any:
                 dtype = np.dtype(dtype_name)
                 if (
                     dtype.type not in _NUMPY_SCALARS
+                    or (numpy_float_only and dtype.kind != "f")
                     or len(encoded) != dtype.itemsize * 2
                 ):
                     raise ValueError(_INVALID)

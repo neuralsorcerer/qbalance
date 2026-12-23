@@ -220,6 +220,44 @@ def python_variable_control_header(
         file_obj.seek(start)
 
 
+def python_qft_base_header(
+    file_obj: BinaryIO, custom_operations: dict[str, Any]
+) -> tuple[int, str | None] | None:
+    """Read the width and label of a native QFT base with no operands."""
+    if "QFTGate" in custom_operations:
+        return None
+    start = file_obj.tell()
+    try:
+        header = file_obj.read(_INSTRUCTION.size)
+        if len(header) != _INSTRUCTION.size:
+            return None
+        (
+            name_size,
+            label_size,
+            params,
+            qubits,
+            clbits,
+            extras,
+            size,
+            value,
+            controls,
+            state,
+        ) = _INSTRUCTION.unpack(header)
+        if (
+            not qubits
+            or any((params, clbits, extras, size, value, controls, state))
+            or name_size != len(b"QFTGate")
+            or file_obj.read(name_size) != b"QFTGate"
+        ):
+            return None
+        label = file_obj.read(label_size)
+        if len(label) != label_size:
+            return None
+        return qubits, label.decode("utf-8") if label else None
+    finally:
+        file_obj.seek(start)
+
+
 def native_control_template(operation: Any) -> Any | None:
     """Return the exact closed gate template for a supported control family."""
     gate = getattr(operation, "base_class", None)
