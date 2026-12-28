@@ -68,7 +68,7 @@ def _decode_finite_longdouble(payload: str) -> np.longdouble:
             or exponent + width > limits.maxexp
         ):
             raise ValueError(_LONGDOUBLE_PRECISION)
-        result = np.ldexp(np.longdouble(str(significand)), exponent)
+        result = np.longdouble(np.ldexp(np.longdouble(str(significand)), exponent))
     else:
         result = np.longdouble("-0" if payload.startswith("-") else "0")
     if not np.isfinite(result) or _encode_finite_longdouble(result) != payload:

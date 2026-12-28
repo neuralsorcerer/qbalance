@@ -199,7 +199,11 @@ def test_dataset_preserves_finite_numpy_longdouble_instruction_arguments(
     limits = np.finfo(np.longdouble)
 
     def program(first, zero):
-        values = (first, zero, -limits.max, limits.smallest_subnormal)
+        # NumPy may use float64 for constants on hosts with binary64 longdouble.
+        values = tuple(
+            np.longdouble(value)
+            for value in (first, zero, -limits.max, limits.smallest_subnormal)
+        )
         body = QuantumCircuit(1, name="implementation")
         body.x(0)
         operation = Instruction(
