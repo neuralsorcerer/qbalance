@@ -267,10 +267,13 @@ class CircuitDataset:
         """Yield the records in dataset order."""
         yield from self.records
 
-    def _verify_root(self) -> None:
+    def _verify_root(self, root: Path | None = None) -> None:
         if self._root_identity is not None:
             _verify_directory_identity(
-                self.root, DATASET_INDEX, self._root_identity, "Dataset"
+                self.root if root is None else root,
+                DATASET_INDEX,
+                self._root_identity,
+                "Dataset",
             )
 
     def _view(self, records: list[CircuitRecord]) -> "CircuitDataset":
@@ -296,6 +299,8 @@ class CircuitDataset:
 
         A QPY artifact holding several circuits contributes its first one.
         Timing information in the index is restored after deserialization.
+        The record list, relative root, and QASM include lookup are captured
+        before loading the first circuit.
 
         Returns:
             One circuit per record.
@@ -306,7 +311,14 @@ class CircuitDataset:
                 missing, unreadable, or empty.  The message names the record.
                 Also raised when the loaded dataset's directory or index changes.
         """
-        self._verify_root()
+        root = Path(self.root).absolute()
+        records = tuple(self.records)
+        include_cwd = self._qasm_include_cwd
+        implicit_include_cwd = include_cwd is None
+        if implicit_include_cwd and any(record.format == "qasm" for record in records):
+            with suppress(OSError):
+                include_cwd = Path.cwd()
+        self._verify_root(root)
         try:
             # ``from`` imports the submodule: ``qiskit.qpy`` is only an
             # attribute once something has imported it, which qiskit 2.0
@@ -316,8 +328,8 @@ class CircuitDataset:
             raise OptionalDependencyError("qiskit is required to load circuits") from e
 
         circuits: List[Any] = []
-        for index, rec in enumerate(self.records):
-            path = self.root / rec.artifact
+        for index, rec in enumerate(records):
+            path = root / rec.artifact
             if rec.format not in ("qpy", "qasm"):
                 raise ValueError(f"Unknown circuit format: {rec.format}")
 
@@ -344,21 +356,26 @@ class CircuitDataset:
                             loaded = load_qpy(qpy, f)
                     else:
                         loaded = load_qpy(qpy, BytesIO(payload))
-                elif payload is None and self._qasm_include_cwd is None:
-                    # Read the same literal path that the index validated.
-                    loaded = [QuantumCircuit.from_qasm_file(str(path.absolute()))]
                 else:
-                    loaded = [
-                        _load_qasm_snapshot(
-                            path.read_bytes() if payload is None else payload,
-                            path,
-                            include_cwd=self._qasm_include_cwd,
-                        )
-                    ]
+                    use_file_loader = payload is None and implicit_include_cwd
+                    if use_file_loader and include_cwd is not None:
+                        use_file_loader = False
+                        with suppress(OSError):
+                            use_file_loader = include_cwd == Path.cwd()
+                    if use_file_loader:
+                        loaded = [QuantumCircuit.from_qasm_file(str(path))]
+                    else:
+                        loaded = [
+                            _load_qasm_snapshot(
+                                path.read_bytes() if payload is None else payload,
+                                path,
+                                include_cwd=include_cwd,
+                            )
+                        ]
                 if loaded and rec.schedule is not None:
                     restore_circuit_schedule(loaded[0], rec.schedule)
             except Exception as e:
-                self._verify_root()
+                self._verify_root(root)
                 raise ValueError(
                     f"Record at index {index} ({rec.name!r}) has an unreadable "
                     f"{rec.format} artifact {rec.artifact!r}: {e}"
@@ -381,7 +398,7 @@ class CircuitDataset:
                     digest, includes
                 )
             circuits.append(loaded[0])
-        self._verify_root()
+        self._verify_root(root)
         return circuits
 
     def split(
@@ -733,9 +750,13 @@ def _save_dataset(
     except Exception as e:  # pragma: no cover
         raise OptionalDependencyError("qiskit is required to save circuits") from e
 
+    # Capture membership and copy record metadata before any QPY write can
+    # call back into code that uses or changes the caller's collections.
+    circuits = tuple(circuits)
     md: List[Any] = list(metadata) if metadata is not None else [None] * len(circuits)
     if len(md) != len(circuits):
         raise ValueError("metadata must have the same length as circuits.")
+    record_metadata = [_normalize_metadata_entry(i, m) for i, m in enumerate(md)]
 
     # Assembled beside dataset_dir and swapped in at the end, so a failure
     # leaves no partial dataset and keeps an existing one intact.
@@ -746,15 +767,15 @@ def _save_dataset(
         used_names: set[str] = set()
         used_artifacts: set[str] = set()
 
-        for i, (qc, m) in enumerate(zip(circuits, md)):
+        for i, (qc, metadata_entry) in enumerate(
+            zip(circuits, record_metadata, strict=True)
+        ):
             raw_name = getattr(qc, "name", None)
             base_name = f"circuit_{i}" if raw_name is None else str(raw_name)
             if not base_name:
                 base_name = f"circuit_{i}"
             name = _build_unique_name(base_name, used_names)
             used_names.add(name)
-
-            record_metadata = _normalize_metadata_entry(i, m)
 
             safe_stem = _sanitize_artifact_stem(name, fallback=f"circuit_{i}")
             artifact = _build_unique_artifact(safe_stem, used_artifacts)
@@ -776,7 +797,7 @@ def _save_dataset(
                     name=name,
                     artifact=artifact,
                     format="qpy",
-                    metadata=record_metadata,
+                    metadata=metadata_entry,
                     schedule=schedule,
                     artifact_sha256=digest if schedule is None else None,
                 )

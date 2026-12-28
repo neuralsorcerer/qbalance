@@ -123,6 +123,54 @@ def test_qpy_preserves_numpy_loop_indices_that_can_bind(legacy, mixed):
     )
 
 
+@pytest.mark.parametrize(
+    "indices",
+    [
+        range(2, 3, 1 << 63),
+        range(2, -2, -(1 << 63) - 1),
+        range(0, 0, 1 << 63),
+        range(-5, 1 << 63, 1 << 62),
+    ],
+    ids=["wide-step", "wide-negative-step", "empty", "wide-stop"],
+)
+def test_qpy_preserves_wide_ranges_with_representable_loop_indices(indices):
+    parameter = Parameter("iteration")
+    body = QuantumCircuit(1, name="iteration")
+    body.ry(parameter, 0)
+
+    def program(indexset):
+        circuit = QuantumCircuit(1, name="range_loop")
+        circuit.append(ForLoopOp(indexset, parameter, body, label="sweep"), [0])
+        return circuit
+
+    def bound_angles(circuit):
+        unrolled = PassManager(UnrollForLoops()).run(circuit)
+        return [entry.operation.params[0] for entry in unrolled.data]
+
+    source = program(indices)
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    stream.seek(0)
+    (stock,) = qpy.load(stream)
+    assert tuple(stock.data[0].operation.params[0]) == tuple(indices)
+    assert bound_angles(stock) == bound_angles(source)
+
+    stream.seek(0)
+    (restored,) = load_qpy(qpy, stream)
+    operation = restored.data[0].operation
+    assert operation.label == "sweep"
+    result = operation.params[0]
+    assert type(result) is range
+    assert (result.start, result.stop, result.step) == (
+        indices.start,
+        indices.stop,
+        indices.step,
+    )
+    assert bound_angles(restored) == bound_angles(source)
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(restored) != fingerprint_circuit(program(tuple(indices)))
+
+
 @pytest.mark.parametrize("retained", [False, True])
 def test_qpy_preserves_distinct_vector_sizes_for_a_loop_binder(retained):
     short = ParameterVector("index", 4)

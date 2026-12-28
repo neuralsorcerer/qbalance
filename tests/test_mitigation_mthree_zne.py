@@ -25,6 +25,10 @@ def test_mthree_and_zne(monkeypatch):
 
     mthree = types.ModuleType("mthree")
 
+    class Quasi(dict):
+        def nearest_probability_distribution(self):
+            return dict(self)
+
     class Mit:
         def __init__(self, backend):
 
@@ -39,11 +43,7 @@ def test_mthree_and_zne(monkeypatch):
 
             _ = measured_qubits
             s = sum(raw_counts.values())
-            return types.SimpleNamespace(
-                nearest_probability_distribution=lambda: {
-                    k: v / s for k, v in raw_counts.items()
-                }
-            )
+            return Quasi({k: v / s for k, v in raw_counts.items()})
 
     mthree.M3Mitigation = Mit
     monkeypatch.setitem(sys.modules, "mthree", mthree)
@@ -249,6 +249,37 @@ def test_zne_distinguishes_zero_from_positive_duration_literals(length):
             zne.fold_global(circuit, 3)
     else:
         assert zne.fold_global(circuit, 3).count_ops() == {"delay": 3, "measure": 1}
+
+
+@pytest.mark.parametrize("unit", ["dt", "ns"])
+@pytest.mark.parametrize("length", [0, 8])
+def test_zne_distinguishes_zero_from_positive_duration_expressions(unit, length):
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr
+
+    duration = getattr(Duration, unit)
+    circuit = QuantumCircuit(1, 1)
+    circuit.delay(expr.sub(duration(2 + length), duration(2)), 0)
+    circuit.measure(0, 0)
+
+    if length == 0:
+        with pytest.raises(ValueError, match="no foldable quantum operations"):
+            zne.fold_global(circuit, 3)
+    else:
+        assert zne.fold_global(circuit, 3).count_ops() == {"delay": 3, "measure": 1}
+
+
+def test_zne_folds_positive_fractional_ticks_before_scheduling():
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr
+
+    circuit = QuantumCircuit(1, 1)
+    circuit.delay(expr.mul(Duration.dt(1), 0.25), 0)
+    circuit.measure(0, 0)
+
+    assert zne.fold_global(circuit, 3).count_ops() == {"delay": 3, "measure": 1}
 
 
 def test_ensemble_rejects_text_mthree_flag_before_running():
@@ -780,6 +811,290 @@ def test_shifted_register_switch_resolves_conditional_readout():
     )
 
 
+@pytest.mark.parametrize("widened", [False, True], ids=["same-width", "widened"])
+def test_left_shift_store_keeps_zero_padding_out_of_conditional_readout(widened):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit
+    from qiskit.circuit.classical import expr, types
+
+    from qbalance.execution.ensemble import run_ensemble
+
+    circuit = QuantumCircuit(3)
+    source = ClassicalRegister(2, "source")
+    output = ClassicalRegister(3 if widened else 2, "output")
+    circuit.add_register(source, output)
+    circuit.h(0)
+    circuit.h(1)
+    circuit.x(2)
+    circuit.measure([0, 1], source)
+
+    condition = source[0] if widened else source[1]
+    measured = output[2] if widened else output[0]
+    shifted = expr.shift_left(source, 1)
+    stored = expr.cast(shifted, types.Uint(len(output))) if widened else shifted
+    with circuit.if_test((condition, 0)) as otherwise:
+        circuit.store(output, stored)
+    with otherwise:
+        circuit.measure(2, measured)
+
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1), [circuit], {}, shots=256, seed=4
+    )
+    expected_keys = (
+        {"000 00", "000 10", "100 01", "100 11"}
+        if widened
+        else {"00 00", "10 01", "01 10", "01 11"}
+    )
+    assert set(result.counts) == expected_keys
+    assert result.parity_error is None
+    assert result.parity_clbits == (0, 1, circuit.find_bit(measured).index)
+    unpaired = -2 if widened else -1
+    expected = (
+        sum((-1) ** int(key[unpaired]) * count for key, count in result.counts.items())
+        / 256
+    )
+    assert (
+        zne.parity_expectation_value(result.counts, clbits=result.parity_clbits)
+        == expected
+    )
+
+
+@pytest.mark.parametrize("source_low_bit", [0, 1], ids=["store-one", "store-zero"])
+def test_unsigned_complement_store_tracks_branch_known_bit(source_low_bit):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    from qbalance.execution.ensemble import run_ensemble
+
+    circuit = QuantumCircuit(3)
+    source = ClassicalRegister(2, "source")
+    output = ClassicalRegister(2, "output")
+    circuit.add_register(source, output)
+    circuit.h(0)
+    circuit.h(1)
+    circuit.x(2)
+    circuit.measure([0, 1], source)
+    with circuit.if_test((source[0], source_low_bit)) as otherwise:
+        circuit.store(output, expr.bit_not(source))
+    with otherwise:
+        circuit.measure(2, output[0])
+
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1), [circuit], {}, shots=256, seed=4
+    )
+    if source_low_bit == 0:
+        assert set(result.counts) == {"11 00", "01 10", "01 01", "01 11"}
+        assert result.parity_clbits is None
+        assert result.parity_error is not None
+        assert "classical slots [2]" in result.parity_error
+    else:
+        assert set(result.counts) == {"01 00", "01 10", "00 11", "10 01"}
+        assert result.parity_clbits == (0, 1, 2)
+        assert result.parity_error is None
+        # The low source and output bits always sum to one. The high output
+        # bit is never measured, so only the high source bit varies parity.
+        expected = (
+            sum(
+                (-1) ** (1 + int(key[-2])) * count
+                for key, count in result.counts.items()
+            )
+            / 256
+        )
+        assert (
+            zne.parity_expectation_value(result.counts, clbits=result.parity_clbits)
+            == expected
+        )
+
+
+@pytest.mark.parametrize(
+    ("operator", "mask", "source_low_bit", "expected_keys", "conflict"),
+    [
+        ("bit_and", 2, 1, {"01 00", "01 10", "10 11", "00 01"}, False),
+        ("bit_or", 2, 0, {"10 00", "10 10", "01 11", "01 01"}, False),
+        ("bit_xor", 1, 1, {"01 00", "01 10", "10 11", "00 01"}, False),
+        ("bit_or", 1, 0, {"01 00", "11 10", "01 11", "01 01"}, True),
+    ],
+    ids=["and-forces-zero", "or-preserves-zero", "xor-flips-to-zero", "or-forces-one"],
+)
+def test_masked_register_store_tracks_known_destination_bit(
+    operator, mask, source_low_bit, expected_keys, conflict
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit
+    from qiskit.circuit.classical import expr
+
+    from qbalance.execution.ensemble import run_ensemble
+
+    circuit = QuantumCircuit(3)
+    source = ClassicalRegister(2, "source")
+    output = ClassicalRegister(2, "output")
+    circuit.add_register(source, output)
+    circuit.h(0)
+    circuit.h(1)
+    circuit.x(2)
+    circuit.measure([0, 1], source)
+    with circuit.if_test((source[0], source_low_bit)) as otherwise:
+        circuit.store(output, getattr(expr, operator)(source, mask))
+    with otherwise:
+        circuit.measure(2, output[0])
+
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1), [circuit], {}, shots=256, seed=4
+    )
+    assert set(result.counts) == expected_keys
+    if conflict:
+        assert result.parity_error is not None
+        assert "classical slots [2]" in result.parity_error
+        return
+    assert result.parity_clbits == (0, 1, 2)
+    assert result.parity_error is None
+    # The two low bits agree if the Store selects zero and differ otherwise.
+    expected = (
+        sum(
+            (-1) ** (source_low_bit + int(key[-2])) * count
+            for key, count in result.counts.items()
+        )
+        / 256
+    )
+    assert zne.parity_expectation_value(result.counts, clbits=result.parity_clbits) == (
+        expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("operation", "expected_keys"),
+    [
+        ("left-shift", {"10 00", "10 10", "00 01", "00 11"}),
+        ("right-shift", {"01 00", "01 01", "00 10", "00 11"}),
+        ("widen", {"100 00", "100 10", "010 01", "000 11"}),
+        ("narrow-and-widen", {"010 00", "010 10", "001 01", "001 11"}),
+        ("shifted-one", {"10 00", "10 01", "10 10", "10 11"}),
+    ],
+)
+def test_computed_register_store_keeps_width_and_shift_semantics(
+    operation, expected_keys
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit
+    from qiskit.circuit.classical import expr, types
+
+    from qbalance.execution.ensemble import run_ensemble
+
+    circuit = QuantumCircuit(3)
+    source = ClassicalRegister(2, "source")
+    output = ClassicalRegister(
+        3 if operation in ("widen", "narrow-and-widen") else 2, "output"
+    )
+    circuit.add_register(source, output)
+    circuit.h(0)
+    circuit.h(1)
+    circuit.x(2)
+    circuit.measure([0, 1], source)
+
+    selector = 0
+    measured = 1
+    if operation == "right-shift":
+        stored = expr.shift_right(expr.bit_xor(source, 2), 1)
+        selector = 1
+        measured = 0
+    elif operation == "widen":
+        stored = expr.cast(expr.bit_not(source), types.Uint(3))
+        measured = 2
+    elif operation == "narrow-and-widen":
+        clipped = expr.cast(expr.bit_or(source, 2), types.Uint(1))
+        stored = expr.cast(clipped, types.Uint(3))
+    else:
+        stored = expr.shift_left(expr.bit_xor(source, 1), 1)
+
+    selector_value = int(operation != "shifted-one")
+    with circuit.if_test((source[selector], selector_value)) as otherwise:
+        circuit.store(output, stored)
+    with otherwise:
+        circuit.measure(2, output[measured])
+
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1), [circuit], {}, shots=256, seed=4
+    )
+    assert set(result.counts) == expected_keys
+    if operation == "shifted-one":
+        assert result.parity_clbits is None
+        assert result.parity_error is not None
+        assert "classical slots [3]" in result.parity_error
+        return
+    assert result.parity_clbits == (0, 1, circuit.find_bit(output[measured]).index)
+    assert result.parity_error is None
+    # Exactly one of the selector and conditional readout bits is set.
+    unpaired = -2 if selector == 0 else -1
+    expected = (
+        sum(
+            (-1) ** (1 + int(key[unpaired])) * count
+            for key, count in result.counts.items()
+        )
+        / 256
+    )
+    assert zne.parity_expectation_value(result.counts, clbits=result.parity_clbits) == (
+        expected
+    )
+
+
+@pytest.mark.parametrize("shifted", [False, True], ids=["widened", "shifted"])
+def test_switch_default_retains_correlation_with_one_visible_bit(shifted):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit
+    from qiskit.circuit.classical import expr, types
+
+    from qbalance.execution.ensemble import run_ensemble
+
+    circuit = QuantumCircuit(3)
+    selector = ClassicalRegister(2, "selector")
+    output = ClassicalRegister(1, "output")
+    scratch = ClassicalRegister(1, "scratch")
+    circuit.add_register(selector, output, scratch)
+    circuit.h(0)
+    circuit.h(1)
+    circuit.x(2)
+    circuit.measure([0, 1], selector)
+    if shifted:
+        value = expr.shift_right(selector, 1)
+        bit = selector[1]
+    else:
+        value = expr.cast(expr.cast(selector, types.Uint(1)), types.Uint(2))
+        bit = selector[0]
+
+    with circuit.switch(value) as case:
+        with case(2):
+            circuit.store(output[0], True)
+        with case(case.DEFAULT):
+            with circuit.if_test((bit, 1)):
+                circuit.store(scratch[0], True)
+            with circuit.if_test((bit, 1)) as otherwise:
+                circuit.measure(2, output[0])
+            with otherwise:
+                circuit.store(output[0], scratch[0])
+
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1), [circuit], {}, shots=256, seed=4
+    )
+    expected_keys = (
+        {"0 0 00", "0 0 01", "1 1 10", "1 1 11"}
+        if shifted
+        else {"0 0 00", "0 0 10", "1 1 01", "1 1 11"}
+    )
+    assert set(result.counts) == expected_keys
+    assert result.parity_clbits == (0, 1, 2)
+    assert result.parity_error is None
+    unpaired = -1 if shifted else -2
+    expected = (
+        sum((-1) ** int(key[unpaired]) * count for key, count in result.counts.items())
+        / 256
+    )
+    assert (
+        zne.parity_expectation_value(result.counts, clbits=result.parity_clbits)
+        == expected
+    )
+
+
 @pytest.mark.parametrize("control", ["if", "switch"])
 @pytest.mark.parametrize(
     ("operator", "mask", "matching", "outcomes"),
@@ -1199,6 +1514,52 @@ def _fixed_rx_simulator(angle, name):
     target.add_instruction(RXGate(angle), {(0,): None}, name=name)
     target.add_instruction(Measure(), {(0,): None})
     return _simulator_for_target(target)
+
+
+@pytest.mark.parametrize("target_width", [2, 3], ids=["preset", "in-place"])
+@pytest.mark.parametrize("local_override", [False, True], ids=["global", "mixed"])
+def test_zne_rebases_inverses_with_global_target_timings(target_width, local_override):
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure, Parameter
+    from qiskit.circuit.library import RZGate, SXGate
+    from qiskit.quantum_info import Operator
+    from qiskit.transpiler import InstructionProperties, Target
+
+    class ProviderTarget(Target):
+        pass
+
+    target = ProviderTarget(num_qubits=target_width, dt=1e-9)
+    target.add_instruction(SXGate(), {None: InstructionProperties(duration=8e-9)})
+    rz = {None: InstructionProperties(duration=0.0)}
+    if local_override:
+        rz[(0,)] = InstructionProperties(duration=2e-9)
+    target.add_instruction(RZGate(Parameter("theta")), rz)
+    target.add_instruction(Measure(), {None: InstructionProperties(duration=9e-9)})
+    backend = _simulator_for_target(target)
+    circuit = QuantumCircuit(2, 1, global_phase=0.21)
+    circuit.sx(1)
+    circuit.sx(1)
+    circuit.measure(1, 0)
+    authored = circuit.copy()
+
+    folded = zne.fold_global_for_backend(circuit, backend, 3)
+
+    assert circuit == authored
+    assert (folded.num_qubits, folded.num_clbits) == (2, 1)
+    assert all(
+        target.instruction_supported(
+            operation_name=entry.operation.name,
+            qargs=tuple(folded.find_bit(bit).index for bit in entry.qubits),
+            parameters=entry.operation.params,
+        )
+        for entry in folded.data
+    )
+    expected = Operator(without_final_measurements(circuit))
+    actual = Operator(without_final_measurements(folded))
+    assert actual.data == pytest.approx(expected.data, abs=1e-14)
+    assert backend.run(folded, shots=8, seed_simulator=3).result().get_counts() == {
+        "1": 8
+    }
 
 
 @pytest.mark.parametrize("native_name", ["rx", "rx_full"])
@@ -1672,6 +2033,42 @@ def test_mitigate_twirled_counts_preserves_mass_after_quasi_cancellation(
 
     assert probs["0"] == pytest.approx(small / 3, rel=1e-15, abs=0.0)
     assert probs["1"] == 1.0
+
+
+def test_single_mthree_preserves_an_outcome_near_the_projection_cutoff(monkeypatch):
+    mthree = pytest.importorskip("mthree")
+    aer = pytest.importorskip("qiskit_aer")
+    from mthree.classes import QuasiDistribution
+    from numpy import float32
+
+    negative = float32(-0.1)
+    threshold = -float(negative) / 3
+    weights = {
+        "00": negative,
+        "01": float32(threshold),
+        "10": float32(0.5),
+        "11": float32(0.5666667),
+    }
+    monkeypatch.setattr(
+        mthree.M3Mitigation,
+        "apply_correction",
+        lambda _, counts, qubits: QuasiDistribution(
+            weights, shots=sum(counts.values())
+        ),
+    )
+
+    backend = aer.AerSimulator(max_parallel_threads=1, seed_simulator=0)
+    counts = dict.fromkeys(weights, 4)
+    direct = mthree_mod.apply_mthree_mitigation(
+        backend, counts, [0, 1], calibration_shots=16
+    )
+    ensemble = mthree_mod.mitigate_twirled_counts(
+        backend, [counts], [{}], [0, 1], calibration_shots=16
+    )
+    expected = float(weights["01"]) - threshold
+    assert expected > 0.0
+    assert direct["01"] == pytest.approx(expected, rel=1e-6, abs=0.0)
+    assert direct == ensemble
 
 
 @pytest.mark.parametrize("reverse", [False, True])

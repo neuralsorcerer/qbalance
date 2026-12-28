@@ -13,6 +13,7 @@ from qiskit.circuit.library import XGate
 from qiskit.quantum_info import Operator
 
 from qbalance import load_dataset, load_qpy_circuits, save_dataset
+from qbalance._qpy_scalar_arguments import decode_scalar_argument
 from qbalance.cache import fingerprint_circuit
 
 
@@ -143,6 +144,107 @@ def test_dataset_preserves_list_instruction_arguments(tmp_path):
     assert carrier[1][1] == () and carrier[2] == (0, False)
     assert Operator(plain).equiv(Operator(XGate()))
     assert Operator(restored).equiv(Operator(XGate()))
+
+
+@pytest.mark.parametrize(
+    ("scalar", "number", "native_type"),
+    [
+        (np.longlong, (1 << 53) + 1, np.int64),
+        (np.ulonglong, (1 << 63) + 1, np.uint64),
+    ],
+    ids=["signed", "unsigned"],
+)
+def test_dataset_preserves_numpy_long_long_instruction_scalars(
+    tmp_path, scalar, number, native_type
+):
+    def program(value):
+        body = QuantumCircuit(1, name="implementation")
+        body.x(0)
+        operation = Instruction("integer_payload", 1, 0, [(value,)])
+        operation.definition = body
+        source = QuantumCircuit(1, name="integer_aliases")
+        source.append(operation, [0])
+        return source
+
+    source = program(scalar(number))
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+    ((actual,),) = restored.data[0].operation.params
+    assert type(actual) is scalar
+    assert int(actual) == number
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(restored) != fingerprint_circuit(
+        program(scalar(number - 1))
+    )
+    if scalar is not native_type:
+        assert fingerprint_circuit(restored) != fingerprint_circuit(
+            program(native_type(number))
+        )
+
+    with (dataset.root / dataset.records[0].artifact).open("rb") as stream:
+        (stock,) = qpy.load(stream)
+    ((carrier,),) = stock.data[0].operation.params
+    assert isinstance(carrier, np.ndarray)
+    assert carrier.shape == (1,)
+    assert int(carrier[0]) == number
+    assert Operator(stock).equiv(Operator(XGate()))
+    assert Operator(restored).equiv(Operator(XGate()))
+
+
+@pytest.mark.skipif(np.longdouble is np.float64, reason="no distinct longdouble scalar")
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
+def test_dataset_preserves_finite_numpy_longdouble_instruction_arguments(
+    tmp_path, nested
+):
+    limits = np.finfo(np.longdouble)
+
+    def program(first, zero):
+        values = (first, zero, -limits.max, limits.smallest_subnormal)
+        body = QuantumCircuit(1, name="implementation")
+        body.x(0)
+        operation = Instruction(
+            "real_payload", 1, 0, [values] if nested else list(values)
+        )
+        operation.definition = body
+        source = QuantumCircuit(1, name="exact_extended_precision")
+        source.append(operation, [0])
+        return source
+
+    def payload(circuit):
+        params = circuit.data[0].operation.params
+        return params[0] if nested else params
+
+    one, two = np.longdouble(1), np.longdouble(2)
+    distinct = np.nextafter(one, two)
+    source = program(distinct, np.longdouble("-0"))
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+    actual = payload(restored)
+    assert all(type(value) is np.longdouble for value in actual)
+    assert [value.as_integer_ratio() for value in actual] == [
+        value.as_integer_ratio() for value in payload(source)
+    ]
+    assert np.signbit(actual[1])
+    fingerprint = fingerprint_circuit(source)
+    assert fingerprint == fingerprint_circuit(restored)
+    assert fingerprint == fingerprint_circuit(
+        program(np.nextafter(one, two), np.longdouble("-0"))
+    )
+    assert fingerprint != fingerprint_circuit(program(one, np.longdouble("-0")))
+    assert fingerprint != fingerprint_circuit(program(distinct, np.longdouble(0)))
+
+    with (dataset.root / dataset.records[0].artifact).open("rb") as stream:
+        (stock,) = qpy.load(stream)
+    assert all(type(value) is str for value in payload(stock))
+    assert Operator(stock).equiv(Operator(XGate()))
+    assert Operator(restored).equiv(Operator(XGate()))
+
+
+def test_qpy_longdouble_rejects_precision_unavailable_on_this_platform():
+    precision = np.finfo(np.longdouble).nmant + 1
+    significand = (1 << precision) + 1
+    with pytest.raises(ValueError, match="cannot .*exactly on this platform"):
+        decode_scalar_argument(f"{significand:#x}p{-precision}", ["numpy_longdouble"])
 
 
 @pytest.mark.parametrize("kind", [Instruction, Gate])

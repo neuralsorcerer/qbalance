@@ -27,9 +27,10 @@ The dataset loader supports index versions 1 and 2. An index without a version i
 
 JSON objects in saved artifacts must have unique keys. Dataset SHA-256 digests accept uppercase and lowercase hexadecimal digits.
 
-QASM programs with custom `include` references need those files on Qiskit's include path when reloading. Workload adjustment and matrix evaluation use the working directory where the call started for the caller-directory part of that search. Each digest covers the artifact it identifies.
+QASM programs with custom `include` references need those files on Qiskit's include path when reloading. Dataset loading, workload adjustment, and matrix evaluation use the working directory where the call started for the caller-directory part of that search. Each digest covers the artifact it identifies.
 
 Create datasets programmatically with `qbalance.save_dataset(...)` and load them with `qbalance.load_dataset(...)` or `qbalance.load_data("tiny")`.
+Dataset saving captures the sequence of circuits and copies the supplied record metadata before serializing the first circuit. `CircuitDataset.load_circuits()` uses the records and root taken at the start of the read.
 
 Dataset, workload, and CLI compilation outputs are assembled in sibling directories before publication. On filesystems that support atomic exchange, overwriting an existing directory keeps the destination visible throughout publication. With the portable backup and rename path, the destination can briefly be absent during an overwrite.
 
@@ -50,6 +51,8 @@ QBalance loads QPY v14 through v16 with the Python reader to preserve the real a
 For Rust QPY v17 and v18, QBalance saves vector-backed loop indices as temporary standalone parameters. When loading through the Rust QPY reader, `qbalance.load_qpy_circuits()` and the dataset loader restore the original vector element and its loop scope, including vector sizes attached to individual uses of the binder. Plain Qiskit loads and older Python readers retain the temporary loop parameter.
 
 NumPy integer loop indices that fit the signed 64-bit range are stored as ordinary QPY integers. QBalance restores their NumPy scalar types and repairs legacy Python QPY indices stored as zero-dimensional integer arrays.
+
+When a loop's `range` fields exceed signed 64-bit limits, QBalance can use an equivalent range within those limits or a tuple with up to two signed 64-bit indices. Plain Qiskit reads the same iteration sequence. QBalance restores the original `start`, `stop`, and `step`.
 
 For QPY v18, QBalance preserves elements from resized parameter vectors that share a root identity, including different sizes attached to separate uses of the same element. Plain Qiskit readers see standalone parameters with the original UUIDs. One parameter continues to bind every visible use of the same element. QBalance restores the vector size at each use.
 
@@ -73,7 +76,7 @@ QBalance preserves the names, metadata, and parameter bindings of circuits used 
 
 QBalance preserves explicit empty instruction labels, including inside nested circuits and annotations. It also preserves authored names on native instructions, including measurements, resets, delays, and control-flow operations. Plain Qiskit readers use the native names for these operations.
 
-QBalance preserves exact integer and Boolean arguments of ordinary custom gates and instructions, along with standard NumPy numeric scalar types. It restores integers that native QPY would convert to floating point. For generic instructions, integers outside the signed 64-bit range appear as hexadecimal strings to plain Qiskit readers. QBalance loaders recover the exact integers, including inside tuples and annotations.
+QBalance preserves exact integer and Boolean arguments of ordinary custom gates and instructions, along with standard NumPy numeric scalar types. It restores integers that native QPY would convert to floating point. For generic instructions, integers outside the signed 64-bit range appear as hexadecimal strings to plain Qiskit readers. QBalance loaders recover the exact integers, including inside tuples and annotations. NumPy `longlong` and `ulonglong` values use a one-element integer array that plain Qiskit can read exactly. QBalance restores the corresponding scalar type. Finite extended-precision NumPy floats use an exact binary significand and exponent stored as text in custom instruction arguments. The loader restores them exactly on hosts that can represent the saved value.
 
 List arguments on ordinary custom gates and instructions appear as tuples to plain Qiskit readers. QBalance loaders restore the original list and tuple nesting, including nested circuits and scalar arguments.
 
@@ -101,7 +104,7 @@ Up-to-diagonal multi-controlled gates retain their matrix and their control and 
 
 QBalance preserves labels on initialization, forward state preparation, quantum Fourier transform, diagonal, and uniformly controlled Pauli rotation gates. These gates keep their native QPY representation.
 
-Renamed standard gates and supported library instructions use their native names in the QPY instruction stream. QBalance restores the authored names, including names on open controlled gates.
+Renamed standard gates and supported library instructions use their native names in the QPY instruction stream. QBalance restores the authored names, including names on open controlled gates, native `LinearFunction` gates, and native `RVGate` gates.
 
 QBalance restores authored base-gate names and labels when a native controlled gate's QPY record omits them. Exports made with the Rust QPY writer also record outer labels on generic controlled gates for QBalance loaders to restore.
 
@@ -148,6 +151,8 @@ If a QASM circuit uses custom `include` files, the export stores it as a self-co
 - `selection_diagnostics`: derived per-circuit baseline-vs-selected diagnostics,
 - `candidate_rankings`: derived per-circuit objective-ranked candidate leaderboards,
 - `evaluation_history`: every evaluated candidate strategy and metrics per circuit, in evaluation order.
+
+Exports made with a custom Python objective include `objective_replay` metadata. Its digest ties the saved selection diagnostics, rankings, and summary mean objective delta to the scoring inputs and dataset index. Reload and re-export preserve those values while the scoring inputs match. An in-memory metric edit invalidates replay even when exporting the value as JSON would round it to the original number. Reload constructs the standard weighted objective from the stored weights for subsequent scoring. Standard exports and older artifacts without replay metadata recompute their reports from the loaded data.
 
 A minimal shape is:
 
@@ -228,7 +233,7 @@ Selection diagnostics are JSON-safe and finite-aware:
 
 Candidate rankings are derived from `evaluation_history` and are also JSON-safe:
 
-- entries use the same objective ordering as final strategy selection, including the exact weighted tie-break for supported rounded scores. Remaining ties place the selected candidate first and follow `original_index`.
+- entries use the same objective ordering as final strategy selection, including the exact weighted tie-break for supported rounded scores. Selection matching treats equivalent measurement flip maps consistently before and after reload. Remaining ties place the selected candidate first and follow `original_index`.
 - `objective_score` is the diagnostic score recomputed from finite weighted objective terms;
 - `selection_score` mirrors selection semantics, including a valid stored `metrics["objective_score"]` when available, and becomes `null` for incomparable candidates;
 - `objective_terms` records the finite weighted terms used for the diagnostic score;
@@ -277,6 +282,8 @@ With `execute=True`, uncut rows include `counts`, `shots`, and `raw_parity_expva
 Rows record failures as `compile_error`, `cutting_error`, `exec_error`, `mthree_error`, or `zne_error`. An error during mitigation preserves the raw counts.
 
 ## Reports
+
+Report rendering anchors relative matrix and destination paths to the working directory at entry. A returned relative path is used when it still identifies the published report. Publication protects both the matrix file that was read and the file currently at the input path.
 
 Markdown reports are always available:
 

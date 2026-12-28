@@ -433,6 +433,10 @@ def apply_mthree_mitigation(
         list(dict.fromkeys(measured_qubits)), calibration_shots, async_cal=False
     )
     quasi = mit.apply_correction(projected, measured_qubits)
+    # Widen the solve's weights before M3 adds its projection offset.
+    # A NumPy float32 scalar can round that offset back to single precision.
+    for key, weight in quasi.items():
+        quasi[key] = float(weight)
     probs = quasi.nearest_probability_distribution()  # best-effort true probs
     # Convert to python dict, keyed like the counts that came in.
     return _normalize_probabilities(

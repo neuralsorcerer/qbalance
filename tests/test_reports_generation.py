@@ -17,6 +17,7 @@ import stat
 import sys
 import types
 from fractions import Fraction
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -305,6 +306,149 @@ def render_report(request):
     if request.param is report_html.render_html:
         pytest.importorskip("jinja2")
     return request.param
+
+
+@pytest.mark.parametrize("change_directory", [False, True])
+def test_relative_report_outputs_follow_the_entry_directory(
+    tmp_path, monkeypatch, render_report, change_directory
+):
+    launch = tmp_path / "launch"
+    other = tmp_path / "other"
+    launch.mkdir()
+    other.mkdir()
+    matrix = _matrix_with(launch, "original backend", {})
+    module = report_html if render_report is report_html.render_html else report_md
+    filename = "report.html" if module is report_html else "report.md"
+    requested = Path("reports") / filename
+    unrelated = other / requested
+    unrelated.parent.mkdir()
+    unrelated.write_text("previous report", encoding="utf-8")
+    load_matrix = module._load_matrix_snapshot
+
+    def load_and_move(path, **kwargs):
+        data = load_matrix(path, **kwargs)
+        if change_directory:
+            monkeypatch.chdir(other)
+        return data
+
+    monkeypatch.setattr(module, "_load_matrix_snapshot", load_and_move)
+    monkeypatch.chdir(launch)
+
+    published = render_report(Path(matrix.name), requested.parent)
+
+    assert published == (launch / requested if change_directory else requested)
+    assert "original backend" in published.read_text(encoding="utf-8")
+    assert unrelated.read_text(encoding="utf-8") == "previous report"
+
+
+def test_report_command_keeps_both_formats_at_the_entry_destination(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("jinja2")
+    from qbalance import cli
+
+    launch = tmp_path / "launch"
+    other = tmp_path / "other"
+    launch.mkdir()
+    other.mkdir()
+    matrix = _matrix_with(launch, "original backend", {})
+    load_matrix = cli._load_matrix_snapshot
+
+    def load_and_move(path, **kwargs):
+        data = load_matrix(path, **kwargs)
+        monkeypatch.chdir(other)
+        return data
+
+    monkeypatch.setattr(cli, "_load_matrix_snapshot", load_and_move)
+    monkeypatch.chdir(launch)
+
+    cli.report_cmd(Path(matrix.name), Path("reports"), html=True)
+
+    for name in ("report.md", "report.html"):
+        assert "original backend" in (launch / "reports" / name).read_text(
+            encoding="utf-8"
+        )
+    assert not (other / "reports").exists()
+
+
+@pytest.mark.parametrize(
+    ("output_name", "pair"),
+    [("report.md", False), ("report.html", False), ("report.html", True)],
+    ids=["markdown", "html", "pair"],
+)
+def test_report_preserves_a_loaded_matrix_moved_to_its_destination(
+    tmp_path, monkeypatch, output_name, pair
+):
+    from qbalance import cli
+
+    if output_name == "report.html":
+        pytest.importorskip("jinja2")
+    if pair:
+        module = cli
+    else:
+        module = report_html if output_name == "report.html" else report_md
+    matrix = _matrix_with(tmp_path, "original backend", {})
+    original = matrix.read_bytes()
+    replacement = b'{"results": []}'
+    out = tmp_path / "reports"
+    out.mkdir()
+    destination = out / output_name
+    if pair:
+        (out / "report.md").write_bytes(b"previous Markdown")
+    load_matrix = module._load_matrix_snapshot
+
+    def load_and_move(path, **kwargs):
+        result = load_matrix(path, **kwargs)
+        matrix.replace(destination)
+        matrix.write_bytes(replacement)
+        return result
+
+    monkeypatch.setattr(module, "_load_matrix_snapshot", load_and_move)
+
+    with pytest.raises(ValueError, match="overwrite the input matrix"):
+        if pair:
+            cli.report_cmd(matrix, out, html=True)
+        elif output_name == "report.html":
+            report_html.render_html(matrix, out)
+        else:
+            report_md.render_markdown(matrix, out)
+
+    assert destination.read_bytes() == original
+    assert matrix.read_bytes() == replacement
+    if pair:
+        assert (out / "report.md").read_bytes() == b"previous Markdown"
+
+
+def test_report_pair_keeps_its_destination_when_staging_changes_directory(
+    tmp_path, monkeypatch
+):
+    launch = tmp_path / "launch"
+    other = tmp_path / "other"
+    launch.mkdir()
+    other.mkdir()
+    matrix = _matrix_with(launch, "original backend", {})
+    write_report = report_common.write_report
+
+    def stage_and_move(source, destination, content):
+        staged = write_report(source, destination, content)
+        monkeypatch.chdir(other)
+        return staged
+
+    monkeypatch.setattr(report_common, "write_report", stage_and_move)
+    monkeypatch.chdir(launch)
+
+    published = report_common.write_report_pair(
+        Path(matrix.name), Path("reports"), "markdown", "html"
+    )
+
+    assert published == [
+        launch / "reports" / name for name in ("report.md", "report.html")
+    ]
+    assert [path.read_text(encoding="utf-8") for path in published] == [
+        "markdown",
+        "html",
+    ]
+    assert not (other / "reports").exists()
 
 
 @pytest.mark.parametrize(

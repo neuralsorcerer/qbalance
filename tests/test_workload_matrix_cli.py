@@ -3036,6 +3036,55 @@ def test_matrix_anchors_relative_paths_before_backend_resolution(
     assert [row["circuit"] for row in payload["results"]] == ["caller"]
 
 
+@pytest.mark.parametrize("redirect", [False, True], ids=["stable", "redirected"])
+def test_matrix_returns_the_published_file_after_an_absolute_alias_moves(
+    tmp_path, monkeypatch, redirect
+):
+    from qiskit import QuantumCircuit
+
+    from qbalance.dataset import save_dataset
+
+    circuit = QuantumCircuit(1, name="trial")
+    circuit.x(0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    target = tmp_path / "target"
+    replacement = tmp_path / "replacement"
+    alias = tmp_path / "alias"
+    target.mkdir()
+    replacement.mkdir()
+    try:
+        alias.symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("creating directory symlinks is unavailable")
+
+    requested = alias / "matrix.json"
+    published = target.resolve() / requested.name
+    unrelated = replacement / requested.name
+    unrelated.write_text("previous results", encoding="utf-8")
+    atomic_write_bytes = matrix_mod.atomic_write_bytes
+
+    def write_and_redirect(path, contents):
+        atomic_write_bytes(path, contents)
+        if redirect:
+            alias.unlink()
+            alias.symlink_to(replacement, target_is_directory=True)
+
+    monkeypatch.setattr(matrix_mod, "atomic_write_bytes", write_and_redirect)
+    result = matrix_mod.run_matrix(
+        dataset.root,
+        ["fake:generic:2"],
+        [StrategySpec(optimization_level=0)],
+        requested,
+    )
+
+    assert result == (published if redirect else requested)
+    assert result.samefile(published)
+    assert unrelated.read_text(encoding="utf-8") == "previous results"
+    payload = json.loads(result.read_text(encoding="utf-8"))
+    assert [row["circuit"] for row in payload["results"]] == ["trial"]
+    assert payload["results"][0]["metrics"]["depth"] == 1
+
+
 @pytest.mark.parametrize("moved_by", ["backends", "strategies"])
 def test_matrix_anchors_qasm_include_lookup_before_consuming_iterables(
     tmp_path, monkeypatch, moved_by

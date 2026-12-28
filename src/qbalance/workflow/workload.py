@@ -27,6 +27,7 @@ from statistics import mean
 from sys import float_info
 from typing import (
     Any,
+    Collection,
     Dict,
     Iterable,
     Iterator,
@@ -126,6 +127,15 @@ log = get_logger(__name__)
 CircuitRecord = DatasetCircuitRecord
 
 
+@dataclass(frozen=True)
+class _ObjectiveReplay:
+    objective: Objective
+    inputs_digest: str
+    diagnostics: Dict[str, Dict[str, Any]]
+    rankings: Dict[str, List[Dict[str, Any]]]
+    mean_delta: float | None
+
+
 @dataclass
 class BalancedWorkload:
     """The strategy selected for every circuit of a workload, with its evidence.
@@ -153,6 +163,9 @@ class BalancedWorkload:
     )
     _evaluated_records: dict[str, DatasetCircuitRecord] = field(
         default_factory=dict, init=False, repr=False, compare=False
+    )
+    _objective_replay: _ObjectiveReplay | None = field(
+        default=None, init=False, repr=False, compare=False
     )
 
     def summary(self) -> str:
@@ -214,35 +227,25 @@ class BalancedWorkload:
 
         diagnostics = self.selection_diagnostics()
         comparable = [
-            (name, item)
-            for name, item in diagnostics.items()
+            item
+            for item in diagnostics.values()
             if item["objective_improved"] is not None
         ]
         if comparable:
-            deltas = [item["objective_delta"] for _, item in comparable]
-            # Individual deltas can round away changes that survive cancellation
-            # in the mean. Accumulate the original terms before rounding.
-            total = sum(
-                (
-                    _shared_term_delta(
-                        self.objective,
-                        self.baseline_metrics[name],
-                        self.selections[name].metrics,
-                        item["comparable_objective_terms"],
-                    )
-                    for name, item in comparable
-                ),
-                Fraction(),
+            replay = self._current_objective_replay()
+            average = (
+                replay.mean_delta
+                if replay is not None
+                else self._mean_objective_delta(diagnostics)
             )
-            average = _reportable_delta(total / len(comparable))
             mean_text = f"{average:.4g}" if average is not None else "n/a"
             # A comparable null delta is an out-of-range change with a known
             # direction. Keep it in the counts alongside ordinary deltas.
             improved = sum(
                 item["objective_improved"] is True and item["objective_delta"] != 0.0
-                for _, item in comparable
+                for item in comparable
             )
-            unchanged = sum(delta == 0.0 for delta in deltas)
+            unchanged = sum(item["objective_delta"] == 0.0 for item in comparable)
             lines.append(
                 "  objective deltas: "
                 f"mean={mean_text} "
@@ -250,6 +253,24 @@ class BalancedWorkload:
                 f"unchanged={unchanged}/{len(comparable)}"
             )
         return "\n".join(lines)
+
+    def _mean_objective_delta(
+        self, diagnostics: Mapping[str, Mapping[str, Any]]
+    ) -> float | None:
+        """Accumulate original contributions before rounding the mean change."""
+        deltas = [
+            _shared_term_delta(
+                self.objective,
+                self.baseline_metrics[name],
+                self.selections[name].metrics,
+                item["comparable_objective_terms"],
+            )
+            for name, item in diagnostics.items()
+            if item["objective_improved"] is not None
+        ]
+        return (
+            _reportable_delta(sum(deltas, Fraction()) / len(deltas)) if deltas else None
+        )
 
     def selection_diagnostics(self) -> Dict[str, Dict[str, Any]]:
         """Return per-circuit baseline-vs-selected diagnostic deltas.
@@ -263,21 +284,23 @@ class BalancedWorkload:
         Negative deltas indicate improvements for minimized metrics.
 
         ``objective_delta`` is computed over ``comparable_objective_terms``,
-        the objective terms both the baseline and the selection report, so a
+        the objective terms both the baseline and the selection contribute, so a
         metric only one side can have never masquerades as an improvement or
         a regression.
         """
-        metric_keys = ("depth", "two_qubit_ops", "estimated_error", "compile_time_s")
+        replay = self._current_objective_replay()
+        if replay is not None:
+            return copy.deepcopy(replay.diagnostics)
         diagnostics: Dict[str, Dict[str, Any]] = {}
 
         for name, selected in self.selections.items():
             baseline = self.baseline_metrics.get(name, {})
             selected_metrics = selected.metrics or {}
-            baseline_score, baseline_terms = _diagnostic_objective_score(
-                self.objective, baseline
+            baseline_score, baseline_terms, baseline_names = (
+                _diagnostic_objective_score(self.objective, baseline)
             )
-            selected_score, selected_terms = _diagnostic_objective_score(
-                self.objective, selected_metrics
+            selected_score, selected_terms, selected_names = (
+                _diagnostic_objective_score(self.objective, selected_metrics)
             )
             baseline_feasible = not _is_infeasible_metrics(baseline)
             selected_feasible = not _is_infeasible_metrics(selected_metrics)
@@ -286,38 +309,16 @@ class BalancedWorkload:
             if not selected_feasible:
                 selected_score = None
 
-            metric_deltas: Dict[str, Dict[str, Optional[float]]] = {}
-            for key in metric_keys:
-                base_value = _finite_comparison_value(baseline.get(key))
-                selected_value = _finite_comparison_value(selected_metrics.get(key))
-                delta, relative_delta = _report_metric_deltas(
-                    selected_value, base_value
-                )
-                metric_deltas[key] = {
-                    "baseline": (
-                        float(base_value)
-                        if isinstance(base_value, Fraction)
-                        else base_value
-                    ),
-                    "selected": (
-                        float(selected_value)
-                        if isinstance(selected_value, Fraction)
-                        else selected_value
-                    ),
-                    "delta": delta,
-                    "relative_delta": relative_delta,
-                }
-
-            # Compare only the objective terms both sides report -- the rule the
+            # Compare only the objective terms both sides contribute -- the rule the
             # regression guard applies.  A term only one side has (a
             # mitigation metric, the cut sampling overhead of a legacy result)
             # says nothing about improvement.
             comparable_terms = [
                 key
-                for key in baseline_terms
+                for key in baseline_names
                 if baseline_feasible
                 and selected_feasible
-                and key in selected_terms
+                and key in selected_names
                 and key not in _OBJECTIVE_METADATA_KEYS
             ]
             shared_delta = (
@@ -342,7 +343,7 @@ class BalancedWorkload:
                     "selected": selected_terms,
                 },
                 "evaluated_candidates": len(self.evaluation_history.get(name, [])),
-                "metric_deltas": metric_deltas,
+                "metric_deltas": _selection_metric_deltas(baseline, selected_metrics),
             }
 
         return diagnostics
@@ -357,6 +358,10 @@ class BalancedWorkload:
         from selection. Remaining ties prefer the selection and then retain
         the original evaluation order.
         """
+
+        replay = self._current_objective_replay()
+        if replay is not None:
+            return copy.deepcopy(replay.rankings)
 
         rankings: Dict[str, List[Dict[str, Any]]] = {}
         for name in dict.fromkeys((*self.evaluation_history, *self.selections)):
@@ -478,11 +483,8 @@ class BalancedWorkload:
         ) as staging:
             published_files = self._write_to(staging)
 
-    def _write_to(self, out_dir: Path) -> tuple[Path, ...]:
-        """Write the workload and return its relative file paths."""
-        dataset = copy.copy(self.dataset)
-        dataset._verify_root()
-        dataset.records = copy.deepcopy(dataset.records)
+    def _result_inputs(self) -> dict[str, Any]:
+        """Return the source data for scoring and reporting."""
         # Objective has already converted usable numeric weights to native
         # values. Record the remaining non-native numbers as skipped in JSON.
         weights = {
@@ -493,9 +495,8 @@ class BalancedWorkload:
             )
             for key, value in self.objective.weights.items()
         }
-        results = {
+        return {
             "backend_spec": _require_backend_spec(self.backend_spec),
-            "dataset_index_sha256": None,
             "objective": weights,
             "selections": {
                 name: {"spec": s.spec.model_dump(), "metrics": s.metrics}
@@ -510,9 +511,54 @@ class BalancedWorkload:
                 for name, strategies in self.evaluation_history.items()
             },
         }
+
+    def _current_objective_replay(self) -> _ObjectiveReplay | None:
+        """Use archived diagnostics only while their scoring inputs still match."""
+        replay = self._objective_replay
+        if replay is not None and replay.objective is self.objective:
+            # Loaded inputs are already portable. Export coercion would hide
+            # later edits such as an extended float that narrows to the old value.
+            with suppress(TypeError, ValueError):
+                if _payload_digest(self._result_inputs()) == replay.inputs_digest:
+                    return replay
+        return None
+
+    def _objective_replay_for_export(
+        self, saved: BalancedWorkload
+    ) -> _ObjectiveReplay | None:
+        """Freeze custom objective reports before copying dataset artifacts."""
+        replay = self._current_objective_replay()
+        if replay is not None:
+            diagnostics = replay.diagnostics
+            rankings = replay.rankings
+            mean_delta = replay.mean_delta
+        elif type(self.objective) is not Objective:
+            original = self.selection_diagnostics()
+            mean_delta = self._mean_objective_delta(original)
+            diagnostics = _export_json_snapshot(original)
+            for name, row in diagnostics.items():
+                row["metric_deltas"] = _selection_metric_deltas(
+                    saved.baseline_metrics.get(name, {}), saved.selections[name].metrics
+                )
+            rankings = copy.deepcopy(self.candidate_rankings())
+        else:
+            return None
+        return _ObjectiveReplay(
+            saved.objective,
+            _payload_digest(saved._result_inputs()),
+            diagnostics,
+            rankings,
+            mean_delta,
+        )
+
+    def _write_to(self, out_dir: Path) -> tuple[Path, ...]:
+        """Write the workload and return its relative file paths."""
+        dataset = copy.copy(self.dataset)
+        dataset._verify_root()
+        dataset.records = copy.deepcopy(dataset.records)
         # Freeze the results before copying files. This also replaces non-finite
         # metrics with null and rejects collisions when JSON stringifies keys.
-        payload = _export_json_snapshot(results)
+        payload = _export_json_snapshot(self._result_inputs())
         _validate_workload_circuit_names(
             _unique_workload_names(dataset.records),
             payload["selections"],
@@ -534,6 +580,8 @@ class BalancedWorkload:
             for name, entry in payload["selections"].items()
         }
         saved.evaluation_history = _load_evaluation_history(payload)
+
+        saved._objective_replay = self._objective_replay_for_export(saved)
 
         # Copy this workload's artifacts, plus selection metadata
         dataset_out = out_dir / "dataset"
@@ -622,6 +670,14 @@ class BalancedWorkload:
         payload["dataset_index_sha256"] = _index_digest(dataset_index)
         payload["selection_diagnostics"] = saved.selection_diagnostics()
         payload["candidate_rankings"] = strict_json_value(saved.candidate_rankings())
+        if saved._objective_replay is not None:
+            payload = _export_json_snapshot(payload)
+            marker: dict[str, Any] = {
+                "version": 1,
+                "mean_delta": saved._objective_replay.mean_delta,
+            }
+            marker["sha256"] = _objective_replay_digest(payload, marker)
+            payload["objective_replay"] = marker
         (out_dir / "results.json").write_bytes(
             json.dumps(payload, indent=2, allow_nan=False).encode("utf-8")
         )
@@ -795,7 +851,7 @@ def _candidate_ranking_entry(
 ) -> Tuple[float, Mapping[str, Any], Dict[str, Any]]:
     """Build a ranking entry and its JSON-serializable row."""
     metrics = strategy.metrics or {}
-    score, terms = _diagnostic_objective_score(objective, metrics)
+    score, terms, _ = _diagnostic_objective_score(objective, metrics)
     sort_score = _objective_score(strategy.metrics, objective)
     row = {
         "original_index": original_index,
@@ -813,17 +869,17 @@ def _ranking_metrics(metrics: Mapping[str, Any]) -> Dict[str, Any]:
 
     A candidate the guard selects is stored with that metadata, but its
     evaluation-history entry is not. JSON also equates tuples with lists and
-    replaces non-finite values with null.
+    replaces non-finite values with null. Loaded flip maps use canonical
+    classical-bit indices and XOR values.
     """
     normalized = strict_json_value(
         {k: v for k, v in metrics.items() if k not in _GUARD_METADATA_KEYS}
     )
     try:
-        # A measurement flip map can use integer keys in memory and string
-        # keys after save/load. Use the same key conversion as the artifact.
-        return cast(Dict[str, Any], json.loads(json.dumps(normalized, allow_nan=False)))
+        normalized = json.loads(json.dumps(normalized, allow_nan=False))
     except (TypeError, ValueError):
-        return cast(Dict[str, Any], normalized)
+        pass
+    return restore_measurement_flip_maps(normalized)
 
 
 def _require_json_object(value: Any, field: str) -> Mapping[str, Any]:
@@ -856,6 +912,32 @@ def _export_json_snapshot(value: dict[str, Any]) -> dict[str, Any]:
             object_pairs_hook=_unique_json_object,
         ),
     )
+
+
+def _payload_digest(payload: dict[str, Any]) -> str:
+    """Identify the JSON data independently of formatting and key order."""
+    return stable_hash_str(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    )
+
+
+def _objective_replay_digest(
+    payload: Mapping[str, Any], marker: Mapping[str, Any]
+) -> str:
+    """Bind saved custom reports to the exact workload inputs they describe."""
+    fields = (
+        "backend_spec",
+        "dataset_index_sha256",
+        "objective",
+        "selections",
+        "baseline_metrics",
+        "evaluation_history",
+        "selection_diagnostics",
+        "candidate_rankings",
+    )
+    data = {key: payload.get(key) for key in fields}
+    data["objective_replay"] = dict(marker)
+    return _payload_digest(data)
 
 
 def _unique_workload_names(records: Iterable[DatasetCircuitRecord]) -> set[str]:
@@ -964,6 +1046,83 @@ def _load_evaluation_history(payload: Mapping[str, Any]) -> Dict[str, List[Strat
     return evaluation_history
 
 
+def _load_objective_replay(
+    payload: Mapping[str, Any], workload: BalancedWorkload
+) -> _ObjectiveReplay:
+    """Restore the reports of a custom scorer without loading its code."""
+    marker = _require_json_object(payload["objective_replay"], "objective_replay")
+    version = marker.get("version")
+    if type(version) is not int or version != 1:
+        raise ValueError("Unsupported balanced workload objective replay version.")
+    if set(marker) != {"version", "mean_delta", "sha256"}:
+        raise ValueError("Invalid balanced workload objective replay metadata.")
+    mean_delta = marker["mean_delta"]
+    if mean_delta is not None and (
+        type(mean_delta) not in (int, float) or finite_float_or_none(mean_delta) is None
+    ):
+        raise ValueError("Invalid balanced workload objective replay mean delta.")
+    try:
+        digest = _objective_replay_digest(
+            payload, {"version": version, "mean_delta": mean_delta}
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid balanced workload objective replay data.") from exc
+    if marker["sha256"] != digest:
+        raise ValueError("Balanced workload objective replay digest does not match.")
+
+    raw_diagnostics = _require_json_object(
+        payload.get("selection_diagnostics"), "selection_diagnostics"
+    )
+    raw_rankings = _require_json_object(
+        payload.get("candidate_rankings"), "candidate_rankings"
+    )
+    if raw_diagnostics.keys() != workload.selections.keys() or raw_rankings.keys() != (
+        workload.evaluation_history.keys() | workload.selections.keys()
+    ):
+        raise ValueError(
+            "Balanced workload objective replay circuit names do not match."
+        )
+    diagnostics = {
+        name: dict(_require_json_object(entry, f"diagnostics for {name!r}"))
+        for name, entry in raw_diagnostics.items()
+    }
+    for entry in diagnostics.values():
+        improved = entry.get("objective_improved")
+        delta = entry.get("objective_delta")
+        if (
+            not {"objective_improved", "objective_delta"} <= entry.keys()
+            or (improved is not None and type(improved) is not bool)
+            or (
+                delta is not None
+                and (
+                    type(delta) not in (int, float)
+                    or finite_float_or_none(delta) is None
+                )
+            )
+        ):
+            raise ValueError("Invalid balanced workload objective replay diagnostics.")
+
+    rankings: Dict[str, List[Dict[str, Any]]] = {}
+    for name, entries in raw_rankings.items():
+        if not isinstance(entries, list):
+            raise ValueError(f"Balanced workload rankings for {name!r} must be a list.")
+        rows = []
+        for entry in entries:
+            label = f"ranking entry for {name!r}"
+            row = dict(_require_json_object(entry, label))
+            row["spec"] = _strategy_from_result_entry(row, label).spec.model_dump()
+            rows.append(row)
+        rankings[name] = rows
+
+    return _ObjectiveReplay(
+        workload.objective,
+        _payload_digest(workload._result_inputs()),
+        diagnostics,
+        rankings,
+        mean_delta,
+    )
+
+
 def load_balanced_workload(out_dir: Path | str) -> BalancedWorkload:
     """Load a workload previously written by :meth:`BalancedWorkload.save`.
 
@@ -979,7 +1138,7 @@ def load_balanced_workload(out_dir: Path | str) -> BalancedWorkload:
         ValueError: If required artifacts are missing or malformed, or the
             workload directory was replaced during the read.
     """
-    out_dir = Path(out_dir)
+    out_dir = Path(out_dir).absolute()
     results_path = out_dir / "results.json"
     dataset_dir = out_dir / "dataset"
     identity = _directory_identity(out_dir, results_path.name)
@@ -1057,6 +1216,8 @@ def load_balanced_workload(out_dir: Path | str) -> BalancedWorkload:
         evaluation_history=evaluation_history,
     )
     workload._evaluated_records = _evaluated_record_snapshot(dataset)
+    if "objective_replay" in payload:
+        workload._objective_replay = _load_objective_replay(payload, workload)
     return workload
 
 
@@ -1256,24 +1417,22 @@ class Workload:
         # Candidate iteration and dataset loading can run caller code that
         # refreshes calibration or changes transpiler settings. Identify
         # those inputs after the callbacks, before using the compile cache.
-        calibration = _calibration_fingerprint(backend)
+        calibration: str | None = _calibration_fingerprint(backend)
         plugins = _transpiler_plugin_fingerprint()
-        backend_key = (
-            None
-            if calibration == "unknown" or plugins is None
-            else f"{backend_spec}|cal={calibration}|plugins={plugins}"
-        )
 
-        # Baseline (single default spec), evaluated through the same pipeline
-        # as every candidate: with execute=True it runs too, so the regression
-        # guard and the diagnostics compare executed metrics with executed
-        # metrics rather than with compile-only ones.
-        baseline_spec = StrategySpec(optimization_level=1, routing_method="sabre")
-        for qc, rec in zip(circuits, dataset.records):
-            baseline_m = _evaluate_candidate(
-                qc,
+        def evaluate(circuit: Any, spec: StrategySpec) -> Dict[str, Any]:
+            nonlocal calibration
+            if calibration is None:
+                calibration = _calibration_fingerprint(backend)
+            backend_key = (
+                None
+                if calibration == "unknown" or plugins is None
+                else f"{backend_spec}|cal={calibration}|plugins={plugins}"
+            )
+            metrics = _evaluate_candidate(
+                circuit,
                 backend,
-                baseline_spec,
+                spec,
                 objective=obj,
                 execute=execute,
                 shots=shots,
@@ -1282,7 +1441,17 @@ class Workload:
                 cache_root=cache_root,
                 backend_key=backend_key,
             )
-            baseline_metrics[rec.name] = baseline_m
+            # A provider submission can refresh calibration. Take another
+            # snapshot only if a later trial needs compilation.
+            if execute or spec.mthree or spec.zne:
+                calibration = None
+            return metrics
+
+        # Run the baseline through the same pipeline so the regression guard
+        # and diagnostics can compare executed metrics when requested.
+        baseline_spec = StrategySpec(optimization_level=1, routing_method="sabre")
+        for qc, rec in zip(circuits, dataset.records):
+            baseline_metrics[rec.name] = evaluate(qc, baseline_spec)
 
         for qc, rec in zip(circuits, dataset.records):
             evals: List[Tuple[StrategySpec, Dict[str, Any]]] = []
@@ -1299,18 +1468,7 @@ class Workload:
                     # re-running it would only repeat its executions.
                     metrics = copy.deepcopy(dict(baseline))
                 else:
-                    metrics = _evaluate_candidate(
-                        circuit,
-                        backend,
-                        spec,
-                        objective=obj,
-                        execute=execute,
-                        shots=shots,
-                        seed=seed,
-                        profile=profile,
-                        cache_root=cache_root,
-                        backend_key=backend_key,
-                    )
+                    metrics = evaluate(circuit, spec)
                 record_evals.append((spec, metrics))
                 return metrics
 
@@ -1407,7 +1565,7 @@ def _warn_about_unused_objective_terms(
     reported: set[str] = set()
     for metrics in evaluated:
         if math.isfinite(_objective_score(metrics, objective)):
-            reported.update(_objective_metric_terms(objective, metrics))
+            reported.update(_objective_metric_term_names(objective, metrics))
     unused = [key for key, _ in objective._valid_weights if key not in reported]
     if unused:
         log.warning(
@@ -1423,16 +1581,21 @@ def _bandit_score(metrics: Mapping[str, Any], objective: Objective) -> float | F
     reported = _objective_score(metrics, objective)
     if type(objective) is not Objective or not math.isfinite(reported):
         return reported
-    measured = sum(
-        (
-            product
-            for key, product, _ in objective._term_products(metrics)
-            if key not in _OBJECTIVE_METADATA_KEYS
-        ),
-        Fraction(),
-    )
+    contributions = {
+        key: product
+        for key, product, _ in objective._term_products(metrics)
+        if key not in _OBJECTIVE_METADATA_KEYS
+    }
+    measured = sum(contributions.values(), Fraction())
     # Custom and explicit historical scores may disagree with the measurements.
-    return measured if finite_float_or_none(measured) == reported else reported
+    if finite_float_or_none(measured) != reported:
+        return reported
+    # Use the precision available to candidate tie-breaking when the exact
+    # measurements still round to the recorded score.
+    refined = _shared_term_delta(
+        objective, dict.fromkeys(contributions, 0.0), metrics, contributions
+    )
+    return refined if finite_float_or_none(refined) == reported else measured
 
 
 def _bandit_target(score: Any, baseline_score: float | Fraction) -> Optional[float]:
@@ -1502,7 +1665,7 @@ def _guard_against_regression(
     baseline cannot have.  Comparing the full sums would bill those extra
     terms as a regression (positive weights) or as an improvement (negative
     weights) whatever the circuits' shared metrics say.  The comparison
-    therefore uses only the objective terms both sides report; with none in
+    therefore uses only the objective terms both sides contribute; with none in
     common the pair is incomparable and the candidate is kept.
 
     Because the chosen candidate can win on a term the comparison leaves out,
@@ -1513,16 +1676,14 @@ def _guard_against_regression(
     the rejected top candidate.
     """
     baseline_score = _objective_score(baseline_metrics, objective)
-    baseline_terms = _objective_metric_terms(objective, baseline_metrics)
+    baseline_terms = _objective_metric_term_names(objective, baseline_metrics)
 
     def regresses(metrics: Mapping[str, Any]) -> bool:
         if not math.isfinite(baseline_score):
             return False
         if not math.isfinite(_objective_score(metrics, objective)):
             return True
-        shared = (
-            baseline_terms.keys() & _objective_metric_terms(objective, metrics).keys()
-        )
+        shared = baseline_terms & _objective_metric_term_names(objective, metrics)
         return _shared_term_delta(objective, baseline_metrics, metrics, shared) > 0
 
     if not regresses(chosen_metrics):
@@ -1878,6 +2039,30 @@ def _report_metric_deltas(
     return finite_float_or_none(value - baseline), _relative_delta(value, baseline)
 
 
+def _selection_metric_deltas(
+    baseline: Mapping[str, Any], selected: Mapping[str, Any]
+) -> Dict[str, Dict[str, int | float | None]]:
+    """Compare the common compile metrics reported for a selection."""
+    deltas: Dict[str, Dict[str, int | float | None]] = {}
+    for key in ("depth", "two_qubit_ops", "estimated_error", "compile_time_s"):
+        base_value = _finite_comparison_value(baseline.get(key))
+        selected_value = _finite_comparison_value(selected.get(key))
+        delta, relative_delta = _report_metric_deltas(selected_value, base_value)
+        deltas[key] = {
+            "baseline": (
+                float(base_value) if isinstance(base_value, Fraction) else base_value
+            ),
+            "selected": (
+                float(selected_value)
+                if isinstance(selected_value, Fraction)
+                else selected_value
+            ),
+            "delta": delta,
+            "relative_delta": relative_delta,
+        }
+    return deltas
+
+
 def _finite_samples(
     metrics: Iterable[Mapping[str, Any]], key: str
 ) -> List[int | float | Fraction]:
@@ -1918,48 +2103,54 @@ def _distribution_distances(
     return distances
 
 
-def _objective_metric_terms(
+def _objective_metric_term_names(
     objective: Objective, metrics: Mapping[str, Any]
-) -> Dict[str, float]:
-    """Return weighted measured terms, excluding workflow-generated metadata."""
-    terms: Iterable[tuple[str, float]]
+) -> set[str]:
+    """Return measured term names, excluding workflow-generated metadata."""
     if type(objective)._terms is Objective._terms:
-        terms = objective._terms(metrics)
+        names: Iterable[str] = (key for key, _ in objective._terms(metrics))
     else:
-        terms = _diagnostic_objective_score(objective, metrics)[1].items()
-    return {key: term for key, term in terms if key not in _OBJECTIVE_METADATA_KEYS}
+        names = _diagnostic_objective_score(objective, metrics)[2]
+    return set(names) - _OBJECTIVE_METADATA_KEYS
 
 
 def _diagnostic_objective_score(
     objective: Objective, metrics: Mapping[str, Any]
-) -> Tuple[Optional[float], Dict[str, float]]:
+) -> Tuple[Optional[float], Dict[str, float], Collection[str]]:
     """Compute a JSON-safe objective score and contributing terms.
 
     Unlike :meth:`Objective.score`, this helper returns ``None`` when no
     finite objective term contributes.  That distinction matters for review
     diagnostics: missing or malformed metrics should be reported as
     incomparable rather than as an accidental score of zero.
+    Contribution names are retained even if a group has no finite display value.
     """
     measured = {
         key: value
         for key, value in metrics.items()
         if key not in _OBJECTIVE_METADATA_KEYS
     }
-    total, terms = objective._score_and_terms(measured)
-    if not terms or not math.isfinite(total):
-        return None, terms
-    return total, terms
+    if type(objective)._score_and_terms is Objective._score_and_terms:
+        total, terms, names = objective._score_details(measured)
+    else:
+        total, terms = objective._score_and_terms(measured)
+        names = terms.keys()
+    if not names or not math.isfinite(total):
+        return None, terms, names
+    return total, terms, names
 
 
 def _derived_objective_score(metrics: Mapping[str, Any], objective: Objective) -> float:
     """Compute a finite-safe score from metrics and objective weights."""
-    derived, terms = _diagnostic_objective_score(objective, metrics)
-    if not terms and not any(
+    derived, _, names = _diagnostic_objective_score(objective, metrics)
+    if derived is not None:
+        return derived
+    if not names and not any(
         key not in _OBJECTIVE_METADATA_KEYS and key in metrics
         for key, _ in objective._valid_weights
     ):
         return float("nan")
-    return derived if derived is not None else float("inf")
+    return float("inf")
 
 
 _STAGE_ERROR_METRICS = (
@@ -2011,7 +2202,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 
 # Bump when compilation output, cache keys, or artifact transport changes.
-_COMPILE_CACHE_VERSION = 107
+_COMPILE_CACHE_VERSION = 111
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:
@@ -2637,7 +2828,7 @@ def _order_by_objective(
             ]
             if all(
                 measured_score == score or (score == 0.0 and not measured)
-                for measured_score, measured in diagnostics
+                for measured_score, _, measured in diagnostics
             ):
                 # A float score can hide a real weighted difference. Only
                 # refine ties supported by the recorded measurements, so
@@ -2648,7 +2839,7 @@ def _order_by_objective(
                     _shared_term_delta(
                         objective, dict.fromkeys(measured, 0.0), metrics, measured
                     )
-                    for (_, metrics, _), (_, measured) in zip(tied, diagnostics)
+                    for (_, metrics, _), (_, _, measured) in zip(tied, diagnostics)
                 ]
                 tied = [
                     candidate

@@ -481,32 +481,115 @@ def _condition_paths(
     return _value_paths(value, expected, state)
 
 
+def _known_uint_store_bits(
+    value: expr.Expr, state: _State, width: int, *, start: int = 0
+) -> tuple[int | None, ...]:
+    """Read a little-endian window of known bits, zero-extending as needed."""
+    # Clip before applying operators such as complement. Bits discarded by
+    # a narrowing cast or a shift stay discarded at any later wider type.
+    active_width = (
+        min(width, max(0, value.type.width - start))
+        if isinstance(value.type, types.Uint)
+        else width
+    )
+    padding = (0,) * (width - active_width)
+    if not active_width:
+        return padding
+    inverted = False
+    while (
+        isinstance(value, expr.Unary)
+        and value.op == expr.Unary.Op.BIT_NOT
+        and isinstance(value.type, types.Uint)
+        and value.operand.type == value.type
+    ):
+        inverted = not inverted
+        value = value.operand
+    source_bits = _register_value_bits(value)
+    if source_bits is not None:
+        visible = source_bits[start : start + active_width]
+        known_bits = tuple(_known_bit(bit, state) for bit in visible) + (0,) * (
+            active_width - len(visible)
+        )
+    elif (
+        isinstance(value, expr.Cast)
+        and isinstance(value.type, types.Uint)
+        and isinstance(value.operand.type, types.Uint)
+    ):
+        known_bits = _known_uint_store_bits(
+            value.operand, state, active_width, start=start
+        )
+    elif (
+        isinstance(value, expr.Binary)
+        and value.op in (expr.Binary.Op.SHIFT_LEFT, expr.Binary.Op.SHIFT_RIGHT)
+        and isinstance(value.type, types.Uint)
+        and value.left.type == value.type
+        and isinstance(value.right, expr.Value)
+        and isinstance(value.right.type, types.Uint)
+        and (shift := _known_value(value.right, {})) is not None
+    ):
+        if value.op == expr.Binary.Op.SHIFT_LEFT:
+            leading_zeros = min(active_width, max(0, shift - start))
+            known_bits = (0,) * leading_zeros + _known_uint_store_bits(
+                value.left,
+                state,
+                active_width - leading_zeros,
+                start=max(0, start - shift),
+            )
+        else:
+            known_bits = _known_uint_store_bits(
+                value.left, state, active_width, start=start + shift
+            )
+    elif (
+        isinstance(value, expr.Binary)
+        and isinstance(value.type, types.Uint)
+        and value.left.type == value.right.type == value.type
+        and (bitwise := _UINT_BITWISE.get(value.op)) is not None
+    ):
+        left = _known_uint_store_bits(value.left, state, active_width, start=start)
+        right = _known_uint_store_bits(value.right, state, active_width, start=start)
+        merged: list[int | None] = []
+        for left_bit, right_bit in zip(left, right, strict=True):
+            if left_bit is not None and right_bit is not None:
+                merged.append(int(bitwise(left_bit, right_bit)))
+            elif value.op == expr.Binary.Op.BIT_AND and 0 in (left_bit, right_bit):
+                merged.append(0)
+            elif value.op == expr.Binary.Op.BIT_OR and 1 in (left_bit, right_bit):
+                merged.append(1)
+            else:
+                merged.append(None)
+        known_bits = tuple(merged)
+    else:
+        known = _known_value(value, state)
+        if known is None:
+            known_bits = (None,) * active_width
+        else:
+            known >>= start
+            known_bits = tuple((known >> index) & 1 for index in range(active_width))
+    if inverted:
+        known_bits = tuple(None if bit is None else 1 - bit for bit in known_bits)
+    return known_bits + padding
+
+
 def _after_store(operation: Any, state: _State) -> _State:
     if _is_identity_store(operation):
         return state
     target = operation.lvalue
     indexed_bit = _indexed_bit(target, state)
-    known_index = indexed_bit is not None
-    strong_write = isinstance(target, expr.Var) or known_index
-    bits = (indexed_bit,) if known_index else tuple(_stored_clbits(operation))
-    source_bits = _register_value_bits(operation.rvalue) if strong_write else None
-    value = _known_value(operation.rvalue, state) if source_bits is None else None
+    strong_write = isinstance(target, expr.Var) or indexed_bit is not None
     if isinstance(target, expr.Var) and isinstance(target.var, ClassicalRegister):
         # Registers are little-endian. Use the lvalue's order, independent of
         # the order in which the same bits appear in the enclosing circuit.
         bits = tuple(target.var)
+        bit_values = _known_uint_store_bits(operation.rvalue, state, len(bits))
+    else:
+        bits = (
+            (indexed_bit,)
+            if indexed_bit is not None
+            else tuple(_stored_clbits(operation))
+        )
+        bit_values = (_known_value(operation.rvalue, state),) * len(bits)
     stored = {}
-    for index, bit in enumerate(bits):
-        if source_bits is not None:
-            # A register copy can determine some output bits even if other
-            # source bits are unknown. Widening writes zero above the source.
-            bit_value = (
-                _known_bit(source_bits[index], state) if index < len(source_bits) else 0
-            )
-        elif value is not None:
-            bit_value = (value >> index) & 1 if strong_write else value
-        else:
-            bit_value = None
+    for bit, bit_value in zip(bits, bit_values, strict=True):
         possible = _ZERO | _ONE
         if bit_value is not None:
             possible = _ONE if bit_value else _ZERO
@@ -578,10 +661,12 @@ def _switch_paths(operation: Any, cargs: tuple[Any, ...], state: _State) -> _Pat
         return paths
 
     target_type = getattr(target, "type", None)
+    visible_bits = _register_value_bits(target)
     if (
         isinstance(target_type, types.Bool)
         or (isinstance(target_type, types.Uint) and target_type.width == 1)
         or _one_bit_slot(target, unmatched) is not None
+        or (visible_bits is not None and len(visible_bits) == 1)
     ):
         # Keep the two one-bit states distinct while analyzing the default.
         # Its body may use the selector to correlate more than one slot.

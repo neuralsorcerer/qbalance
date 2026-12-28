@@ -111,6 +111,252 @@ def test_adjust_combines_custom_contributions_with_the_same_term_name(
     }
 
 
+def test_custom_objective_reports_replay_after_export(tmp_path, monkeypatch):
+    class TargetDepthObjective(Objective):
+        def _terms(self, metrics):
+            if "depth" in metrics:
+                yield "depth_penalty", float((metrics["depth"] - 4) ** 2)
+
+    circuit = QuantumCircuit(1, 1, name="trial")
+    circuit.x(0)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    source = workload.Workload.from_dataset(dataset).set_target("fake:generic:2")
+    selected = StrategySpec(optimization_level=0)
+    result = source.adjust(
+        objective=TargetDepthObjective({"depth": 1.0}),
+        strategies=[StrategySpec(optimization_level=2), selected],
+        allow_regression=False,
+        cache_root=tmp_path / "cache",
+    )
+
+    diagnostics = result.selection_diagnostics()
+    rankings = result.candidate_rankings()
+    summary = result.summary()
+    assert result.selections["trial"].spec == selected
+    assert diagnostics["trial"]["objective_delta"] == -8.0
+    assert rankings["trial"][0]["objective_terms"] == {"depth_penalty": 1.0}
+
+    copy_artifact = workload.shutil.copy2
+
+    def copy_after_editing_metrics(source, destination):
+        result.selections["trial"].metrics["depth"] = 40
+        return copy_artifact(source, destination)
+
+    output = tmp_path / "custom"
+    with monkeypatch.context() as patch:
+        patch.setattr(workload.shutil, "copy2", copy_after_editing_metrics)
+        result.save(output)
+
+    restored = workload.load_balanced_workload(output)
+    restored.selection_diagnostics()["trial"]["objective_terms"]["selected"].clear()
+    restored.candidate_rankings()["trial"][0]["objective_terms"].clear()
+    assert restored.selection_diagnostics() == diagnostics
+    assert restored.candidate_rankings() == rankings
+    assert restored.summary() == summary
+
+    reexport = tmp_path / "reexport"
+    restored.save(reexport)
+    replayed = workload.load_balanced_workload(reexport)
+    assert replayed.selection_diagnostics() == diagnostics
+    assert replayed.candidate_rankings() == rankings
+    assert (reexport / "summary.txt").read_text(encoding="utf-8") == summary + "\n"
+
+    replayed.selections["trial"].metrics["depth"] = 7
+    fallback = replayed.selection_diagnostics()["trial"]
+    assert fallback["objective_terms"]["selected"] == {"depth": 7.0}
+    assert fallback["selected_objective_score"] == 7.0
+
+
+@pytest.mark.parametrize("has_contribution", [True, False])
+def test_adjust_distinguishes_out_of_range_custom_group_totals_from_missing_terms(
+    measured_workload, tmp_path, has_contribution
+):
+    class CancelingObjective(Objective):
+        def _terms(self, metrics):
+            if has_contribution and "depth" in metrics:
+                yield "cost", 1e308
+                yield "cost", 1e308
+                yield "rebate", -1e308
+                yield "rebate", -1e308
+
+    objective = CancelingObjective({"depth": 1.0})
+    candidate = StrategySpec(optimization_level=0)
+    assert objective.score({"depth": 2}) == 0.0
+
+    def adjust():
+        return measured_workload.adjust(
+            objective=objective,
+            strategies=[candidate],
+            cache_root=tmp_path / "cache",
+            allow_regression=False,
+        )
+
+    if not has_contribution:
+        with pytest.raises(workload.QBalanceError, match="no finite objective score"):
+            adjust()
+        return
+
+    result = adjust()
+
+    assert result.selections["trial"].spec == candidate
+    row = result.candidate_rankings()["trial"][0]
+    assert row["selection_score"] == row["objective_score"] == 0.0
+    assert row["objective_terms"] == {}
+    diagnostics = result.selection_diagnostics()["trial"]
+    assert diagnostics["selected_objective_score"] == 0.0
+    assert diagnostics["comparable_objective_terms"] == ["cost", "rebate"]
+    assert diagnostics["objective_delta"] == 0.0
+
+    output = tmp_path / "results"
+    result.save(output)
+    restored = workload.load_balanced_workload(output)
+    assert restored.selection_diagnostics()["trial"] == diagnostics
+    assert restored.candidate_rankings()["trial"][0] == row
+
+
+@pytest.mark.parametrize("allow_regression", [True, False])
+def test_guard_compares_exact_custom_totals_outside_the_display_range(
+    tmp_path, allow_regression
+):
+    class CostObjective(Objective):
+        def _terms(self, metrics):
+            yield "cost", 1e308
+            yield "cost", 1e308
+            yield "cost", float(metrics["depth"])
+            yield "rebate", -1e308
+            yield "rebate", -1e308
+
+    circuit = QuantumCircuit(1, 1, name="trial")
+    circuit.x(0)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    source = workload.Workload.from_dataset(dataset).set_target("fake:generic:2")
+    candidate = StrategySpec(optimization_level=0)
+    result = source.adjust(
+        objective=CostObjective({"depth": 1.0}),
+        strategies=[candidate],
+        allow_regression=allow_regression,
+        cache_root=tmp_path / "cache",
+    )
+
+    selection = result.selections["trial"]
+    assert (selection.spec == candidate) == allow_regression
+    assert (
+        selection.metrics.get("selected_by_regression_guard", False) != allow_regression
+    )
+    diagnostics = result.selection_diagnostics()["trial"]
+    assert diagnostics["objective_terms"] == {"baseline": {}, "selected": {}}
+    assert diagnostics["comparable_objective_terms"] == ["cost", "rebate"]
+    assert diagnostics["objective_delta"] == (2.0 if allow_regression else 0.0)
+    assert diagnostics["objective_improved"] is not allow_regression
+
+
+def test_saved_custom_mean_uses_original_contributions_and_verifies_reports(tmp_path):
+    class IntegerCostObjective(Objective):
+        def _terms(self, metrics):
+            cost = metrics.get("cost")
+            if isinstance(cost, np.integer):
+                yield "cost", int(cost)
+
+    names = ("first", "second")
+    dataset = save_dataset(
+        tmp_path / "dataset", [QuantumCircuit(1, name=name) for name in names]
+    )
+    spec = StrategySpec()
+    result = workload.BalancedWorkload(
+        dataset,
+        "fake:generic:2",
+        {
+            name: Strategy(spec, {"depth": 2, "cost": np.int64(cost)})
+            for name, cost in zip(names, (2**54 + 2, -(2**54)))
+        },
+        baseline_metrics={name: {"depth": 2, "cost": np.int64(0)} for name in names},
+        objective=IntegerCostObjective({"depth": 1.0}),
+    )
+    diagnostics = result.selection_diagnostics()
+    assert sum(row["objective_delta"] for row in diagnostics.values()) == 0.0
+
+    output = tmp_path / "custom"
+    result.save(output)
+    restored = workload.load_balanced_workload(output)
+    assert restored.selection_diagnostics() == diagnostics
+    assert "objective deltas: mean=1 improved=1/2 unchanged=0/2" in restored.summary()
+
+    path = output / "results.json"
+    payload = json.loads(path.read_bytes())
+    payload["selections"]["first"]["metrics"]["depth"] = 3
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="objective replay digest"):
+        workload.load_balanced_workload(output)
+    payload["selections"]["first"]["metrics"]["depth"] = 2
+
+    row = payload["candidate_rankings"]["first"][0]
+    assert row["original_index"] is None
+    row["original_index"] = float("nan")
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="objective replay data"):
+        workload.load_balanced_workload(output)
+    row["original_index"] = None
+
+    payload["candidate_rankings"]["first"][0]["objective_terms"]["cost"] = 0.0
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="objective replay digest"):
+        workload.load_balanced_workload(output)
+
+    del payload["objective_replay"]
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    legacy = workload.load_balanced_workload(output)
+    assert legacy.selection_diagnostics()["first"]["objective_terms"]["selected"] == {
+        "depth": 2.0
+    }
+    assert legacy.candidate_rankings()["first"][0]["objective_terms"] == {"depth": 2.0}
+
+
+def test_custom_objective_replay_detects_edits_below_saved_precision(
+    measured_workload, tmp_path
+):
+    original = 0.5
+    edited = np.nextafter(np.longdouble(original), np.longdouble(1))
+    if float(edited) != original:
+        pytest.skip("longdouble has the same precision as float")
+
+    class CustomObjective(Objective):
+        def _terms(self, metrics):
+            yield "custom", metrics["estimated_error"] * 2.0
+
+    result = workload.BalancedWorkload(
+        measured_workload.dataset,
+        "fake:generic:2",
+        {"trial": Strategy(StrategySpec(), {"estimated_error": original})},
+        baseline_metrics={"trial": {"estimated_error": original}},
+        objective=CustomObjective({"estimated_error": 1.0}),
+    )
+    output = tmp_path / "objective"
+    result.save(output)
+    restored = workload.load_balanced_workload(output)
+    archived = restored.selection_diagnostics()["trial"]
+    assert archived["objective_terms"]["selected"] == {"custom": 1.0}
+
+    restored.selections["trial"].metrics["estimated_error"] = edited
+    diagnostics = restored.selection_diagnostics()["trial"]
+    delta = float(edited - original)
+    assert diagnostics["objective_terms"]["selected"] == {"estimated_error": original}
+    assert diagnostics["objective_delta"] == delta
+    assert diagnostics["metric_deltas"]["estimated_error"]["delta"] == delta
+    assert diagnostics["objective_improved"] is False
+    row = restored.candidate_rankings()["trial"][0]
+    assert row["objective_terms"] == {"estimated_error": original}
+
+    reexport = tmp_path / "edited"
+    restored.save(reexport)
+    payload = json.loads((reexport / "results.json").read_bytes())
+    assert "objective_replay" not in payload
+    assert payload["selection_diagnostics"]["trial"]["objective_delta"] == 0.0
+
+
 def test_adjust_preserves_the_backend_used_when_retargeted_during_selection(
     measured_workload, tmp_path
 ):
@@ -172,6 +418,65 @@ def test_adjust_keys_cache_after_an_explicit_strategy_iterator(tmp_path, monkeyp
     assert compiled == [spec]
     assert estimated_error(refreshed_strategies()) == pytest.approx(0.5)
     assert compiled == [spec, spec]
+
+
+@pytest.mark.parametrize("runtime", ["baseline", "mitigation"])
+def test_adjust_refreshes_compile_cache_identity_after_execution(
+    measured_workload, monkeypatch, tmp_path, runtime
+):
+    from qiskit.providers.fake_provider import GenericBackendV2
+
+    backend = GenericBackendV2(1, basis_gates=["x"], seed=0)
+    backend.target["measure"][(0,)].error = 0.0
+    calibration = backend.target["x"][(0,)]
+    candidate = StrategySpec(optimization_level=0)
+    mitigated = StrategySpec(optimization_level=0, mthree=True)
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+
+    def run_ensemble(backend, instances, metrics, *, shots, mthree, **options):
+        calibration.error = 0.5
+        probs = {"1": 1.0} if mthree else None
+        return EnsembleRun({"1": shots}, mthree_probs=probs)
+
+    fingerprint = workload._calibration_fingerprint
+    fingerprints = []
+
+    def record_fingerprint(provider):
+        fingerprints.append(calibration.error)
+        return fingerprint(provider)
+
+    monkeypatch.setattr(workload, "run_ensemble", run_ensemble)
+    monkeypatch.setattr(workload, "_calibration_fingerprint", record_fingerprint)
+
+    def estimated_error(cache, refresh):
+        calibration.error = 0.125
+        fingerprints.clear()
+        result = measured_workload.adjust(
+            objective={"estimated_error": 1},
+            strategies=(
+                [mitigated, candidate]
+                if refresh and runtime == "mitigation"
+                else [candidate]
+            ),
+            execute=refresh and runtime == "baseline",
+            cache_root=tmp_path / cache,
+        )
+        trial = next(
+            item
+            for item in result.evaluation_history["trial"]
+            if item.spec == candidate
+        )
+        return trial.metrics["estimated_error"]
+
+    assert estimated_error("shared", refresh=False) == pytest.approx(0.125)
+    assert fingerprints == [0.125]
+    assert estimated_error("shared", refresh=True) == pytest.approx(0.5)
+    assert fingerprints == [0.125, 0.5]
+
+    # A cold evaluation must publish under the refreshed calibration as well.
+    assert estimated_error("fresh", refresh=True) == pytest.approx(0.5)
+    assert estimated_error("fresh", refresh=False) == pytest.approx(0.125)
+    assert fingerprints == [0.125]
 
 
 def test_adjust_resolves_relative_dataset_before_strategy_iteration(
@@ -261,8 +566,15 @@ def test_adjust_preserves_the_callers_qasm_include_directory(tmp_path, monkeypat
     [
         ("depth", 2**53, 2**53 + 1, 1.0, 2.0**-53),
         ("estimated_error", 0.25, 0.5, math.ulp(0.0), 1.0),
+        (
+            "estimated_error",
+            Decimal("0.5"),
+            Decimal("0.5000000000000000001"),
+            1.0,
+            2e-19,
+        ),
     ],
-    ids=["large-depth", "subnormal-score"],
+    ids=["large-depth", "subnormal-score", "decimal-measurement"],
 )
 def test_bandit_observes_relative_change_before_rounding_objective_scores(
     measured_workload, monkeypatch, metric, baseline, candidate, weight, relative_change
@@ -497,6 +809,45 @@ def test_ranking_matches_evaluated_selection_before_and_after_save(
     output = tmp_path / "results"
     result.save(output)
     assert workload.load_balanced_workload(output).candidate_rankings()["trial"] == rows
+
+
+def test_ranking_matches_equivalent_measurement_flip_maps(measured_workload, tmp_path):
+    spec = StrategySpec(measurement_twirling=True)
+    selected = Strategy(
+        spec,
+        {
+            "depth": 2,
+            "measurement_flip_map": {0: 1},
+            "measurement_flip_maps": [{0: 1}],
+        },
+    )
+    equivalent = Strategy(
+        spec,
+        {
+            "depth": 2,
+            "measurement_flip_map": {"00": 3},
+            "measurement_flip_maps": ({"00": "5"},),
+        },
+    )
+    unflipped = Strategy(
+        spec, {"depth": 2, "measurement_flip_map": {}, "measurement_flip_maps": [{}]}
+    )
+    result = workload.BalancedWorkload(
+        measured_workload.dataset,
+        "fake:generic:2",
+        {"trial": selected},
+        objective=Objective({"depth": 1}),
+        evaluation_history={"trial": [unflipped, equivalent]},
+    )
+
+    rows = result.candidate_rankings()["trial"]
+    assert [row["original_index"] for row in rows] == [1, 0]
+    assert [row["selected"] for row in rows] == [True, False]
+
+    output = tmp_path / "results"
+    result.save(output)
+    restored = workload.load_balanced_workload(output)
+    assert restored.candidate_rankings()["trial"] == rows
 
 
 @pytest.mark.parametrize("stored", [False, True, np.bool_(False), np.array(False)])

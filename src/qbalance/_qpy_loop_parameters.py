@@ -49,15 +49,43 @@ def vector_element(vector: Any, index: int, identity: UUID) -> Any:
     return ParameterVectorElement(vector, index, uuid=identity)
 
 
-def _replace_indices(operation: Any, values: tuple[Any, ...]) -> Any:
+def _replace_indices(operation: Any, values: tuple[Any, ...] | range) -> Any:
     _, binder, body = operation.params
     rewritten = operation.copy()
     rewritten.params = [values, binder, body]
     return rewritten
 
 
+def _loop_range_carrier(values: range) -> range | tuple[int, ...] | None:
+    limit = 1 << 63
+    start, stop, step = values.start, values.stop, values.step
+    if all(-limit <= field < limit for field in (start, stop, step)):
+        return None
+    if not values:
+        return ()
+    last = values[-1]
+    if not (-limit <= start < limit and -limit <= last < limit):
+        return None
+    if start == last:
+        return (start,)
+    # Narrow the exclusive stop while keeping the same last iteration.
+    stop = last + (1 if step > 0 else -1)
+    if -limit <= stop < limit and -limit <= step < limit:
+        return range(start, stop, step)
+    if start + step == last:
+        return start, last
+    return None
+
+
 def encode_loop_indices(operation: Any) -> tuple[Any, dict[str, list[Any]]]:
     values = operation.params[0]
+    if (
+        isinstance(values, range)
+        and (wire_range := _loop_range_carrier(values)) is not None
+    ):
+        return _replace_indices(operation, wire_range), {
+            "range": [values.start, values.stop, values.step]
+        }
     if not isinstance(values, tuple):
         return operation, {}
     carriers = []
@@ -80,12 +108,29 @@ def encode_loop_indices(operation: Any) -> tuple[Any, dict[str, list[Any]]]:
 def decode_loop_indices(operation: Any, records: Any) -> Any:
     from qiskit.circuit import ForLoopOp
 
-    if (
-        type(operation) is not ForLoopOp
-        or not isinstance(values := operation.params[0], tuple)
-        or not isinstance(records, dict)
-        or not records
-    ):
+    if type(operation) is not ForLoopOp or not isinstance(records, dict) or not records:
+        raise ValueError(_INVALID_INDICES)
+    values = operation.params[0]
+    if "range" in records:
+        fields = records["range"]
+        if (
+            len(records) != 1
+            or not isinstance(fields, list)
+            or len(fields) != 3
+            or any(type(field) is not int for field in fields)
+            or not fields[2]
+        ):
+            raise ValueError(_INVALID_INDICES)
+        restored_range = range(*fields)
+        wire_range = _loop_range_carrier(restored_range)
+        if (
+            wire_range is None
+            or type(values) is not type(wire_range)
+            or values != wire_range
+        ):
+            raise ValueError(_INVALID_INDICES)
+        return _replace_indices(operation, restored_range)
+    if not isinstance(values, tuple):
         raise ValueError(_INVALID_INDICES)
     restored = list(values)
     pending = set(records)

@@ -10,7 +10,6 @@ import inspect
 import re
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from functools import reduce
 from graphlib import CycleError, TopologicalSorter
 from numbers import Integral
 from operator import and_, or_, xor
@@ -52,6 +51,7 @@ _AER_TRUNCATION_ERRORS = (
     "ERROR: Failed to load circuits: invalid unordered_map<K, T> key",
 )
 _AER_UINT_REGISTER_READ_BITS = 32
+_AER_UINT_SCALAR_BITS = 64
 _COUNT_DIGITS = re.compile(r"[01]+|0[bB][01]+|0[xX][0-9a-fA-F]+")
 # The odd 64-bit golden-ratio increment spaces nearby stream indices far
 # apart while visiting every seed in Aer's signed 64-bit interval.
@@ -524,6 +524,15 @@ def _aer_uint_store_writes(
         transformations.append((min(output_width, source.type.width), complement))
         source = source.operand
 
+    # Aer evaluates complements and casts through a fixed-width scalar, even
+    # when the expression specifies a wider unsigned type.
+    if (
+        transformations
+        and widest > _AER_UINT_SCALAR_BITS
+        and isinstance(source, expr.Value)
+    ):
+        return _aer_projected_register_stores(value, register)
+
     # Aer can corrupt wide register reads through its 32-bit intermediates.
     if (
         isinstance(source, expr.Binary)
@@ -586,14 +595,16 @@ def _aer_wide_register_store(operation: Any) -> Iterable[tuple[Clbit, Any]] | No
         and isinstance(value.type, types.Uint)
         and isinstance(value.value, int)
         and value.value >= 0
-        and 64 < value.value.bit_length() <= min(value.type.width, len(register))
+        and _AER_UINT_SCALAR_BITS
+        < value.value.bit_length()
+        <= min(value.type.width, len(register))
     ):
         digits = reversed(f"{value.value:0{len(register)}b}")
         return (
             (bit, digit == "1") for bit, digit in zip(register, digits, strict=True)
         )
 
-    return _aer_uint_store_writes(value, register)
+    return _aer_uint_store_writes(_lower_literal_clbit_indices(value), register)
 
 
 def _lower_aer_constant_control_flow(operation: Any) -> Any:
@@ -1000,17 +1011,50 @@ def _aer_register_index_parts(
         return None
     register = target.var
     width = _aer_uint_significant_width(index)
-    if width is None or width >= len(register).bit_length():
+    if width is None or width > len(register).bit_length():
         return None
     selector = _aer_uint_comparison_bits(index, width)
     if selector is None or len(selector) != width:
         return None
-    return list(register[: 1 << width]), selector
+    if (1 << width) <= len(register):
+        return list(register[: 1 << width]), selector
+
+    # A non-power-of-two register can still be safely addressed when a
+    # computed selector fixes enough bits to exclude every invalid index.
+    fixed = 0
+    variable = []
+    for position, bit in enumerate(selector):
+        mask = 1 << position
+        source = _aer_store_bit_source(bit)
+        if source is not None and source[0] is None:
+            if source[1]:
+                fixed |= mask
+        else:
+            variable.append((mask, bit))
+    if fixed + sum(mask for mask, _ in variable) >= len(register):
+        return None
+
+    addresses = [fixed]
+    for mask, _ in variable:
+        addresses.extend([address | mask for address in addresses])
+    return [register[address] for address in addresses], [bit for _, bit in variable]
 
 
 def _lower_aer_register_index(target: Any, index: Any) -> Any | None:
-    """Read a runtime-selected register bit through supported Boolean logic."""
-    from qiskit.circuit.classical import expr
+    """Read a selected unsigned expression bit through supported Boolean logic."""
+    from qiskit.circuit.classical import expr, types
+
+    if (
+        isinstance(index, expr.Value)
+        and isinstance(index.type, types.Uint)
+        and isinstance(index.value, int)
+        and isinstance(target.type, types.Uint)
+        and 0 <= index.value < target.type.width
+    ):
+        # A fixed read of a computed value needs only its selected bit.
+        bits = _aer_uint_comparison_bits(target, 1, start=index.value)
+        if bits:
+            return bits[0]
 
     parts = _aer_register_index_parts(target, index)
     if parts is None:
@@ -1221,15 +1265,16 @@ def _lower_aer_uint_switch(
                 continue
             condition = expr.lift(True)
         else:
-            condition = reduce(
-                expr.logic_or,
-                (
-                    _lower_aer_wide_register_comparison(
-                        expr.equal(selector, expr.Value(label, selector.type))
-                    )
-                    for label in labels
-                ),
-                expr.lift(False),
+            comparisons = [
+                _lower_aer_wide_register_comparison(
+                    expr.equal(selector, expr.Value(label, selector.type))
+                )
+                for label in labels
+            ]
+            condition = (
+                _reduce_aer_comparison_tree(comparisons, expr.logic_or)
+                if comparisons
+                else expr.lift(False)
             )
         branch = IfElseOp(condition, block, fallback)
         if index == 0:
@@ -1841,7 +1886,10 @@ def _read_experiment_counts(get_counts: Callable[..., Any], experiment: Any) -> 
             return get_counts()
 
     parameter = signature.parameters.get("experiment")
-    if parameter is not None and parameter.kind is inspect.Parameter.KEYWORD_ONLY:
+    if parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
         return get_counts(experiment=experiment)
     try:
         signature.bind(experiment)

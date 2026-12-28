@@ -795,6 +795,33 @@ def test_run_counts_selects_the_submitted_qiskit_experiment(batch_auxiliary_expe
     assert runner.run_counts(ProviderBackend(), circuit, shots=5) == {"1": 5}
 
 
+def test_run_counts_selects_qiskit_experiment_after_a_format_option():
+    from qiskit import QuantumCircuit
+    from qiskit.providers.basic_provider import BasicSimulator
+    from qiskit.result import Result
+
+    class ProviderResult(Result):
+        def get_counts(self, raw=False, experiment=None):
+            if raw:
+                return self.data(experiment)["counts"]
+            return super().get_counts(experiment)
+
+    class ProviderBackend(BasicSimulator):
+        def run(self, run_input, **options):
+            auxiliary = QuantumCircuit(1, 1, name="provider_auxiliary")
+            auxiliary.measure(0, 0)
+            result = super().run([auxiliary, run_input], **options).result()
+            return types.SimpleNamespace(
+                result=lambda: ProviderResult.from_dict(result.to_dict())
+            )
+
+    circuit = QuantumCircuit(1, 1, name="user_circuit")
+    circuit.x(0)
+    circuit.measure(0, 0)
+
+    assert runner.run_counts(ProviderBackend(), circuit, shots=5) == {"1": 5}
+
+
 def test_run_counts_rejects_two_matching_qiskit_experiments():
     from qiskit import QuantumCircuit
     from qiskit.providers.basic_provider import BasicSimulator
@@ -1027,6 +1054,35 @@ def test_aer_wide_literal_store_preserves_all_register_bits(conditional):
     assert runner.run_counts(
         aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
     ) == {f"1 {value:066b}": 4}
+    assert circuit == original
+
+
+@pytest.mark.parametrize("width", [64, 65, 70])
+@pytest.mark.parametrize("high_bit", [False, True])
+@pytest.mark.parametrize("narrow", [False, True])
+def test_aer_complements_wide_unsigned_literals_before_storing(width, high_bit, narrow):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr, types
+
+    destination_width = 12 if narrow else width
+    destination = ClassicalRegister(destination_width, "destination")
+    output = ClassicalRegister(1, "out")
+    circuit = QuantumCircuit(QuantumRegister(1), destination, output)
+    value = (1 << (width - 1)) | 1 if high_bit else 1
+    complement = expr.bit_not(expr.Value(value, types.Uint(width)))
+    expression = (
+        expr.cast(complement, types.Uint(destination_width)) if narrow else complement
+    )
+    circuit.store(destination, expression)
+    circuit.measure(0, output[0])
+    original = circuit.copy()
+
+    destination_mask = (1 << destination_width) - 1
+    expected = (~value) & destination_mask
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
+    ) == {f"0 {expected:0{destination_width}b}": 4}
     assert circuit == original
 
 
@@ -1538,8 +1594,9 @@ def test_aer_compares_computed_wide_unsigned_operands(width, store_result):
 @pytest.mark.parametrize("width", [33, 70])
 @pytest.mark.parametrize("mode", ["store", "if", "switch"])
 @pytest.mark.parametrize("flag_value", [0, 1])
+@pytest.mark.parametrize("indexed_operand", [False, True])
 def test_aer_preserves_wide_unsigned_expressions_with_a_measured_boolean_operand(
-    width, mode, flag_value
+    width, mode, flag_value, indexed_operand
 ):
     aer = pytest.importorskip("qiskit_aer")
     from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
@@ -1557,7 +1614,8 @@ def test_aer_preserves_wide_unsigned_expressions_with_a_measured_boolean_operand
     # A declared width larger than all registers also needs a finite bound
     # on the UInt created from the measured bit.
     unsigned = types.Uint(width + 1 if mode == "if" else width)
-    value = expr.bit_or(expr.cast(source, unsigned), expr.cast(output[0], unsigned))
+    flag = expr.index(output, 0) if indexed_operand else output[0]
+    value = expr.bit_or(expr.cast(source, unsigned), expr.cast(flag, unsigned))
     if mode == "store":
         circuit.store(source, value)
     elif mode == "if":
@@ -1932,6 +1990,38 @@ def test_aer_computed_uint_switch_with_selector_bits_outside_case_wires():
     ) == {"01": 8}
 
 
+@pytest.mark.parametrize(
+    ("label_count", "in_group"), [(0, False), (1025, False), (1025, True)]
+)
+def test_aer_computed_uint_switch_dispatches_grouped_case_labels(label_count, in_group):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr
+
+    selector = ClassicalRegister(11, "selector")
+    output = ClassicalRegister(2, "out")
+    circuit = QuantumCircuit(QuantumRegister(3), selector, output)
+    last_label = 1 << 10
+    circuit.store(selector, last_label)
+    if in_group:
+        circuit.x(0)
+    circuit.measure(0, selector[0])
+    with circuit.switch(expr.bit_xor(selector, 1)) as case:
+        with case(*range(label_count)):
+            circuit.x(1)
+        with case(case.DEFAULT):
+            circuit.x(2)
+    circuit.measure([1, 2], output)
+    original = circuit.copy()
+    expected_output = "01" if in_group else "10"
+    measured_selector = last_label + int(in_group)
+
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
+    ) == {f"{expected_output} {measured_selector:011b}": 4}
+    assert circuit == original
+
+
 @pytest.mark.parametrize("width", [33, 70])
 @pytest.mark.parametrize("case", ["low", "high", "default"])
 def test_aer_computed_wide_unsigned_switch_uses_all_register_bits(width, case):
@@ -2180,6 +2270,48 @@ def test_aer_executes_literal_register_bit_conditions(control, expected):
     assert circuit == original
 
 
+@pytest.mark.parametrize("width", [4, 70])
+@pytest.mark.parametrize("flag", [0, 1])
+@pytest.mark.parametrize("use", ["if", "store", "switch"])
+def test_aer_reads_a_fixed_bit_of_a_computed_unsigned_expression(width, flag, use):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr, types
+
+    data = ClassicalRegister(width, "data")
+    reads = (
+        (expr.bit_xor(data, 1), 0, 1 ^ flag),
+        (expr.shift_left(data, width - 1), width - 1, flag),
+        (expr.bit_not(data), width - 1, 1),
+        (expr.cast(data, types.Uint(100_000)), 99_999, 0),
+    )
+    output = ClassicalRegister(len(reads), "out")
+    circuit = QuantumCircuit(QuantumRegister(len(reads) + 1), data, output)
+    if flag:
+        circuit.x(0)
+    circuit.measure(0, data[0])
+    for bit, (value, address, _) in enumerate(reads):
+        read = expr.index(value, address)
+        if use == "store":
+            circuit.store(output[bit], read)
+            continue
+        if use == "if":
+            with circuit.if_test(read):
+                circuit.x(bit + 1)
+        else:
+            with circuit.switch(read) as case:
+                with case(True):
+                    circuit.x(bit + 1)
+        circuit.measure(bit + 1, output[bit])
+    original = circuit.copy()
+    expected = "".join(str(expected_bit) for _, _, expected_bit in reversed(reads))
+
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
+    ) == {f"{expected} {flag:0{width}b}": 4}
+    assert circuit == original
+
+
 @pytest.mark.parametrize("control", ["if", "while", "switch", "store"])
 @pytest.mark.parametrize("index", [0, 1, 2, 3])
 def test_aer_reads_a_register_bit_at_runtime(control, index):
@@ -2243,6 +2375,72 @@ def test_aer_reads_a_register_bit_with_a_wide_masked_selector():
     assert runner.run_counts(
         aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
     ) == {f"1 {value:070b} 0100": 4}
+
+
+@pytest.mark.parametrize("write", [False, True])
+@pytest.mark.parametrize(
+    ("width", "mask", "prefix", "measured"),
+    [
+        (3, 0b10, 0, 0b01),
+        (3, 0b10, 0, 0b11),
+        (6, 0b101, 0, 0b010),
+        (6, 0b101, 0, 0b011),
+        (6, 0b101, 0, 0b110),
+        (6, 0b101, 0, 0b111),
+        (6, 0b001, 0b100, 0b010),
+        (6, 0b001, 0b100, 0b011),
+    ],
+)
+def test_aer_uses_fixed_selector_bits_for_non_power_of_two_registers(
+    write, width, mask, prefix, measured
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr
+
+    data = ClassicalRegister(width, "data")
+    selector = ClassicalRegister(width.bit_length(), "selector")
+    output = ClassicalRegister(1, "out")
+    output_qubit = len(selector)
+    circuit = QuantumCircuit(QuantumRegister(output_qubit + 1), data, selector, output)
+    initial = (1 << (width - 1)) | 2
+    circuit.store(data, initial)
+    for bit in range(len(selector)):
+        if measured & (1 << bit):
+            circuit.x(bit)
+    circuit.measure(list(range(len(selector))), selector)
+    index = expr.index(data, expr.bit_or(expr.bit_and(selector, mask), prefix))
+    address = (measured & mask) | prefix
+    if write:
+        circuit.store(index, expr.logic_not(index))
+        expected_data = initial ^ (1 << address)
+        expected_output = 0
+    else:
+        with circuit.if_test(index):
+            circuit.x(output_qubit)
+        expected_data = initial
+        expected_output = (initial >> address) & 1
+    circuit.measure(output_qubit, output[0])
+    original = circuit.copy()
+    expected = (
+        f"{expected_output} {measured:0{len(selector)}b} {expected_data:0{width}b}"
+    )
+
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
+    ) == {expected: 4}
+    assert circuit == original
+
+
+def test_aer_register_index_lowering_requires_all_possible_addresses_to_fit():
+    from qiskit import ClassicalRegister
+    from qiskit.circuit.classical import expr
+
+    register = ClassicalRegister(3, "data")
+    selector = ClassicalRegister(2, "selector")
+    # The fixed high bit still allows the out-of-range address three.
+    address = expr.bit_or(selector, 0b10)
+    assert runner._lower_aer_register_index(expr.lift(register), address) is None
 
 
 def test_aer_register_index_lowering_preserves_the_store_destination():

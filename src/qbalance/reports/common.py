@@ -14,6 +14,7 @@ from fractions import Fraction
 from math import isfinite, lcm
 from numbers import Rational
 from pathlib import Path
+from stat import S_ISDIR
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, Iterator, List, Mapping, cast
 
@@ -28,13 +29,13 @@ from qbalance._decimal_values import (
 )
 from qbalance.strategies import StrategySpec
 from qbalance.utils import (
+    _decode_json,
     _directory_write_lock,
     _has_numpy_mask,
     _replace_with_retry,
     _try_posix_rename_exchange,
     atomic_write_bytes,
     finite_float_or_none,
-    load_json,
 )
 
 
@@ -64,10 +65,21 @@ def load_matrix(path: Path, *, preserve_decimal: bool = False) -> Dict[str, Any]
         ValueError: If the file cannot be read, is not JSON, or is not a
             JSON object.
     """
+    data, _ = _load_matrix_snapshot(path, preserve_decimal=preserve_decimal)
+    return data
+
+
+def _load_matrix_snapshot(
+    path: Path, *, preserve_decimal: bool = True
+) -> tuple[Dict[str, Any], os.stat_result]:
+    """Read the matrix and identify the file whose bytes were read."""
     source = Path(path)
     try:
-        data = load_json(
-            source, parse_float=_read_matrix_decimal if preserve_decimal else None
+        with source.open("rb") as stream:
+            payload = stream.read()
+            source_stat = os.fstat(stream.fileno())
+        data = _decode_json(
+            payload, parse_float=_read_matrix_decimal if preserve_decimal else None
         )
     except (ValueError, InvalidOperation) as exc:
         raise ValueError(f"Invalid matrix JSON in {source}: {exc}") from exc
@@ -76,33 +88,59 @@ def load_matrix(path: Path, *, preserve_decimal: bool = False) -> Dict[str, Any]
 
     if not isinstance(data, Mapping):
         raise ValueError(f"Matrix JSON in {source} must be an object.")
-    return cast(Dict[str, Any], dict(data))
+    return cast(Dict[str, Any], dict(data)), source_stat
 
 
-def check_report_output(matrix_json: Path, destination: Path) -> None:
+def check_report_output(
+    matrix_json: Path, destination: Path, *, source_stat: os.stat_result | None = None
+) -> None:
     """Reject a report destination that is a directory or the input matrix."""
-    if destination.is_dir():
-        raise IsADirectoryError(f"Report output {destination} is a directory")
     try:
-        is_matrix = destination.samefile(matrix_json)
+        destination_stat = destination.stat()
     except FileNotFoundError:
         return
+    if S_ISDIR(destination_stat.st_mode):
+        raise IsADirectoryError(f"Report output {destination} is a directory")
+    is_matrix = source_stat is not None and os.path.samestat(
+        destination_stat, source_stat
+    )
+    if not is_matrix:
+        with suppress(FileNotFoundError):
+            is_matrix = os.path.samestat(destination_stat, matrix_json.stat())
     if is_matrix:
         raise ValueError(
             f"Report output {destination} would overwrite the input matrix"
         )
 
 
-def write_report(matrix_json: Path, destination: Path, content: str) -> Path:
+def _published_report_path(requested: Path, destination: Path) -> Path:
+    """Keep a relative spelling when it still opens the published report."""
+    if not requested.is_absolute():
+        with suppress(OSError):
+            if requested.samefile(destination):
+                return requested
+    return destination
+
+
+def write_report(
+    matrix_json: Path,
+    destination: Path,
+    content: str,
+    *,
+    source_stat: os.stat_result | None = None,
+) -> Path:
     """Publish a complete report and preserve the matrix it was rendered from."""
+    matrix_json = Path(matrix_json).absolute()
+    requested = Path(destination)
+    destination = requested.absolute()
     # Filesystem names and legacy JSON labels can contain lone surrogates.
     # Show them as literal escapes while preserving valid Unicode in the report.
     payload = content.encode("utf-8", errors="backslashreplace")
     destination.parent.mkdir(parents=True, exist_ok=True)
     with _directory_write_lock(destination.parent):
-        check_report_output(matrix_json, destination)
+        check_report_output(matrix_json, destination, source_stat=source_stat)
         atomic_write_bytes(destination, payload)
-    return destination
+    return _published_report_path(requested, destination)
 
 
 def _backup_report(source: Path, backup: Path) -> None:
@@ -161,9 +199,17 @@ def _publish_report_pair(staging: Path, markdown: Path, html: Path) -> None:
 
 
 def write_report_pair(
-    matrix_json: Path, out_dir: Path, markdown: str, html: str
+    matrix_json: Path,
+    out_dir: Path,
+    markdown: str,
+    html: str,
+    *,
+    source_stat: os.stat_result | None = None,
 ) -> list[Path]:
     """Stage both reports, then publish them together with rollback on failure."""
+    matrix_json = Path(matrix_json).absolute()
+    requested = Path(out_dir)
+    out_dir = requested.absolute()
     markdown_path = out_dir / "report.md"
     html_path = out_dir / "report.html"
     reports = ((markdown_path, markdown), (html_path, html))
@@ -179,9 +225,12 @@ def write_report_pair(
         with _directory_write_lock(out_dir):
             # A destination could have changed while the files were staged.
             for destination, _ in reports:
-                check_report_output(matrix_json, destination)
+                check_report_output(matrix_json, destination, source_stat=source_stat)
             _publish_report_pair(staging, markdown_path, html_path)
-    return [markdown_path, html_path]
+    return [
+        _published_report_path(requested / destination.name, destination)
+        for destination, _ in reports
+    ]
 
 
 _BOOLEAN_OPTION: TypeAdapter[bool] = TypeAdapter(bool)

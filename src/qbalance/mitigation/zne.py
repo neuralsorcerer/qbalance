@@ -30,6 +30,7 @@ from qbalance.utils import (
     _is_operation,
     _is_scheduling_directive,
     _replace_control_flow_blocks,
+    _schedule_instruction_duration,
     _statically_reachable_blocks,
     bit_index,
     executed_operation_count,
@@ -582,15 +583,12 @@ def _inverse_fold_segment(
 
 def _is_foldable_instruction(operation: Any, qubits: tuple[Any, ...]) -> bool:
     """Whether repeating an instruction can scale gate or idle noise."""
-    from qiskit.circuit import Delay, Duration
-    from qiskit.circuit.classical import expr
+    from qiskit.circuit import Delay
 
     if not qubits:
         return False
     if isinstance(operation, Delay):
-        duration = operation.duration
-        if isinstance(duration, expr.Value) and isinstance(duration.value, Duration):
-            duration = duration.value.value()
+        duration, _ = _schedule_instruction_duration(operation, round_delay_ticks=False)
         return bool(duration != 0)
     return _is_operation(operation)
 
@@ -758,6 +756,8 @@ def _rebase_to_backend(circuit: Any, backend: Any) -> Any:
     ):
         return circuit
 
+    from qbalance.transpile._dd_padding import prepare_global_target_durations
+    from qbalance.transpile._synthesis_switch import preserve_synthesis_switch_labels
     from qbalance.transpile.noise_aware_layout import _registered_gate_names
     from qbalance.transpile.suppression import (
         _first_unsupported_gate,
@@ -784,6 +784,7 @@ def _rebase_to_backend(circuit: Any, backend: Any) -> Any:
             if _first_unsupported_gate(named, target, aliases) is None:
                 return named
         if isinstance(backend, BackendV2) and num_qubits == backend.num_qubits:
+            prepare_global_target_durations(target)
             pass_manager = generate_preset_pass_manager(
                 optimization_level=0,
                 backend=backend,
@@ -808,6 +809,7 @@ def _rebase_to_backend(circuit: Any, backend: Any) -> Any:
             )
             if restore:
                 pass_manager.append(restore)
+        preserve_synthesis_switch_labels(pass_manager)
         rebased = pass_manager.run(circuit)
     except Exception as exc:
         name, qubits = unsupported

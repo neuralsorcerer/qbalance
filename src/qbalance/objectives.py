@@ -128,22 +128,30 @@ class Objective:
         self, metrics: Mapping[str, Any]
     ) -> tuple[float, dict[str, float]]:
         """Return the aggregate score and float terms for reporting."""
+        score, terms, _ = self._score_details(metrics)
+        return score, terms
+
+    def _score_details(
+        self, metrics: Mapping[str, Any]
+    ) -> tuple[float, dict[str, float], Collection[str]]:
+        """Return the score, reportable terms, and names of all contributions."""
         if type(self)._terms is not Objective._terms:
             measured = list(self._terms(metrics))
             score = _sum_finite_terms([term for _, term in measured])
+            totals = _custom_term_totals(measured)
             reported = {
                 key: rounded
-                for key, total in _custom_term_totals(measured).items()
+                for key, total in totals.items()
                 if math.isfinite(rounded := _rounded_score(total))
             }
-            return score, reported
+            return score, reported, totals.keys()
 
         total = Fraction()
         terms: dict[str, float] = {}
         for key, product, term in self._term_products(metrics):
             total += product
             terms[key] = term
-        return _rounded_score(total), terms
+        return _rounded_score(total), terms, terms.keys()
 
     def _terms(self, metrics: Mapping[str, Any]) -> Iterator[tuple[str, float]]:
         """Yield the finite weighted terms contributed by these metrics."""

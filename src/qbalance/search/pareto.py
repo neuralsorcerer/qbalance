@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, localcontext
 from fractions import Fraction
 from functools import cmp_to_key
 from numbers import Integral
@@ -15,7 +15,7 @@ from typing import List, Tuple
 
 import numpy as np
 
-from qbalance._decimal_values import _decimal_ratio
+from qbalance._decimal_values import _decimal_ratio, _parse_finite_decimal
 from qbalance.utils import _has_numpy_mask, finite_float_or_none
 
 _MetricValue = int | float | Fraction | Decimal
@@ -35,6 +35,13 @@ def _metric_value(metrics: Mapping[str, object] | None, key: str) -> _MetricValu
         if raw.ndim != 0 or raw.dtype.kind in "Mm" or _has_numpy_mask(raw):
             return float("inf")
         raw = raw[()]
+    if isinstance(raw, str):
+        with localcontext() as context:
+            context.traps[InvalidOperation] = True
+            try:
+                raw = _parse_finite_decimal(raw)
+            except (InvalidOperation, ValueError):
+                return float("inf")
     # These real scalars can be finite outside the range of a float. Compare
     # them directly so large or nearby values still define strict dominance.
     if isinstance(raw, Integral) and not isinstance(raw, np.timedelta64):

@@ -368,6 +368,36 @@ def test_loading_a_balanced_workload_detects_replacement_between_reads(
     assert result.dataset.load_circuits()[0] == newer
 
 
+def test_loading_a_relative_workload_keeps_its_original_source(tmp_path, monkeypatch):
+    launched = tmp_path / "launch"
+    elsewhere = tmp_path / "elsewhere"
+    for base, name, depth in ((launched, "initial", 1), (elsewhere, "alternate", 2)):
+        circuit = QuantumCircuit(1, name=name)
+        circuit.x(0)
+        dataset = save_dataset(base / "source", [circuit])
+        balanced = workload.BalancedWorkload(
+            dataset,
+            "fake:generic:2",
+            {name: Strategy(StrategySpec(), {"depth": depth})},
+        )
+        balanced.save(base / "bundle")
+    read_results = workload.load_json
+
+    def read_results_then_change_directory(path):
+        payload = read_results(path)
+        monkeypatch.chdir(elsewhere)
+        return payload
+
+    monkeypatch.chdir(launched)
+    monkeypatch.setattr(workload, "load_json", read_results_then_change_directory)
+
+    restored = workload.load_balanced_workload("bundle")
+
+    assert restored.dataset.root.samefile(launched / "bundle" / "dataset")
+    assert restored.dataset.load_circuits()[0].name == "initial"
+    assert restored.selections["initial"].metrics["depth"] == 1
+
+
 @pytest.mark.parametrize("artifact_format", ["qpy", "qasm"])
 def test_adjusted_workload_rejects_changed_legacy_artifact(tmp_path, artifact_format):
     source = tmp_path / "source"

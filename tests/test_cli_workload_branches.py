@@ -801,7 +801,6 @@ def test_cli_report_keeps_outputs_if_html_cannot_be_written(
 
 def test_cli_reports_share_one_matrix_snapshot(tmp_path, monkeypatch):
     import json
-    from pathlib import Path
 
     from typer.testing import CliRunner
 
@@ -834,18 +833,18 @@ def test_cli_reports_share_one_matrix_snapshot(tmp_path, monkeypatch):
         )
 
     matrix.write_bytes(matrix_bytes("first-backend"))
-    read_bytes = Path.read_bytes
+    load_matrix = cli._load_matrix_snapshot
     reads = []
 
     def read_then_replace(path, *args, **kwargs):
-        contents = read_bytes(path, *args, **kwargs)
+        snapshot = load_matrix(path, *args, **kwargs)
         if path == matrix:
             reads.append(path)
             if len(reads) == 1:
                 atomic_write_bytes(matrix, matrix_bytes("second-backend"))
-        return contents
+        return snapshot
 
-    monkeypatch.setattr(Path, "read_bytes", read_then_replace)
+    monkeypatch.setattr(cli, "_load_matrix_snapshot", read_then_replace)
     result = CliRunner().invoke(
         cli.app, ["report", str(matrix), "-o", str(out), "--html"]
     )

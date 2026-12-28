@@ -15,7 +15,7 @@ from qiskit.circuit.library import CXGate, SwapGate, XGate
 from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.dagcircuit import DAGCircuit
 from qiskit.passmanager import BaseController
-from qiskit.transpiler import Target
+from qiskit.transpiler import PassManager, StagedPassManager, Target
 from qiskit.transpiler.exceptions import TranspilerError
 from qiskit.transpiler.passes import BasisTranslator, HighLevelSynthesis
 
@@ -127,7 +127,7 @@ def _basis_with_switch_labels(
     return translate
 
 
-def preserve_synthesis_switch_labels(preset: Any) -> None:
+def preserve_synthesis_switch_labels(manager: PassManager) -> None:
     """Preserve switch labels and physical operands in stock translation."""
     from qbalance.transpile._basis_translation import (
         _basis_with_nested_swap_repair,
@@ -136,11 +136,12 @@ def preserve_synthesis_switch_labels(preset: Any) -> None:
         preserve_timed_global_basis,
     )
 
-    tasks = [
-        stage.to_flow_controller()
-        for name in ("translation", "optimization")
-        if (stage := getattr(preset, name, None)) is not None
-    ]
+    stages = (
+        (manager.translation, manager.optimization)
+        if isinstance(manager, StagedPassManager)
+        else (manager,)
+    )
+    tasks = [stage.to_flow_controller() for stage in stages if stage is not None]
     while tasks:
         task = tasks.pop()
         if isinstance(task, BaseController):

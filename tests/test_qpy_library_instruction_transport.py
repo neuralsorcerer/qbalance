@@ -2144,6 +2144,49 @@ def test_qpy_normalizes_renamed_pauli_product_measurement_on_wire():
     assert fingerprint_circuit(restored) == fingerprint_circuit(source)
 
 
+@pytest.mark.parametrize(
+    ("constructor", "arguments"),
+    [
+        (library.LinearFunction, ([[1, 0], [1, 1]],)),
+        (library.RVGate, (0.1, 0.2, 0.3)),
+    ],
+    ids=["matrix-linear-function", "default-rotation-basis"],
+)
+def test_dataset_preserves_native_names_used_by_backend_targets(
+    tmp_path, constructor, arguments
+):
+    operation = constructor(*arguments)
+    operation.label = "authored label"
+    canonical_name = operation.name
+    default = _circuit(operation.copy())
+    operation.name = "target_primitive"
+    source = _circuit(operation)
+    assert source.data[0].operation._definition is None
+
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+    result = restored.data[0].operation
+    assert type(result) is constructor
+    assert result.name == operation.name
+    assert result.label == operation.label
+    assert result._definition is None
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(restored) != fingerprint_circuit(default)
+
+    with (dataset.root / dataset.records[0].artifact).open("rb") as stream:
+        (stock,) = qpy.load(stream)
+    assert type(stock.data[0].operation) is constructor
+    assert stock.data[0].operation.name == canonical_name
+
+    target = Target(num_qubits=source.num_qubits)
+    target.add_instruction(operation, {tuple(range(source.num_qubits)): None})
+    compiled = transpile(restored, target=target, optimization_level=0)
+    assert [entry.operation.name for entry in compiled.data] == [operation.name]
+    expected = Operator(source).data
+    np.testing.assert_allclose(Operator(stock).data, expected, atol=1e-12)
+    np.testing.assert_allclose(Operator(compiled).data, expected, atol=1e-12)
+
+
 def test_qpy_preserves_native_names_after_loop_binder_restoration():
     vector = ParameterVector("angles", 4)
     angle = vector[3]

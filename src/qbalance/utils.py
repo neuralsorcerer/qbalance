@@ -867,6 +867,17 @@ def _unique_json_object(
     return fields
 
 
+def _decode_json(
+    data: bytes, *, parse_float: Callable[[str], Any] | None = None
+) -> Any:
+    """Decode JSON bytes using the shared duplicate-key check."""
+    return json.loads(
+        data,
+        object_pairs_hook=_unique_json_object,
+        parse_float=parse_float,
+    )
+
+
 def load_json(
     path: Path, *, parse_float: Callable[[str], Any] | None = None
 ) -> Dict[str, Any]:
@@ -878,12 +889,9 @@ def load_json(
         OSError: If the file cannot be read.
         ValueError: If it cannot be decoded as Unicode JSON or repeats an object key.
     """
-    data = json.loads(
-        path.read_bytes(),
-        object_pairs_hook=_unique_json_object,
-        parse_float=parse_float,
+    return cast(
+        Dict[str, Any], _decode_json(path.read_bytes(), parse_float=parse_float)
     )
-    return cast(Dict[str, Any], data)
 
 
 def _schedule_inputs(circuit: Any) -> tuple[Any, ...]:
@@ -1088,7 +1096,9 @@ def _schedule_instruction_end(
     return Fraction(start) + Fraction(length) * exact_scale
 
 
-def _schedule_instruction_duration(operation: Delay | BoxOp) -> tuple[Any, str]:
+def _schedule_instruction_duration(
+    operation: Delay | BoxOp, *, round_delay_ticks: bool = True
+) -> tuple[Any, str]:
     """Resolve a declared duration when its value is known without a backend."""
     length = operation.duration
     if isinstance(length, expr.Value) and isinstance(length.value, Duration):
@@ -1114,7 +1124,7 @@ def _schedule_instruction_duration(operation: Delay | BoxOp) -> tuple[Any, str]:
     ):
         value = length.accept(evaluator)
         if evaluator.in_cycles():
-            if isinstance(operation, Delay):
+            if round_delay_ticks and isinstance(operation, Delay):
                 # Match Qiskit's delay rounding without its conversion warning.
                 value = round(value / 1.0)
             return value, "dt"

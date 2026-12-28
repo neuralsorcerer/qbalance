@@ -926,14 +926,18 @@ def _retry_ordered_layouts(
         )
         if layout is not None:
             yield layout
-        for allow_reversed_operands in (False, True):
-            yield from _sparse_ordered_layouts(
-                backend,
-                circuit,
-                allow_canonical_rx=True,
-                include_sparse_native=True,
-                allow_reversed_operands=allow_reversed_operands,
-            )
+        # Try the existing pair-based placements first. They can still work
+        # when translation decomposes a gate with more than two operands.
+        for include_wide_gates in (False, True):
+            for allow_reversed_operands in (False, True):
+                yield from _sparse_ordered_layouts(
+                    backend,
+                    circuit,
+                    allow_canonical_rx=True,
+                    include_sparse_native=True,
+                    allow_reversed_operands=allow_reversed_operands,
+                    include_wide_gates=include_wide_gates,
+                )
 
     def attempts() -> Iterator[tuple[StrategySpec, Any, str | None]]:
         attempted = [initial_layout]

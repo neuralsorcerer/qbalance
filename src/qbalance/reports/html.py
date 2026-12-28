@@ -11,8 +11,9 @@ from typing import Any, Dict, List
 
 from qbalance.errors import OptionalDependencyError
 from qbalance.reports.common import (
+    _load_matrix_snapshot,
+    _published_report_path,
     _report_tables,
-    load_matrix,
     matrix_results,
     write_report,
 )
@@ -35,9 +36,15 @@ def render_html(matrix_json: Path, out_dir: Path) -> Path:
         OptionalDependencyError: If jinja2 is not installed.
         ValueError: If the matrix JSON cannot be read or has an unusable shape.
     """
-    results = matrix_results(load_matrix(matrix_json, preserve_decimal=True))
-    content = _render_html_content(results, Path(matrix_json).name)
-    return write_report(matrix_json, Path(out_dir) / "report.html", content)
+    matrix_json = Path(matrix_json).absolute()
+    requested = Path(out_dir) / "report.html"
+    destination = requested.absolute()
+    data, source_stat = _load_matrix_snapshot(matrix_json)
+    content = _render_html_content(matrix_results(data), matrix_json.name)
+    return _published_report_path(
+        requested,
+        write_report(matrix_json, destination, content, source_stat=source_stat),
+    )
 
 
 def _render_html_content(results: List[Dict[str, Any]], matrix_name: str) -> str:

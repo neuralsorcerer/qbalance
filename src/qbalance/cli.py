@@ -36,8 +36,9 @@ from qbalance.errors import QBalanceError
 from qbalance.objectives import load_objective
 from qbalance.plugins import list_plugins
 from qbalance.reports.common import (
+    _load_matrix_snapshot,
+    _published_report_path,
     check_report_output,
-    load_matrix,
     matrix_results,
     write_report_pair,
 )
@@ -454,23 +455,28 @@ def report_cmd(
     ),
 ):
     """Render a matrix JSON file as report.md (and report.html with --html)."""
-    out = Path(out)
+    matrix_json = Path(matrix_json).absolute()
+    requested = Path(out)
+    out = requested.absolute()
     check_report_output(matrix_json, out / "report.md")
     if html:
         check_report_output(matrix_json, out / "report.html")
         # Both reports describe the same matrix even if another process
         # replaces it while we render. Prepare both before publishing either.
-        results = matrix_results(load_matrix(matrix_json, preserve_decimal=True))
-        matrix_name = Path(matrix_json).name
+        data, source_stat = _load_matrix_snapshot(matrix_json)
+        results = matrix_results(data)
+        matrix_name = matrix_json.name
         paths = write_report_pair(
             matrix_json,
             out,
             _render_markdown_content(results, matrix_name),
             _render_html_content(results, matrix_name),
+            source_stat=source_stat,
         )
     else:
         paths = [render_markdown(matrix_json, out)]
     for path in paths:
+        path = _published_report_path(requested / path.name, path)
         console.print(f"[green]Wrote[/green] {escape(str(path))}")
 
 

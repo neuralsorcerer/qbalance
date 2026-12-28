@@ -134,6 +134,41 @@ def test_save_dataset_rejects_misaligned_metadata(
         save_dataset(tmp_path / "dataset", [_DummyCircuit("a")], metadata=[])
 
 
+def test_save_dataset_keeps_circuit_membership_and_metadata_during_serialization(
+    tmp_path, monkeypatch
+):
+    from qiskit import QuantumCircuit
+
+    import qbalance.dataset as dataset_module
+
+    first = QuantumCircuit(1, name="first")
+    second = QuantumCircuit(1, name="second")
+    second.x(0)
+    circuits = [first, second]
+    metadata = [{"labels": ["first"]}, {"labels": ["second"]}]
+    dump_qpy = dataset_module.dump_qpy
+
+    def dump_and_change_inputs(qpy, entries, handle):
+        dump_qpy(qpy, entries, handle)
+        if entries[0] is first:
+            circuits.pop()
+            metadata[1]["labels"].append("changed")
+
+    monkeypatch.setattr(dataset_module, "dump_qpy", dump_and_change_inputs)
+
+    saved = save_dataset(tmp_path / "dataset", circuits, metadata)
+
+    assert circuits == [first]
+    assert metadata[1]["labels"] == ["second", "changed"]
+    assert saved.names() == ["first", "second"]
+    reloaded = load_dataset(saved.root)
+    assert [record.metadata for record in reloaded.records] == [
+        {"labels": ["first"]},
+        {"labels": ["second"]},
+    ]
+    assert reloaded.load_circuits() == [first, second]
+
+
 def test_save_dataset_rejects_existing_directory_without_overwrite(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -1271,6 +1306,94 @@ def test_relative_dataset_handles_replay_from_the_original_working_directory(
         assert dataset.root.is_absolute()
         train, _ = dataset.split(frac_train=1)
         assert train.load_circuits() == [original]
+
+
+@pytest.mark.parametrize("change", ["working-directory", "record-list"])
+def test_direct_dataset_load_keeps_its_entry_inputs(tmp_path, monkeypatch, change):
+    from qiskit import QuantumCircuit
+
+    import qbalance.dataset as dataset_module
+
+    first = QuantumCircuit(1, name="first")
+    second = QuantumCircuit(1, name="second")
+    second.x(0)
+    distractor = QuantumCircuit(1, name="second")
+    distractor.z(0)
+    other = tmp_path / "other"
+    save_dataset(tmp_path / "dataset", [first, second])
+    save_dataset(other / "dataset", [first, distractor])
+    dataset = CircuitDataset(
+        Path("dataset"),
+        [CircuitRecord(name, f"{name}.qpy", "qpy") for name in ("first", "second")],
+    )
+    load_qpy = dataset_module.load_qpy
+
+    def load_and_change_inputs(qpy, handle):
+        result = load_qpy(qpy, handle)
+        if result[0].name == "first":
+            if change == "working-directory":
+                monkeypatch.chdir(other)
+            else:
+                dataset.records.pop()
+        return result
+
+    monkeypatch.setattr(dataset_module, "load_qpy", load_and_change_inputs)
+    monkeypatch.chdir(tmp_path)
+
+    assert dataset.load_circuits() == [first, second]
+
+
+@pytest.mark.parametrize("digest_bound", [False, True], ids=["legacy", "digest-bound"])
+def test_direct_dataset_load_keeps_the_entry_qasm_include_search(
+    tmp_path, monkeypatch, digest_bound
+):
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Operator
+
+    import qbalance.dataset as dataset_module
+
+    first = QuantumCircuit(1, name="first")
+    root = tmp_path / "dataset"
+    dataset = save_dataset(root, [first])
+    qasm = (
+        b'OPENQASM 2.0; include "qelib1.inc"; include "custom.inc"; '
+        b"qreg q[1]; custom q[0];"
+    )
+    (root / "second.qasm").write_bytes(qasm)
+    dataset = CircuitDataset(
+        root,
+        [
+            *dataset.records,
+            CircuitRecord(
+                "second",
+                "second.qasm",
+                "qasm",
+                artifact_sha256=(
+                    hashlib.sha256(qasm).hexdigest() if digest_bound else None
+                ),
+            ),
+        ],
+    )
+    other = tmp_path / "other"
+    other.mkdir()
+    (tmp_path / "custom.inc").write_text("gate custom a { x a; }", encoding="ascii")
+    (other / "custom.inc").write_text("gate custom a { z a; }", encoding="ascii")
+    load_qpy = dataset_module.load_qpy
+
+    def load_and_change_directory(qpy, handle):
+        result = load_qpy(qpy, handle)
+        monkeypatch.chdir(other)
+        return result
+
+    monkeypatch.setattr(dataset_module, "load_qpy", load_and_change_directory)
+    monkeypatch.chdir(tmp_path)
+
+    loaded_first, loaded_second = dataset.load_circuits()
+
+    expected = QuantumCircuit(1)
+    expected.x(0)
+    assert loaded_first == first
+    assert Operator(loaded_second).equiv(Operator(expected))
 
 
 def test_load_circuits_rejects_unknown_format(

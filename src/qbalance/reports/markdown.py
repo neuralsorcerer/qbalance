@@ -11,8 +11,9 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from qbalance.reports.common import (
+    _load_matrix_snapshot,
+    _published_report_path,
     _report_tables,
-    load_matrix,
     matrix_results,
     write_report,
 )
@@ -63,9 +64,15 @@ def render_markdown(matrix_json: Path, out_dir: Path) -> Path:
     """
     # Read and validate before touching out_dir, so a bad matrix leaves no
     # empty report directory behind.
-    results = matrix_results(load_matrix(matrix_json, preserve_decimal=True))
-    content = _render_markdown_content(results, Path(matrix_json).name)
-    return write_report(matrix_json, Path(out_dir) / "report.md", content)
+    matrix_json = Path(matrix_json).absolute()
+    requested = Path(out_dir) / "report.md"
+    destination = requested.absolute()
+    data, source_stat = _load_matrix_snapshot(matrix_json)
+    content = _render_markdown_content(matrix_results(data), matrix_json.name)
+    return _published_report_path(
+        requested,
+        write_report(matrix_json, destination, content, source_stat=source_stat),
+    )
 
 
 def _render_markdown_content(results: List[Dict[str, Any]], matrix_name: str) -> str:

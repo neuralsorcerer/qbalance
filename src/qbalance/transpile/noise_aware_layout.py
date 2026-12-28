@@ -1139,11 +1139,12 @@ def _ordered_gate_requirements(
     *,
     include_sparse_native: bool,
     allow_reversed_operands: bool = False,
+    include_wide_gates: bool = False,
 ) -> tuple[
     dict[tuple[int, ...], set[frozenset[_OrderedGateRegistration]]],
-    dict[tuple[int, int], set[_OrderedGateRegistration]],
+    dict[tuple[int, ...], set[_OrderedGateRegistration]],
 ]:
-    """Match each two-qubit operation to its eligible registration names."""
+    """Match multi-qubit operations to their eligible ordered registrations."""
     from qiskit.circuit import Gate
     from qiskit.circuit.library import CXGate
 
@@ -1172,10 +1173,14 @@ def _ordered_gate_requirements(
         if name != gate_name and None not in target[name]
     }
     required: dict[tuple[int, ...], set[frozenset[_OrderedGateRegistration]]] = {}
-    for operation, pair in _logical_operations(
+    for operation, qargs in _logical_operations(
         circuit, lambda bit: bit_index(circuit, bit), intrinsic.keys() | named
     ):
-        if len(pair) != 2 or not isinstance(operation, Gate):
+        if (
+            len(qargs) < 2
+            or (len(qargs) > 2 and not include_wide_gates)
+            or not isinstance(operation, Gate)
+        ):
             continue
         native = operation.name
         if (
@@ -1212,9 +1217,12 @@ def _ordered_gate_requirements(
                 or any(None in target[name] for name, _ in candidates)
             ):
                 continue
-        required.setdefault(pair, set()).add(candidates)
+        required.setdefault(qargs, set()).add(candidates)
 
-    edges: dict[tuple[int, int], set[_OrderedGateRegistration]] = {}
+    if include_wide_gates and all(len(qargs) == 2 for qargs in required):
+        return {}, {}
+
+    available: dict[tuple[int, ...], set[_OrderedGateRegistration]] = {}
     options = {
         item for groups in required.values() for group in groups for item in group
     }
@@ -1224,18 +1232,18 @@ def _ordered_gate_requirements(
         symmetric = allow_reversed_operands and is_symmetric_target_registration(
             name, target.operation_from_name(name)
         )
-        for pair in properties:
-            edges.setdefault(pair[::-1] if reverse else pair, set()).add(
+        for qargs in properties:
+            available.setdefault(qargs[::-1] if reverse else qargs, set()).add(
                 (name, reverse)
             )
             added_reverse |= reverse
-            if symmetric and pair[::-1] not in properties:
-                edges.setdefault(pair[::-1], set()).add((name, reverse))
+            if symmetric and qargs[::-1] not in properties:
+                available.setdefault(qargs[::-1], set()).add((name, reverse))
                 added_reverse = True
     if allow_reversed_operands and not added_reverse:
         # The exact ordered search already tried this same placement graph.
         return {}, {}
-    return required, edges
+    return required, available
 
 
 def _sparse_ordered_layouts(
@@ -1245,17 +1253,19 @@ def _sparse_ordered_layouts(
     allow_canonical_rx: bool,
     include_sparse_native: bool,
     allow_reversed_operands: bool = False,
+    include_wide_gates: bool = False,
 ) -> Iterator[Any]:
-    """Match calibrated edges in equivalent operand orders."""
+    """Match calibrated physical tuples in supported operand orders."""
     target = _backend_target(backend)
     size = getattr(target, "num_qubits", None)
     if size is None or circuit.num_qubits > size:
         return
-    required, edges = _ordered_gate_requirements(
+    required, available = _ordered_gate_requirements(
         target,
         circuit,
         include_sparse_native=include_sparse_native,
         allow_reversed_operands=allow_reversed_operands,
+        include_wide_gates=include_wide_gates,
     )
     if not required:
         return
@@ -1274,29 +1284,52 @@ def _sparse_ordered_layouts(
     )
     eligible = _qubit_eligibility(target, circuit, size, aliases=aliases)
 
+    def add_operands(graph: PyDiGraph, operands: list[int], registrations: Any) -> None:
+        if len(operands) == 2:
+            first, second = operands
+            graph.add_edge(first, second, registrations)
+        else:
+            # Match the whole registration together through position-labelled
+            # edges. Pairwise edges could combine tuples that never coexist.
+            group = graph.add_node(registrations)
+            for position, operand in enumerate(operands):
+                graph.add_edge(group, operand, position)
+
     logical = PyDiGraph(multigraph=False)
     indices = {
         qubit: logical.add_node(qubit)
-        for qubit in sorted({qubit for pair in required for qubit in pair})
+        for qubit in sorted({qubit for qargs in required for qubit in qargs})
     }
-    for (first, second), options in required.items():
-        logical.add_edge(indices[first], indices[second], tuple(options))
+    for qargs, options in required.items():
+        add_operands(logical, [indices[qubit] for qubit in qargs], tuple(options))
     physical = PyDiGraph(multigraph=False)
     physical.add_nodes_from(range(size))
-    for (first, second), registered in sorted(edges.items()):
-        physical.add_edge(first, second, registered)
+    for qargs, registered in sorted(available.items()):
+        add_operands(physical, list(qargs), registered)
 
     def edge_supports(left: Any, right: Any) -> bool:
+        if isinstance(left, int) or isinstance(right, int):
+            return bool(left == right)
         options, registered = (
             (left, right) if isinstance(left, tuple) else (right, left)
         )
         return all(not registered.isdisjoint(names) for names in options)
 
     unrestricted = np.ones(size, dtype=bool)
+
+    def node_supports(candidate: Any, required: Any) -> bool:
+        if isinstance(required, int):
+            return isinstance(candidate, int) and bool(
+                eligible.get(required, unrestricted)[candidate]
+            )
+        return isinstance(candidate, set) and all(
+            not candidate.isdisjoint(names) for names in required
+        )
+
     matches = digraph_vf2_mapping(
         physical,
         logical,
-        node_matcher=lambda wire, qubit: bool(eligible.get(qubit, unrestricted)[wire]),
+        node_matcher=node_supports,
         edge_matcher=edge_supports,
         subgraph=True,
         induced=False,
@@ -1305,7 +1338,11 @@ def _sparse_ordered_layouts(
     )
     wires = np.arange(size)
     for match in islice(matches, _MAX_REACHABLE_LAYOUTS):
-        placed = {logical[node]: wire for wire, node in match.items()}
+        placed = {
+            logical[node]: wire
+            for wire, node in match.items()
+            if isinstance(logical[node], int)
+        }
         if len(placed) == circuit.num_qubits:
             yield Layout({circuit.qubits[q]: wire for q, wire in placed.items()})
             continue

@@ -19,7 +19,9 @@ from qbalance._qpy_wide_switch import (
 )
 
 _INVALID = "Invalid QBalance QPY instruction scalar"
+_LONGDOUBLE_PRECISION = "QPY cannot represent a longdouble exactly on this platform"
 _SIGNED_LIMIT = 1 << 63
+_NUMPY_LONG_LONG_TYPES = {"longlong": np.longlong, "ulonglong": np.ulonglong}
 _NUMPY_SCALARS = {
     np.bool_,
     np.int8,
@@ -38,6 +40,42 @@ _NUMPY_SCALARS = {
 }
 
 
+def _encode_finite_longdouble(value: np.longdouble) -> str:
+    numerator, denominator = value.as_integer_ratio()
+    if not numerator:
+        return "-0x0p0" if np.signbit(value) else "0x0p0"
+    # Remove trailing binary zeros so each exact value has one representation.
+    magnitude = abs(numerator)
+    zeros = (magnitude & -magnitude).bit_length() - 1
+    exponent = zeros - (denominator.bit_length() - 1)
+    return f"{numerator >> zeros:#x}p{exponent}"
+
+
+def _decode_finite_longdouble(payload: str) -> np.longdouble:
+    try:
+        hexadecimal, decimal = payload.split("p")
+        significand = int(hexadecimal, 16)
+        exponent = int(decimal)
+    except ValueError as error:
+        raise ValueError(_INVALID) from error
+
+    limits = np.finfo(np.longdouble)
+    width = abs(significand).bit_length()
+    if width:
+        if (
+            width > limits.nmant + 1
+            or exponent < limits.minexp - limits.nmant
+            or exponent + width > limits.maxexp
+        ):
+            raise ValueError(_LONGDOUBLE_PRECISION)
+        result = np.ldexp(np.longdouble(str(significand)), exponent)
+    else:
+        result = np.longdouble("-0" if payload.startswith("-") else "0")
+    if not np.isfinite(result) or _encode_finite_longdouble(result) != payload:
+        raise ValueError(_LONGDOUBLE_PRECISION)
+    return result
+
+
 def encode_scalar_argument(
     value: Any,
     *,
@@ -54,6 +92,20 @@ def encode_scalar_argument(
             return hex(value), ["wide_int"]
         if rust_writer:
             return value, ["int", str(value)]
+    if wide_integers and type(value) in _NUMPY_LONG_LONG_TYPES.values():
+        # The native writer may coerce a scalar or zero-dimensional array to
+        # double. A one-element typed array keeps all bits for stock readers.
+        # The dtype string alone cannot distinguish longlong from int64.
+        name = "longlong" if value.dtype.kind == "i" else "ulonglong"
+        return np.asarray([value], dtype=value.dtype), ["numpy_integer_alias", name]
+    if (
+        wide_integers
+        and type(value) is np.longdouble
+        and type(value) is not np.float64
+        and np.isfinite(value)
+    ):
+        # Native longdouble bytes can include ABI-specific padding.
+        return _encode_finite_longdouble(value), ["numpy_longdouble"]
     if type(value) in _NUMPY_SCALARS:
         # Some readers return NumPy scalars as zero-dimensional arrays,
         # others convert them to Python doubles. Keep the scalar bytes.
@@ -112,6 +164,8 @@ def decode_scalar_argument(
         or (numpy_float_only and record[0] != "numpy")
     ):
         raise ValueError(_INVALID)
+    if record == ["numpy_longdouble"] and type(value) is str:
+        return _decode_finite_longdouble(value)
     result: Any
     try:
         match record:
@@ -135,6 +189,18 @@ def decode_scalar_argument(
                 ):
                     raise ValueError(_INVALID)
                 result = np.frombuffer(bytes.fromhex(encoded), dtype=dtype)[0]
+            case ["numpy_integer_alias", str() as name]:
+                constructor = _NUMPY_LONG_LONG_TYPES.get(name)
+                if constructor is None or not isinstance(value, np.ndarray):
+                    raise ValueError(_INVALID)
+                dtype = np.dtype(constructor)
+                if (
+                    value.shape != (1,)
+                    or value.dtype.kind != dtype.kind
+                    or value.dtype.itemsize != dtype.itemsize
+                ):
+                    raise ValueError(_INVALID)
+                return constructor(value[0])
             case ["register"]:
                 return decode_legacy_register_reference(value)
             case _:

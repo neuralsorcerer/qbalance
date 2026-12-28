@@ -676,6 +676,33 @@ def test_pareto_distinguishes_adjacent_large_integer_metrics(keys):
     assert pareto_front(items, keys) == [3, 4]
 
 
+@pytest.mark.parametrize("keys", [("cost",), ("cost", "depth")])
+@pytest.mark.parametrize(
+    ("higher", "lower"),
+    [
+        ("9007199254740993", "9007199254740992"),
+        ("0.50000000000000000001", "0.5"),
+        ("1e400", "9e399"),
+        ("2e-400", "1e-400"),
+    ],
+)
+def test_pareto_preserves_the_precision_of_numeric_text(keys, higher, lower):
+    items = [
+        ("higher", {"cost": higher, "depth": 1}),
+        ("lower", {"cost": lower, "depth": 1}),
+        ("decimal", {"cost": Decimal(lower), "depth": 1}),
+        ("array", {"cost": np.array(lower), "depth": 1}),
+        ("invalid", {"cost": "bad metric", "depth": 1}),
+        ("nonfinite", {"cost": "-Infinity", "depth": 1}),
+    ]
+
+    with localcontext() as context:
+        context.clear_flags()
+        context.traps[FloatOperation] = True
+        assert pareto_front(items, keys) == [1, 2, 3]
+        assert not any(context.flags.values())
+
+
 @pytest.mark.parametrize(
     "metric", [Decimal("0.5000000000000000001"), Fraction(1, 2) + Fraction(1, 2**60)]
 )

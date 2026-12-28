@@ -20,6 +20,7 @@ from qiskit.circuit import (
 )
 from qiskit.circuit.library import (
     CCXGate,
+    CCZGate,
     CPhaseGate,
     CSdgGate,
     CSGate,
@@ -7832,6 +7833,54 @@ def test_automatic_placement_recovers_before_a_non_native_gate_is_translated(
         pipeline.compile_one(
             circuit, backend, spec.model_copy(update={"layout_method": "trivial"})
         )
+
+
+@pytest.mark.parametrize("with_cx", [False, True], ids=["triple", "triple-and-pair"])
+def test_automatic_layout_uses_a_calibrated_ordered_three_qubit_tuple(with_cx):
+    target = Target(num_qubits=4)
+    wires = (3, 1, 2)
+    calibrations = {wires: InstructionProperties(error=0.12)}
+    if with_cx:
+        calibrations[(1, 2, 3)] = InstructionProperties(error=0.13)
+        cx_calibrations = {(3, 1): InstructionProperties(error=0.17)}
+    else:
+        cx_calibrations = dict.fromkeys(
+            (left, right) for left in range(4) for right in range(4) if left != right
+        )
+    target.add_instruction(CCZGate(), calibrations)
+    target.add_instruction(CXGate(), cx_calibrations)
+    backend = SimpleNamespace(target=target)
+    circuit = QuantumCircuit(3, global_phase=0.37)
+    circuit.append(CCZGate(label="three-wire pulse"), [0, 1, 2])
+    if with_cx:
+        circuit.cx(0, 1)
+    spec = StrategySpec(optimization_level=0, routing_method="none", seed_transpiler=5)
+
+    with pytest.raises(TranspilerError, match="ccz|No routing method selected"):
+        pipeline.compile_one(
+            circuit, backend, spec.model_copy(update={"layout_method": "trivial"})
+        )
+    compiled, metrics = pipeline.compile_one(circuit, backend, spec)
+
+    assert compiled.layout.final_index_layout() == list(wires)
+    expected_gates = [("ccz", wires)]
+    if with_cx:
+        expected_gates.append(("cx", (3, 1)))
+    assert [
+        (
+            entry.operation.name,
+            tuple(compiled.find_bit(bit).index for bit in entry.qubits),
+        )
+        for entry in compiled.data
+    ] == expected_gates
+    assert compiled.data[0].operation.label == "three-wire pulse"
+    expected_error = 1 - 0.88 * 0.83 if with_cx else 0.12
+    assert metrics["estimated_error"] == pytest.approx(expected_error)
+    ideal = QuantumCircuit(4)
+    ideal.compose(circuit, qubits=[0, 1, 2], inplace=True)
+    assert Operator.from_circuit(compiled).data == pytest.approx(
+        Operator(ideal).data, abs=1e-14
+    )
 
 
 @pytest.mark.parametrize("aliased", [False, True], ids=["canonical", "aliases"])
