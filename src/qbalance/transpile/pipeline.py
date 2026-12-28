@@ -926,13 +926,13 @@ def _retry_ordered_layouts(
         )
         if layout is not None:
             yield layout
-        for allow_symmetric_orientations in (False, True):
+        for allow_reversed_operands in (False, True):
             yield from _sparse_ordered_layouts(
                 backend,
                 circuit,
                 allow_canonical_rx=True,
                 include_sparse_native=True,
-                allow_symmetric_orientations=allow_symmetric_orientations,
+                allow_reversed_operands=allow_reversed_operands,
             )
 
     def attempts() -> Iterator[tuple[StrategySpec, Any, str | None]]:

@@ -2932,9 +2932,16 @@ class _AlapScheduledBackend(BackendV2):
         return "alap"
 
 
+class _TargetWithProviderMetadata(Target):
+    calibration_source = "test provider"
+
+
+@pytest.mark.parametrize("target_type", [Target, _TargetWithProviderMetadata])
 @pytest.mark.parametrize("local_override", [False, True])
-def test_compile_globally_timed_target_with_local_duration_precedence(local_override):
-    target = Target(num_qubits=2, dt=1e-9)
+def test_compile_globally_timed_target_with_local_duration_precedence(
+    local_override, target_type
+):
+    target = target_type(num_qubits=2, dt=1e-9)
     x_properties = {None: InstructionProperties(duration=8e-9, error=0.01)}
     if local_override:
         x_properties[(0,)] = InstructionProperties(duration=4e-9, error=0.02)
@@ -2985,9 +2992,12 @@ def test_compile_globally_timed_target_with_local_duration_precedence(local_over
         )
 
 
+@pytest.mark.parametrize("target_type", [Target, _TargetWithProviderMetadata])
 @pytest.mark.parametrize("measurement_twirling", [False, True])
-def test_preset_and_rescheduling_use_a_globally_timed_alias(measurement_twirling):
-    target = Target(num_qubits=2, dt=1e-9)
+def test_preset_and_rescheduling_use_a_globally_timed_alias(
+    measurement_twirling, target_type
+):
+    target = target_type(num_qubits=2, dt=1e-9)
     target.add_instruction(XGate(), {None: None})
     target.add_instruction(
         XGate(),
@@ -3030,6 +3040,41 @@ def test_preset_and_rescheduling_use_a_globally_timed_alias(measurement_twirling
     )
 
 
+def test_provider_duration_override_takes_precedence_over_timed_global_rows():
+    class ProviderTarget(Target):
+        def durations(self):
+            return durations
+
+    durations = InstructionDurations(
+        [("x", None, 8, "dt"), ("measure", None, 8, "dt")], dt=1e-9
+    )
+    target = ProviderTarget(num_qubits=1, dt=1e-9)
+    target.add_instruction(XGate(), {None: InstructionProperties(duration=24e-9)})
+    target.add_instruction(Measure(), {None: InstructionProperties(duration=16e-9)})
+    target.add_instruction(Delay(Parameter("duration")), {None: None})
+    circuit = QuantumCircuit(1, 1)
+    circuit.x(0)
+    circuit.measure(0, 0)
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        _AlapScheduledBackend(target),
+        StrategySpec(
+            optimization_level=0, measurement_twirling=True, seed_suppression=0
+        ),
+    )
+
+    assert metrics["measurement_flip_map"] == {0: 1}
+    assert [entry.operation.name for entry in compiled.data] == ["x", "x", "measure"]
+    assert compiled.op_start_times == [0, 8, 16]
+    assert compiled._unit == "dt"
+    assert compiled._duration == 24
+    assert target.durations() is durations
+    assert target._instruction_durations is None
+    assert target["x"][None].duration == 24e-9
+
+
+@pytest.mark.parametrize("target_type", [Target, _TargetWithProviderMetadata])
 @pytest.mark.parametrize(
     ("with_dd", "dt"),
     [
@@ -3038,8 +3083,8 @@ def test_preset_and_rescheduling_use_a_globally_timed_alias(measurement_twirling
         pytest.param(True, 1e-9, id="dd"),
     ],
 )
-def test_suppression_schedules_global_durations(with_dd, dt):
-    target = Target(num_qubits=2, dt=dt, pulse_alignment=4, acquire_alignment=8)
+def test_suppression_schedules_global_durations(with_dd, dt, target_type):
+    target = target_type(num_qubits=2, dt=dt, pulse_alignment=4, acquire_alignment=8)
     target.add_instruction(XGate(), {None: InstructionProperties(duration=8e-9)})
     target.add_instruction(Measure(), {None: InstructionProperties(duration=16e-9)})
     target.add_instruction(Delay(Parameter("duration")), {None: None})
@@ -6555,6 +6600,54 @@ def test_recompile_reverses_the_phase_of_a_retained_xx_plus_yy_alias():
     assert pulse.qubits == tuple(recompiled.qubits)
     assert Operator.from_circuit(recompiled).data == pytest.approx(
         Operator(reverse).data, abs=1e-14
+    )
+
+
+@pytest.mark.parametrize(
+    "distractor", [True, False], ids=["competing-edge", "single-edge"]
+)
+@pytest.mark.parametrize("name", ["xx_plus_yy", "reverse_exchange"])
+def test_automatic_layout_can_select_phase_reversed_xx_plus_yy(name, distractor):
+    theta, beta = 0.72, 0.41
+    target = Target(num_qubits=3)
+    target.add_instruction(CXGate(), {(1, 2): InstructionProperties(error=0.12)})
+    if distractor:
+        target.add_instruction(
+            XXPlusYYGate(theta, beta),
+            {(0, 1): InstructionProperties(error=0.03)},
+            name="forward_exchange",
+        )
+    target.add_instruction(
+        XXPlusYYGate(theta, -beta),
+        {(2, 1): InstructionProperties(error=0.17)},
+        name=name,
+    )
+    circuit = QuantumCircuit(2, global_phase=0.37)
+    circuit.cx(0, 1)
+    circuit.append(XXPlusYYGate(theta, beta, label="exchange"), [0, 1])
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(optimization_level=0, routing_method="none", seed_transpiler=5),
+    )
+
+    assert compiled.layout.final_index_layout() == [1, 2]
+    assert [
+        (
+            entry.operation.name,
+            tuple(compiled.find_bit(bit).index for bit in entry.qubits),
+        )
+        for entry in compiled.data
+    ] == [("cx", (1, 2)), (name, (2, 1))]
+    pulse = compiled.data[1].operation
+    assert pulse.params == [theta, -beta]
+    assert pulse.label == "exchange"
+    assert metrics["estimated_error"] == pytest.approx(1 - 0.88 * 0.83)
+    expected = QuantumCircuit(3)
+    expected.compose(circuit, qubits=[0, 1], inplace=True)
+    assert Operator.from_circuit(compiled).data == pytest.approx(
+        Operator(expected).data, abs=1e-14
     )
 
 

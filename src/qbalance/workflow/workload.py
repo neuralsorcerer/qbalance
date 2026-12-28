@@ -15,6 +15,7 @@ import shutil
 import stat
 import tempfile
 import zipfile
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from importlib.metadata import Distribution, entry_points
@@ -642,7 +643,8 @@ class BalancedWorkload:
             overwrite (default: False): Whether to replace an existing archive.
 
         Returns:
-            ``zip_path``.
+            The requested path if it still identifies the published archive.
+            Otherwise, the absolute destination.
 
         Raises:
             FileExistsError: If ``zip_path`` exists and ``overwrite`` is false.
@@ -652,7 +654,8 @@ class BalancedWorkload:
                 cannot be saved.
         """
         overwrite = validate_flag("overwrite", overwrite)
-        zip_path = Path(zip_path)
+        requested = Path(zip_path)
+        zip_path = requested.absolute()
 
         def check_destination() -> None:
             if not overwrite and (zip_path.exists() or zip_path.is_symlink()):
@@ -696,6 +699,11 @@ class BalancedWorkload:
                         raise
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+        if requested.is_absolute():
+            return requested
+        with suppress(OSError):
+            if requested.samefile(zip_path):
+                return requested
         return zip_path
 
 
@@ -2003,7 +2011,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 
 # Bump when compilation output, cache keys, or artifact transport changes.
-_COMPILE_CACHE_VERSION = 105
+_COMPILE_CACHE_VERSION = 107
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:
@@ -2145,6 +2153,12 @@ def _calibration_fingerprint(backend: Any) -> str:
         from qiskit.providers import BackendV2
         from qiskit.transpiler import Target
 
+        from qbalance.transpile._dd_padding import prepare_global_target_durations
+
+        target = getattr(backend, "target", None)
+        # Use the same effective stock table as compilation. A backend
+        # duration property can also delegate to the target's lookup.
+        prepare_global_target_durations(target)
         if isinstance(backend, BackendV2):
             for stage in ("translation", "scheduling"):
                 get_plugin = getattr(backend, f"get_{stage}_stage_plugin", None)
@@ -2171,7 +2185,6 @@ def _calibration_fingerprint(backend: Any) -> str:
             edges = get_edges() if callable(get_edges) else coupling_map
             # Equal-length routes can be resolved by edge insertion order.
             items.append(("coupling_map", tuple(tuple(edge) for edge in edges)))
-        target = getattr(backend, "target", None)
         width = _physical_qubit_count(backend, target)
         if width is not None:
             items.append(("physical_qubit_count", width))

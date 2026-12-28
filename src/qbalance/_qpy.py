@@ -438,6 +438,7 @@ def _encode_operations(
     loop_indices: dict[str, dict[str, list[Any]]] = {}
     library_instructions: dict[str, Any] = {}
     library_labels: dict[str, dict[str, str | None]] = {}
+    pauli_integer_times: dict[str, int] = {}
     empty_labels: dict[str, str] = {}
     instruction_names: dict[str, dict[str, str]] = {}
     circuit_arguments: list[str] = []
@@ -639,6 +640,21 @@ def _encode_operations(
         if instruction_name is not None:
             instruction_names[index] = instruction_name
         if type(operation) is PauliEvolutionGate:
+            if type(time := operation.time) is int:
+                try:
+                    wire_time = float(time)
+                except OverflowError as error:
+                    raise ValueError(
+                        "QPY cannot preserve the integer Pauli evolution time"
+                    ) from error
+                if wire_time != time:
+                    raise ValueError(
+                        "QPY cannot preserve the integer Pauli evolution time"
+                    )
+                # Native QPY readers accept a floating-point evolution time.
+                pauli_integer_times[index] = time
+                operation = copy(operation)
+                operation.time = wire_time
             return pauli_evolution_for_native_qpy(operation)
         if library_label is not None:
             library_labels[index] = library_label
@@ -858,6 +874,8 @@ def _encode_operations(
         details["library_instructions"] = library_instructions
     if library_labels:
         details["library_labels"] = library_labels
+    if pauli_integer_times:
+        details["pauli_integer_times"] = pauli_integer_times
     if empty_labels:
         details["empty_labels"] = empty_labels
     if instruction_names:
@@ -951,6 +969,7 @@ def _decode_operations(
         WhileLoopOp,
     )
     from qiskit.circuit.classical import expr
+    from qiskit.circuit.library import PauliEvolutionGate
 
     if not isinstance(encoding, dict):
         raise ValueError("Invalid QBalance QPY delay encoding")
@@ -972,6 +991,7 @@ def _decode_operations(
     control_labels = encoding.get("control_labels", {})
     library_instructions = encoding.get("library_instructions", {})
     library_labels = encoding.get("library_labels", {})
+    pauli_integer_times = encoding.get("pauli_integer_times", {})
     empty_labels = encoding.get("empty_labels", {})
     instruction_names = encoding.get("instruction_names", {})
     circuit_arguments = encoding.get("circuit_arguments", [])
@@ -1018,6 +1038,8 @@ def _decode_operations(
         raise ValueError("Invalid QBalance QPY library instructions")
     if not isinstance(library_labels, dict):
         raise ValueError("Invalid QBalance QPY library labels")
+    if not isinstance(pauli_integer_times, dict):
+        raise ValueError("Invalid QBalance QPY Pauli evolution times")
     if not isinstance(empty_labels, dict):
         raise ValueError("Invalid QBalance QPY empty labels")
     if not isinstance(instruction_names, dict):
@@ -1063,6 +1085,7 @@ def _decode_operations(
     unrestored_controls = set(native_labels)
     unrestored_library = set(library_instructions)
     unrestored_library_labels = set(library_labels)
+    unrestored_pauli_times = set(pauli_integer_times)
     unrestored_empty_labels = set(empty_labels)
     unrestored_names = set(instruction_names)
     unrestored_circuits = set(circuit_arguments)
@@ -1325,6 +1348,21 @@ def _decode_operations(
 
     def decode_instruction(index: str, operation: Any) -> Any:
         operation = decode(index, operation)
+        if index in pauli_integer_times:
+            time = pauli_integer_times[index]
+            if (
+                type(operation) is not PauliEvolutionGate
+                or type(time) is not int
+                or type(operation.time) is not float
+                or operation.time != time
+            ):
+                raise ValueError(
+                    "QBalance QPY Pauli evolution time does not match its gate"
+                )
+            unrestored_pauli_times.remove(index)
+            operation = copy(operation)
+            # The constructor converts a built-in int to float. Restore the stored value.
+            operation._params = [time]
         if index in instruction_names:
             unrestored_names.remove(index)
             operation = restore_instruction_name(operation, instruction_names[index])
@@ -1379,6 +1417,8 @@ def _decode_operations(
         raise ValueError("QBalance QPY library record refers to a missing instruction")
     if unrestored_library_labels:
         raise ValueError("QBalance QPY library label refers to a missing instruction")
+    if unrestored_pauli_times:
+        raise ValueError("QBalance QPY Pauli time refers to a missing instruction")
     if unrestored_empty_labels:
         raise ValueError("QBalance QPY empty label refers to a missing instruction")
     if unrestored_names:

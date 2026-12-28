@@ -471,6 +471,38 @@ def test_reports_group_omitted_defaults_and_text_zne_factors(tmp_path, render_re
     assert "zf=" not in report
 
 
+@pytest.mark.parametrize("as_text", [False, True], ids=["numbers", "strings"])
+def test_reports_group_zne_factors_without_crossing_a_fold_boundary(
+    tmp_path, render_report, as_text
+):
+    from qbalance.mitigation.zne import realized_fold_factor
+    from qbalance.strategies import StrategySpec
+
+    below = "2.99999999999999999999"
+    above = "3.00000000000000000001"
+    assert StrategySpec(zne=True, zne_factors=(1, below, 5)) == StrategySpec(zne=True)
+    assert realized_fold_factor(above) == 5
+
+    rows = []
+    for factor, depth in (("3", 2), (below, 4), (above, 8)):
+        token = json.dumps(factor) if as_text else factor
+        rows.append(
+            f'{{"backend":"sim","strategy":{{"zne":true,"zne_factors":[1,{token},5]}},'
+            f'"metrics":{{"depth":{depth}}}}}'
+        )
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results":[' + ",".join(rows) + "]}", encoding="utf-8")
+
+    report = render_report(matrix, tmp_path / "report").read_text(encoding="utf-8")
+
+    first = report.index("opt1,zne")
+    second = report.index("opt1,zne,zf=")
+    assert "0/2" in report[first:second]
+    assert "0/1" in report[second:]
+    assert report.count("zf=") == 1
+    assert above in report[second:]
+
+
 @pytest.mark.parametrize("pure_decimal", [False, True])
 def test_reports_round_high_precision_decimal_without_stringifying_ratio(
     tmp_path, render_report, pure_decimal, monkeypatch

@@ -59,6 +59,18 @@ def is_symmetric_target_registration(name: str, operation: Any) -> bool:
     )
 
 
+def reverse_xx_plus_yy(operation: Any) -> XXPlusYYGate | None:
+    """Return the equivalent XX+YY gate for the reversed operand order."""
+    if (
+        not isinstance(operation, XXPlusYYGate)
+        or operation.base_class is not XXPlusYYGate
+    ):
+        return None
+    # Exchanging |01> and |10> exchanges the two opposite phase factors.
+    theta, beta = operation.params
+    return XXPlusYYGate(theta, -beta, label=operation.label)
+
+
 class _OrientNativeGates(TransformationPass):
     """Put reversible native two-qubit gates in their registered order."""
 
@@ -80,15 +92,11 @@ class _OrientNativeGates(TransformationPass):
             )
         else:
             return operation
-        if (
-            not isinstance(source, XXPlusYYGate)
-            or source.base_class is not XXPlusYYGate
-        ):
+        reversed_gate = reverse_xx_plus_yy(source)
+        if reversed_gate is None:
             return operation
-        # Exchanging |01> and |10> exchanges the two opposite phase factors.
-        theta, beta = source.params
-        reversed_gate = XXPlusYYGate(theta, -beta, label=operation.label)
         if source is not operation:
+            reversed_gate.label = operation.label
             return make_target_alias_gate(name, reversed_gate)
         return reversed_gate
 

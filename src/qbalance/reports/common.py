@@ -263,25 +263,39 @@ def matrix_results(data: Mapping[str, Any]) -> List[Dict[str, Any]]:
 _DEFAULT_ZNE_FACTORS = tuple(StrategySpec.model_fields["zne_factors"].default)
 
 
-def _format_zne_factors(factors: Any) -> str:
-    """Render ZNE noise factors compactly for a report row label."""
+def _format_zne_factors(factors: tuple[Any, ...]) -> str:
+    """Normalize ZNE labels without merging factors that realize different folds."""
+    from qbalance.mitigation.zne import realized_fold_factor
+
+    labels = []
     try:
-        # The label is also the grouping key. Six-digit formatting can merge
-        # factors on opposite sides of an odd-integer folding threshold.
-        return "|".join(str(float(factor)).removesuffix(".0") for factor in factors)
-    except (TypeError, ValueError, OverflowError):
+        for factor in factors:
+            narrowed = float(factor)
+            label = str(narrowed).removesuffix(".0")
+            # StrategySpec stores floats. Keep the original precision for
+            # imported rows only when the rounded value changes the fold.
+            if (
+                not isinstance(factor, float)
+                and isfinite(narrowed)
+                and narrowed >= 1.0
+                and realized_fold_factor(factor) != realized_fold_factor(narrowed)
+            ):
+                exact = (
+                    _parse_finite_decimal(factor) if isinstance(factor, str) else factor
+                )
+                if isinstance(exact, Decimal):
+                    label = format(exact, "f")
+                    if "." in label:
+                        label = label.rstrip("0").rstrip(".")
+                else:
+                    label = str(exact)
+            labels.append(label)
+    except (TypeError, ValueError, OverflowError, InvalidOperation):
         return str(factors)
+    return "|".join(labels)
 
 
-def _matches_default_zne_factor(factor: Any, default: float) -> bool:
-    if isinstance(factor, str):
-        try:
-            factor = _parse_finite_decimal(factor)
-        except (InvalidOperation, ValueError):
-            return False
-    if isinstance(factor, Decimal):
-        return factor.is_finite() and factor == Decimal.from_float(default)
-    return bool(factor == default)
+_DEFAULT_ZNE_FACTOR_LABEL = _format_zne_factors(_DEFAULT_ZNE_FACTORS)
 
 
 def strategy_key(spec: Dict[str, Any]) -> str:
@@ -362,16 +376,10 @@ def strategy_key(spec: Dict[str, Any]) -> str:
         zne_degree = integer_option("zne_degree", 1)
         if zne_degree != 1:
             parts.append(f"zdeg={zne_degree}")
-        # Normalize once: the comparison and the label must agree, or a null
-        # factor list compares as "not the default" and then renders through
-        # _format_zne_factors' fallback as the literal string "None".
         zne_factors = tuple(spec.get("zne_factors", _DEFAULT_ZNE_FACTORS) or ())
-        default_factors = len(zne_factors) == len(_DEFAULT_ZNE_FACTORS) and all(
-            _matches_default_zne_factor(factor, default)
-            for factor, default in zip(zne_factors, _DEFAULT_ZNE_FACTORS)
-        )
-        if not default_factors:
-            parts.append(f"zf={_format_zne_factors(zne_factors)}")
+        factor_label = _format_zne_factors(zne_factors)
+        if factor_label != _DEFAULT_ZNE_FACTOR_LABEL:
+            parts.append(f"zf={factor_label}")
     if _strategy_flag(spec.get("cutting")):
         parts.append(f"cut{integer_option('max_subcircuit_qubits')}")
     resilience_level = integer_option("resilience_level")

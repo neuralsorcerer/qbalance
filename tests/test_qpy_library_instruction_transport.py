@@ -236,6 +236,75 @@ def test_dataset_preserves_linear_function_origin(tmp_path, materialized):
     assert Operator(restored).equiv(expected)
 
 
+@pytest.mark.parametrize(
+    ("gate", "constructor_argument", "decomposition"),
+    [
+        (library.LinearFunction, [[True, False], [True, True]], "cx"),
+        (library.DiagonalGate, [1j, -1j], "z"),
+        (library.PermutationGate, [1, 0], "swap"),
+    ],
+    ids=["linear-function", "diagonal", "permutation"],
+)
+def test_dataset_preserves_authored_library_definition(
+    tmp_path, gate, constructor_argument, decomposition
+):
+    operation = gate(constructor_argument)
+    operation.name = "authored_gate"
+    operation.label = "authored label"
+    definition = QuantumCircuit(
+        operation.num_qubits, name="authored_synthesis", metadata={"stage": 2}
+    )
+    if decomposition == "z":
+        definition.h(0)
+        definition.x(0)
+        definition.h(0)
+        definition.global_phase = np.pi / 2
+    elif decomposition == "swap":
+        definition.cx(0, 1)
+        definition.cx(1, 0)
+        definition.cx(0, 1)
+    else:
+        definition.x(0)
+        definition.x(0)
+        definition.cx(0, 1)
+    operation.definition = definition
+    source = _circuit(operation)
+    default = gate(constructor_argument)
+    default.name = operation.name
+    default.label = operation.label
+    default_circuit = _circuit(default)
+
+    saved = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = saved.load_circuits()
+    result = restored.data[0].operation
+    assert type(result) is gate
+    assert result.name == operation.name
+    assert result.label == operation.label
+    for restored_param, source_param in zip(
+        result.params, operation.params, strict=True
+    ):
+        np.testing.assert_array_equal(restored_param, source_param)
+    assert result.definition == definition
+    assert result.definition.name == definition.name
+    assert result.definition.metadata == definition.metadata
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(restored) != fingerprint_circuit(default_circuit)
+
+    with (saved.root / saved.records[0].artifact).open("rb") as stream:
+        (plain,) = qpy.load(stream)
+    assert plain.decompose().count_ops() == definition.count_ops()
+
+    stream = BytesIO()
+    dump_qpy(qpy, default_circuit, stream)
+    stream.seek(0)
+    (plain_default,) = qpy.load(stream)
+    assert type(plain_default.data[0].operation) is gate
+
+    expected = Operator(default_circuit).data
+    np.testing.assert_allclose(Operator(plain).data, expected, atol=1e-12)
+    np.testing.assert_allclose(Operator(restored).data, expected, atol=1e-12)
+
+
 def test_cache_preserves_isometry_ancilla_options(tmp_path):
     operation = Isometry([[0], [1]], 1, 2, epsilon=1e-8)
     source = _circuit(operation)
@@ -586,6 +655,43 @@ def _check_sparse_evolution_circuit(source, restored, vector):
         assert result.label == original.operation.label
     bound = restored.assign_parameters({vector[3]: 0.125})
     assert [entry.operation.time for entry in bound.data] == [0.125, 0.625]
+
+
+@pytest.mark.parametrize("time", [np.int64(1), np.int64(-3)])
+def test_qpy_preserves_integer_pauli_evolution_time(time):
+    operator = SparsePauliOp("Z")
+    source = _circuit(library.PauliEvolutionGate(operator, time, label="integer time"))
+    ordinary = _circuit(
+        library.PauliEvolutionGate(operator, float(time), label="integer time")
+    )
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    (plain,) = qpy.load(BytesIO(stream.getvalue()))
+    (restored,) = load_qpy(qpy, BytesIO(stream.getvalue()))
+
+    original_gate = source.data[0].operation
+    restored_gate = restored.data[0].operation
+    assert type(original_gate.time) is type(restored_gate.time) is int
+    assert (restored_gate.time, restored_gate.label) == (time, "integer time")
+    assert restored_gate.operator == operator
+    assert restored_gate.synthesis.settings == original_gate.synthesis.settings
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(restored) != fingerprint_circuit(ordinary)
+
+    plain_gate = plain.data[0].operation
+    assert type(plain_gate) is library.PauliEvolutionGate
+    assert type(plain_gate.time) is float and plain_gate.time == time
+    expected = Operator(source.decompose())
+    assert Operator(plain.decompose()).equiv(expected)
+    assert Operator(restored.decompose()).equiv(expected)
+
+
+def test_qpy_rejects_a_rounded_pauli_evolution_time():
+    gate = library.PauliEvolutionGate(SparsePauliOp("Z"), np.int64((1 << 53) + 1))
+    stream = BytesIO()
+    with pytest.raises(ValueError, match="integer Pauli evolution time"):
+        dump_qpy(qpy, _circuit(gate), stream)
+    assert stream.getvalue() == b""
 
 
 def test_qpy_preserves_sparse_observable_evolution():

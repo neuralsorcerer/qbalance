@@ -1274,6 +1274,47 @@ def test_archive_published_during_export_is_preserved(tmp_path, monkeypatch):
     assert destination.read_bytes() == b"other writer"
 
 
+@pytest.mark.parametrize("overwrite", [False, True])
+@pytest.mark.parametrize("change_directory", [False, True], ids=["stable", "moved"])
+def test_relative_archive_stays_at_its_original_destination(
+    tmp_path, monkeypatch, overwrite, change_directory
+):
+    launched = tmp_path / "launch"
+    elsewhere = tmp_path / "elsewhere"
+    launched.mkdir()
+    elsewhere.mkdir()
+    destination = launched / "workload.zip"
+    unrelated = elsewhere / destination.name
+    unrelated.write_bytes(b"unrelated file")
+    if overwrite:
+        destination.write_bytes(b"previous archive")
+
+    balanced = workload.BalancedWorkload(
+        CircuitDataset(tmp_path, []), "fake:generic:2", {}
+    )
+    save = balanced.save
+
+    def save_then_change_directory(content):
+        save(content)
+        if change_directory:
+            monkeypatch.chdir(elsewhere)
+
+    monkeypatch.setattr(balanced, "save", save_then_change_directory)
+    monkeypatch.chdir(launched)
+
+    requested = destination.relative_to(launched)
+    published = balanced.to_download(requested, overwrite=overwrite)
+
+    assert unrelated.read_bytes() == b"unrelated file"
+    assert published.is_absolute() == change_directory
+    if not change_directory:
+        assert published == requested
+    assert published.samefile(destination)
+    with ZipFile(published) as archive:
+        assert "results.json" in archive.namelist()
+    assert list(launched.iterdir()) == [destination]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX no-replace publication")
 @pytest.mark.parametrize("racing_writer", [False, True])
 def test_archive_uses_no_replace_rename_when_links_are_unavailable(
@@ -2425,6 +2466,75 @@ def test_target_measurement_groups_invalidate_cached_schedules(tmp_path, monkeyp
     after = adjust("fresh")
     assert after != before
     assert adjust("shared") == after
+
+
+@pytest.mark.parametrize("inherited_target", [False, True], ids=["stock", "inherited"])
+def test_workload_cache_reuses_globally_timed_targets(
+    tmp_path, monkeypatch, inherited_target
+):
+    from qiskit.circuit import Delay
+    from qiskit.transpiler import InstructionProperties
+
+    class InheritedTarget(Target):
+        pass
+
+    class TimingBackend(GenericBackendV2):
+        def get_scheduling_stage_plugin(self):
+            return "alap"
+
+    x_ticks = 8
+
+    def resolve(_spec):
+        backend = TimingBackend(1, basis_gates=["x"], seed=0)
+        target_type = InheritedTarget if inherited_target else Target
+        target = target_type(num_qubits=1, dt=1e-9)
+        target.add_instruction(
+            XGate(), {None: InstructionProperties(duration=x_ticks * 1e-9)}
+        )
+        target.add_instruction(Measure(), {None: InstructionProperties(duration=16e-9)})
+        target.add_instruction(Delay(Parameter("duration")))
+        backend._target = target
+        return backend
+
+    monkeypatch.setattr(workload, "resolve_backend", resolve)
+    circuit = QuantumCircuit(1, 1, name="measured")
+    circuit.x(0)
+    circuit.measure(0, 0)
+    source = save_dataset(tmp_path / "dataset", [circuit])
+    work = workload.Workload.from_dataset(source).set_target("global-timing")
+    spec = StrategySpec(optimization_level=1, routing_method="sabre")
+    compile_ensemble = workload.compile_ensemble
+    compilations = []
+    schedules = []
+
+    def record_compile(circuit, **options):
+        compilations.append(options["spec"])
+        return compile_ensemble(circuit, **options)
+
+    def record_run(backend, instances, metrics, *, shots, **options):
+        schedules.append(instances[0].op_start_times)
+        return EnsembleRun(counts={"1": shots})
+
+    monkeypatch.setattr(workload, "compile_ensemble", record_compile)
+    monkeypatch.setattr(workload, "run_ensemble", record_run)
+
+    def adjust():
+        work.adjust(
+            strategies=[spec],
+            objective={"depth": 1},
+            execute=True,
+            cache_root=tmp_path / "cache",
+        )
+        return schedules[-1]
+
+    assert adjust() == [0, 8]
+    assert adjust() == [0, 8]
+    assert compilations == [spec]
+
+    x_ticks = 12
+    assert adjust() == [0, 12]
+    assert adjust() == [0, 12]
+    assert compilations == [spec, spec]
 
 
 def test_backend_duration_override_invalidates_cached_schedules(tmp_path, monkeypatch):

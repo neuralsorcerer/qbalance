@@ -79,11 +79,15 @@ List arguments on ordinary custom gates and instructions appear as tuples to pla
 
 QBalance stores the register widths of arithmetic adders and multipliers and the piecewise parameters of linear amplitude function gates. It also preserves Boolean gate flags, exact XOR masks, comparator thresholds and directions, weighted sums, and quadratic form coefficients. A `LinearFunction` constructed from a circuit retains both its captured matrix and its original circuit. QBalance restores the base gate, control state, target count, and label of multi-controlled multi-target gates. Rotation vector gates retain their Euler decomposition basis, and Mølmer–Sørensen gates retain scalar and matrix interaction angles. When reading stock QPY v17 on Qiskit 2.4, QBalance also restores Pauli product measurements and bindable Pauli product rotations.
 
+QBalance preserves assigned decompositions for matrix-only `LinearFunction`, `DiagonalGate`, and `PermutationGate`. Plain Qiskit reads the saved decomposition in an ordinary instruction. QBalance restores the gate type and parameters.
+
 For QPY versions 14 through 16, QBalance stores sparse observable Pauli evolution operators as exact arrays with their synthesis settings. Use the QBalance loader to reconstruct those gates. For QPY v17, QBalance translates the sparse observable lengths recorded by the writer into the format the local Qiskit reader expects.
 
 Lie–Trotter evolution retains the setting that allows reordering Hamiltonian terms. Where Qiskit supports the operator in native QPY, plain Qiskit readers also restore this setting.
 
 QBalance preserves the `MatrixExponential` strategy on Pauli evolution gates. Where Qiskit lacks direct `SparseObservable` matrix conversion, the QBalance loader keeps the original observable and converts it only when synthesizing the gate. Plain Qiskit readers also restore the strategy when the gate can use native QPY.
+
+For native QPY representations of Pauli evolution gates, QBalance saves integer times as exactly equivalent floating-point values and restores the integers on load. Export reports an error if the conversion would change the time.
 
 Pauli evolution gates retain their assigned decompositions. Plain Qiskit readers see an instruction implementing the saved decomposition. QBalance also restores the evolution gate and its synthesis settings.
 
@@ -290,3 +294,5 @@ python -m qbalance report ./matrix.json --out ./report --html
 The report layer groups matrix rows per backend and per strategy label and shows, for each, the means of depth, two-qubit operation count, estimated error, and compile time over its trials, sorted by mean depth and then mean two-qubit count. Each row also shows `failed trials` (`k/n`): how many of its trials recorded `compile_error`, `cutting_error`, `exec_error`, `mthree_error`, or `zne_error`. A failed execution or mitigation keeps its compile metrics, so this column is what distinguishes it from a successful row.
 
 Reports preserve integer counts exactly before averaging and sorting, including counts written as integer strings in imported matrix JSON. Decimal numbers and strings within the supported floating-point range retain their decimal precision during these calculations.
+
+ZNE strategy labels use the same floating-point spelling for equivalent noise factors when rounding preserves their folds. Imported noise factors retain the precision needed to distinguish requests that produce different folds.

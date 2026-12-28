@@ -2423,6 +2423,54 @@ def test_mthree_ensemble_rejects_incompatible_observed_memory_widths():
     assert result == {"1": 1.0}
 
 
+@pytest.mark.parametrize("ensemble", [False, True], ids=["single", "ensemble"])
+@pytest.mark.parametrize("clbits", [None, [0, 1]], ids=["implicit", "explicit"])
+def test_mthree_rejects_a_mismatched_readout_map_before_calibration(
+    monkeypatch, ensemble, clbits
+):
+    mthree = pytest.importorskip("mthree")
+
+    def fail_calibration(*args, **kwargs):
+        pytest.fail("A mismatched readout map should not calibrate")
+
+    monkeypatch.setattr(mthree, "M3Mitigation", fail_calibration)
+    counts = {"00": 3, "01": 5}
+    with pytest.raises(
+        ValueError, match="one physical qubit per projected readout bit"
+    ):
+        if ensemble:
+            mthree_mod.mitigate_twirled_counts(
+                object(), [counts], [{}], [0], clbits=clbits
+            )
+        else:
+            mthree_mod.apply_mthree_mitigation(object(), counts, [0], clbits=clbits)
+
+
+def test_mthree_validates_every_projection_before_calibrating(monkeypatch):
+    pytest.importorskip("mthree")
+    aer = pytest.importorskip("qiskit_aer")
+
+    backend = aer.AerSimulator(max_parallel_threads=1)
+    submissions = []
+    run = backend.run
+
+    def record_submission(circuits, **options):
+        submissions.append(circuits)
+        return run(circuits, **options)
+
+    monkeypatch.setattr(backend, "run", record_submission)
+    with pytest.raises(ValueError, match="outside the measurement map vary"):
+        mthree_mod.mitigate_twirled_counts(
+            backend,
+            [{"00": 8}, {"00": 4, "10": 4}],
+            [{}, {}],
+            [0],
+            calibration_shots=8,
+            clbits=[0],
+        )
+    assert submissions == []
+
+
 @pytest.mark.parametrize("method", ["statevector", "stabilizer"])
 def test_mthree_calibrates_with_an_aer_basis_that_cannot_synthesize_x(method):
     pytest.importorskip("mthree")

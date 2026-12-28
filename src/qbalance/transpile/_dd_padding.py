@@ -47,7 +47,7 @@ def target_overrides_durations(target: Any) -> bool:
 
 def prepare_global_target_durations(target: Any) -> InstructionDurations | None:
     """Populate stock Qiskit's duration cache for globally timed instructions."""
-    if type(target) is not Target:
+    if not isinstance(target, Target) or target_overrides_durations(target):
         return None
     cached = target._instruction_durations
     if cached is not None:

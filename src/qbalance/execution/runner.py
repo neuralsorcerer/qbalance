@@ -692,6 +692,12 @@ def _aer_uint_comparison_bits(
     from qiskit.circuit import ClassicalRegister
     from qiskit.circuit.classical import expr, types
 
+    if isinstance(operand.type, types.Bool):
+        if isinstance(operand, expr.Value) or (
+            isinstance(operand, expr.Var) and isinstance(operand.var, Clbit)
+        ):
+            return [operand] if start == 0 and width > 0 else []
+        return None
     if not isinstance(operand.type, types.Uint):
         return None
     width = max(0, min(width, operand.type.width - start))
@@ -823,6 +829,12 @@ def _aer_uint_significant_width(operand: Any) -> int | None:
     from qiskit.circuit import ClassicalRegister
     from qiskit.circuit.classical import expr, types
 
+    if isinstance(operand.type, types.Bool):
+        if isinstance(operand, expr.Value):
+            return int(bool(operand.value))
+        if isinstance(operand, expr.Var) and isinstance(operand.var, Clbit):
+            return 1
+        return None
     if not isinstance(operand.type, types.Uint):
         return None
     width = int(operand.type.width)

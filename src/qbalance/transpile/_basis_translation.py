@@ -7,6 +7,7 @@
 from collections.abc import Callable, Iterator
 from copy import copy
 from functools import cache, wraps
+from inspect import getattr_static
 from typing import Any
 
 from qiskit import QuantumCircuit
@@ -51,7 +52,9 @@ def preserve_timed_global_basis(task: BasisTranslator) -> None:
     if type(task) is not BasisTranslator or not non_global:
         return
     target = task._target
-    if type(target) is not Target:
+    if not isinstance(target, Target) or getattr_static(
+        target, "get_non_global_operation_names"
+    ) is not getattr_static(Target, "get_non_global_operation_names"):
         return
     global_names = {
         name

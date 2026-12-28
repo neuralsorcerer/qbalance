@@ -104,6 +104,7 @@ def library_instruction_types() -> dict[str, type[Any]]:
             *_ORACLES,
             *_PAULI_ROTATIONS,
             "BitwiseXorGate",
+            "DiagonalGate",
             "ExactReciprocalGate",
             "InnerProductGate",
             "IntegerComparatorGate",
@@ -114,6 +115,7 @@ def library_instruction_types() -> dict[str, type[Any]]:
             "MSGate",
             "MultiplierGate",
             "PauliEvolutionGate",
+            "PermutationGate",
             "PiecewiseChebyshevGate",
             "QuadraticFormGate",
             "QFTGate",
@@ -143,7 +145,11 @@ def needs_library_transport(operation: Any) -> bool:
     if kind is classes.get("PauliEvolutionGate"):
         return needs_pauli_evolution_transport(operation)
     if kind is classes.get("LinearFunction"):
-        return operation.original_circuit is not None
+        return (
+            operation.original_circuit is not None or operation._definition is not None
+        )
+    if kind in (classes.get("DiagonalGate"), classes.get("PermutationGate")):
+        return operation._definition is not None
     if kind is classes.get("QFTGate"):
         return False  # Only legacy QPY records for embedded bases need a carrier.
     return kind in classes.values()
@@ -442,9 +448,11 @@ def encode_library_instruction(
         params = [tuple(tuple(row) for row in params[0])]
     elif kind == "LinearFunction":
         record["definition_supplied"] = operation._definition is not None
-        # Stock QPY rebuilds this gate from its matrix and drops the original
-        # circuit. Keep the circuit opaque inside an ordinary instruction.
-        params = [operation.linear, (operation.original_circuit,)]
+        # Stock QPY rebuilds from the matrix, dropping the stored definition and
+        # original circuit. Keep any original circuit opaque in the carrier.
+        params = [operation.linear]
+        if operation.original_circuit is not None:
+            params.append((operation.original_circuit,))
     elif kind == "QFTGate":
         definition = operation._definition
         record["definition_supplied"] = definition is not None
@@ -563,23 +571,46 @@ def decode_library_instruction(
             definition = None
     elif kind == "LinearFunction":
         supplied = record.get("definition_supplied")
+        params = carrier.params
         if (
-            len(carrier.params) != 2
-            or not isinstance(matrix := carrier.params[0], np.ndarray)
+            len(params) not in (1, 2)
+            or not isinstance(matrix := params[0], np.ndarray)
             or matrix.dtype != np.bool_
             or matrix.shape != (carrier.num_qubits, carrier.num_qubits)
-            or not isinstance(items := carrier.params[1], tuple)
-            or len(items) != 1
-            or not isinstance(items[0], QuantumCircuit)
             or type(supplied) is not bool
+            or (len(params) == 1 and not supplied)
             or definition is None
         ):
             raise ValueError(_INVALID)
         operation = constructor(matrix)
-        # The circuit may have been edited since the matrix was computed.
-        operation.params = [operation.linear, items[0]]
+        if len(params) == 2:
+            items = params[1]
+            if (
+                not isinstance(items, tuple)
+                or len(items) != 1
+                or not isinstance(items[0], QuantumCircuit)
+            ):
+                raise ValueError(_INVALID)
+            # The circuit may have been edited since the matrix was computed.
+            operation.params = [operation.linear, items[0]]
         if not supplied:
             definition = None
+    elif kind == "DiagonalGate":
+        if definition is None or not all(
+            isinstance(value, complex) for value in carrier.params
+        ):
+            raise ValueError(_INVALID)
+        operation = constructor(carrier.params)
+    elif kind == "PermutationGate":
+        if (
+            definition is None
+            or len(carrier.params) != 1
+            or not isinstance(pattern := carrier.params[0], np.ndarray)
+            or pattern.dtype != np.int32
+            or pattern.shape != (carrier.num_qubits,)
+        ):
+            raise ValueError(_INVALID)
+        operation = constructor(pattern)
     elif kind in ("Isometry", "MCGupDiag"):
         zero, dirty = record.get("zero"), record.get("dirty")
         if (

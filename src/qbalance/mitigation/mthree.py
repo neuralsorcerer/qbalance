@@ -339,6 +339,19 @@ class _KeyLayout:
         return _with_separators("".join(chars), self.template)
 
 
+def _project_readout_counts(
+    counts: Mapping[str, int], clbits: Optional[Sequence[int]], measured_width: int
+) -> tuple[_KeyLayout, Dict[str, int]]:
+    """Check the measurement map and prepare its observed correction basis."""
+    layout = _KeyLayout(counts, clbits)
+    width = layout.width if layout.clbits is None else len(layout.clbits)
+    if not measured_width or width != measured_width:
+        raise ValueError(
+            "measured_qubits must identify one physical qubit per projected readout bit"
+        )
+    return layout, layout.project(counts)
+
+
 def _normalize_probabilities(probs: Mapping[str, float]) -> Dict[str, float]:
     """Ensure the returned M3 probabilities have unit mass."""
     # M3's solve and projection can retain single-precision roundoff. Entropy
@@ -393,7 +406,8 @@ def apply_mthree_mitigation(
         ValueError: If a count is not a non-negative integer, there are
             no observed shots, or observed keys are nonbinary or differ in
             width. Also raised when ``clbits`` names a bit outside the count
-            keys, repeats a bit, or leaves out a bit whose value varies.
+            keys, repeats a bit, or leaves out a bit whose value varies, or
+            when ``measured_qubits`` does not match the projected width.
         Exception: Whatever mthree raises when it cannot calibrate the
             backend (``GenericBackendV2`` without qiskit-aer, for one).
     """
@@ -407,8 +421,9 @@ def apply_mthree_mitigation(
     complete_counts = _validated_readout_counts(raw_counts)
     if not complete_counts:
         raise ValueError("raw_counts must contain at least one shot")
-    layout = _KeyLayout(complete_counts, clbits)
-    projected = layout.project(complete_counts)
+    layout, projected = _project_readout_counts(
+        complete_counts, clbits, len(measured_qubits)
+    )
     mit = mthree.M3Mitigation(_calibration_system(backend))
     # Calibration prepares each physical wire once. Correction still needs
     # a calibration matrix for every position in the measured bitstring.
@@ -442,7 +457,8 @@ def mitigate_twirled_counts(
     instance is therefore corrected on its raw counts, untwirled with its own
     flip map, and weighted by its shot share; the combined quasi-distribution
     is projected onto the nearest probability distribution once, at the end.
-    Each correction basis includes only outcomes with positive counts.
+    Each correction basis includes only outcomes with positive counts and is
+    validated before calibration.
 
     Args:
         backend: Backend the instances ran on.
@@ -468,6 +484,7 @@ def mitigate_twirled_counts(
         ValueError: If ``raw_counts`` and ``flip_maps`` differ in length, a count
             is not a non-negative integer, there are no shots, or observed
             keys are nonbinary or differ in width across sampled instances.
+            Also raised when a sampled instance has an incompatible readout map.
     """
     try:
         import mthree
@@ -480,31 +497,35 @@ def mitigate_twirled_counts(
 
     if len(raw_counts) != len(flip_maps):
         raise ValueError("raw_counts and flip_maps must have the same length")
-    readouts = [_validated_readout_counts(counts) for counts in raw_counts]
-    observed = [sum(counts.values()) for counts in readouts]
-    total = sum(observed)
-    if total <= 0:
+    # Validate every correction basis before calibration can submit a job.
+    corrections = []
+    total = 0
+    width = 0
+    for raw, flip_map in zip(raw_counts, flip_maps):
+        counts = _validated_readout_counts(raw)
+        if not counts:
+            continue
+        observed_width = len(next(iter(counts)).replace(" ", ""))
+        if width and observed_width != width:
+            raise ValueError("sampled M3 instances must have the same memory width")
+        width = observed_width
+        layout, projected = _project_readout_counts(
+            counts, clbits, len(measured_qubits)
+        )
+        instance_shots = sum(counts.values())
+        corrections.append((layout, projected, flip_map, instance_shots))
+        total += instance_shots
+    if not corrections:
         raise ValueError("raw_counts must contain at least one shot")
-    first = next(counts for counts in readouts if counts)
-    width = len(next(iter(first)).replace(" ", ""))
-    if any(
-        len(next(iter(counts)).replace(" ", "")) != width
-        for counts in readouts
-        if counts
-    ):
-        raise ValueError("sampled M3 instances must have the same memory width")
-    template = _register_separators(first)
+    template = corrections[0][0].template
 
     mit = mthree.M3Mitigation(_calibration_system(backend, seed))
     mit.cals_from_system(
         list(dict.fromkeys(measured_qubits)), calibration_shots, async_cal=False
     )
     weighted_masses: Dict[str, tuple[int, int]] = {}
-    for counts, flip_map, instance_shots in zip(readouts, flip_maps, observed):
-        if instance_shots <= 0:
-            continue
-        layout = _KeyLayout(counts, clbits)
-        quasi = mit.apply_correction(layout.project(counts), measured_qubits)
+    for layout, projected, flip_map, instance_shots in corrections:
+        quasi = mit.apply_correction(projected, measured_qubits)
         untwirled = apply_measurement_untwirl_counts(
             {
                 layout.expand(key).replace(" ", ""): float(value)

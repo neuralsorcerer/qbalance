@@ -1535,6 +1535,51 @@ def test_aer_compares_computed_wide_unsigned_operands(width, store_result):
     assert circuit == original
 
 
+@pytest.mark.parametrize("width", [33, 70])
+@pytest.mark.parametrize("mode", ["store", "if", "switch"])
+@pytest.mark.parametrize("flag_value", [0, 1])
+def test_aer_preserves_wide_unsigned_expressions_with_a_measured_boolean_operand(
+    width, mode, flag_value
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr, types
+
+    source = ClassicalRegister(width, "source")
+    output = ClassicalRegister(2, "out")
+    circuit = QuantumCircuit(QuantumRegister(2), source, output)
+    high = 1 << (width - 1)
+    initial = high | 2
+    circuit.store(source, initial)
+    if flag_value:
+        circuit.x(0)
+    circuit.measure(0, output[0])
+    # A declared width larger than all registers also needs a finite bound
+    # on the UInt created from the measured bit.
+    unsigned = types.Uint(width + 1 if mode == "if" else width)
+    value = expr.bit_or(expr.cast(source, unsigned), expr.cast(output[0], unsigned))
+    if mode == "store":
+        circuit.store(source, value)
+    elif mode == "if":
+        with circuit.if_test(expr.equal(value, high | 3)):
+            circuit.x(1)
+    else:
+        with circuit.switch(value) as case:
+            with case(2, 3):
+                circuit.id(1)
+            with case(high | 3):
+                circuit.x(1)
+    circuit.measure(1, output[1])
+    original = circuit.copy()
+    result_bit = flag_value if mode != "store" else 0
+    stored = initial | flag_value if mode == "store" else initial
+
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
+    ) == {f"{result_bit}{flag_value} {stored:0{width}b}": 4}
+    assert circuit == original
+
+
 @pytest.mark.parametrize("width", [4, 70])
 def test_aer_compares_unsigned_registers_shifted_by_literals(width):
     aer = pytest.importorskip("qiskit_aer")

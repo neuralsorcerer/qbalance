@@ -1130,13 +1130,19 @@ def _sparse_layout(
     return Layout(layout)
 
 
+_OrderedGateRegistration = tuple[str, bool]
+
+
 def _ordered_gate_requirements(
     target: Any,
     circuit: Any,
     *,
     include_sparse_native: bool,
-    allow_symmetric_orientations: bool = False,
-) -> tuple[dict[tuple[int, ...], set[frozenset[str]]], dict[tuple[int, int], set[str]]]:
+    allow_reversed_operands: bool = False,
+) -> tuple[
+    dict[tuple[int, ...], set[frozenset[_OrderedGateRegistration]]],
+    dict[tuple[int, int], set[_OrderedGateRegistration]],
+]:
     """Match each two-qubit operation to its eligible registration names."""
     from qiskit.circuit import Gate
     from qiskit.circuit.library import CXGate
@@ -1145,7 +1151,10 @@ def _ordered_gate_requirements(
         target_alias_name_is_safe,
         target_alias_source,
     )
-    from qbalance.transpile._target_symmetric import is_symmetric_target_registration
+    from qbalance.transpile._target_symmetric import (
+        is_symmetric_target_registration,
+        reverse_xx_plus_yy,
+    )
 
     registrations = _registered_gate_names(target)
     aliases = {
@@ -1162,7 +1171,7 @@ def _ordered_gate_requirements(
         for name in names
         if name != gate_name and None not in target[name]
     }
-    required: dict[tuple[int, ...], set[frozenset[str]]] = {}
+    required: dict[tuple[int, ...], set[frozenset[_OrderedGateRegistration]]] = {}
     for operation, pair in _logical_operations(
         circuit, lambda bit: bit_index(circuit, bit), intrinsic.keys() | named
     ):
@@ -1176,40 +1185,54 @@ def _ordered_gate_requirements(
             )
             is not None
         ):
-            candidates = frozenset({native})
+            candidates = frozenset({(native, False)})
         else:
             canonical = {native}
             if operation.base_class is CXGate:
                 # Older Qiskit targets may register open CX as 'cx'.
                 canonical.add("cx")
+            operations = [(operation, False)]
+            if allow_reversed_operands:
+                reversed_gate = reverse_xx_plus_yy(operation)
+                if reversed_gate is not None:
+                    operations.append((reversed_gate, True))
             candidates = frozenset(
-                name
+                (name, reverse)
+                for gate, reverse in operations
                 for name in intrinsic.get(native, ())
-                if (name in canonical or target_alias_name_is_safe(name, operation))
-                and _gate_registration_supported(target, name, operation, None)
+                if (name in canonical or target_alias_name_is_safe(name, gate))
+                and _gate_registration_supported(target, name, gate, None)
             )
             if (
                 not candidates
-                or (not include_sparse_native and candidates <= canonical)
-                or any(None in target[name] for name in candidates)
+                or (
+                    not include_sparse_native
+                    and all(name in canonical for name, _ in candidates)
+                )
+                or any(None in target[name] for name, _ in candidates)
             ):
                 continue
         required.setdefault(pair, set()).add(candidates)
 
-    edges: dict[tuple[int, int], set[str]] = {}
-    names = {name for groups in required.values() for group in groups for name in group}
+    edges: dict[tuple[int, int], set[_OrderedGateRegistration]] = {}
+    options = {
+        item for groups in required.values() for group in groups for item in group
+    }
     added_reverse = False
-    for name in names:
+    for name, reverse in options:
         properties = target[name]
-        symmetric = allow_symmetric_orientations and is_symmetric_target_registration(
+        symmetric = allow_reversed_operands and is_symmetric_target_registration(
             name, target.operation_from_name(name)
         )
         for pair in properties:
-            edges.setdefault(pair, set()).add(name)
+            edges.setdefault(pair[::-1] if reverse else pair, set()).add(
+                (name, reverse)
+            )
+            added_reverse |= reverse
             if symmetric and pair[::-1] not in properties:
-                edges.setdefault(pair[::-1], set()).add(name)
+                edges.setdefault(pair[::-1], set()).add((name, reverse))
                 added_reverse = True
-    if allow_symmetric_orientations and not added_reverse:
+    if allow_reversed_operands and not added_reverse:
         # The exact ordered search already tried this same placement graph.
         return {}, {}
     return required, edges
@@ -1221,9 +1244,9 @@ def _sparse_ordered_layouts(
     *,
     allow_canonical_rx: bool,
     include_sparse_native: bool,
-    allow_symmetric_orientations: bool = False,
+    allow_reversed_operands: bool = False,
 ) -> Iterator[Any]:
-    """Match ordered calibrated edges, then place the unconstrained wires."""
+    """Match calibrated edges in equivalent operand orders."""
     target = _backend_target(backend)
     size = getattr(target, "num_qubits", None)
     if size is None or circuit.num_qubits > size:
@@ -1232,7 +1255,7 @@ def _sparse_ordered_layouts(
         target,
         circuit,
         include_sparse_native=include_sparse_native,
-        allow_symmetric_orientations=allow_symmetric_orientations,
+        allow_reversed_operands=allow_reversed_operands,
     )
     if not required:
         return
