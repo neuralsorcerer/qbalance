@@ -12,11 +12,11 @@ from typing import Any, Dict, List
 from qbalance.errors import OptionalDependencyError
 from qbalance.reports.common import (
     _load_matrix_snapshot,
-    _published_report_path,
     _report_tables,
     matrix_results,
     write_report,
 )
+from qbalance.utils import _published_output_path, _resolve_output_directory
 
 
 def render_html(matrix_json: Path, out_dir: Path) -> Path:
@@ -38,10 +38,10 @@ def render_html(matrix_json: Path, out_dir: Path) -> Path:
     """
     matrix_json = Path(matrix_json).absolute()
     requested = Path(out_dir) / "report.html"
-    destination = requested.absolute()
+    destination = _resolve_output_directory(requested.parent) / requested.name
     data, source_stat = _load_matrix_snapshot(matrix_json)
     content = _render_html_content(matrix_results(data), matrix_json.name)
-    return _published_report_path(
+    return _published_output_path(
         requested,
         write_report(matrix_json, destination, content, source_stat=source_stat),
     )

@@ -108,6 +108,8 @@ from qbalance.utils import (
     _HARD_LINK_UNAVAILABLE,
     _grant_directory_owner_access,
     _has_numpy_mask,
+    _published_output_path,
+    _resolve_output_directory,
     _try_posix_rename_noreplace,
     _unique_json_object,
     backend_display_name,
@@ -712,6 +714,8 @@ class BalancedWorkload:
         overwrite = validate_flag("overwrite", overwrite)
         requested = Path(zip_path)
         zip_path = requested.absolute()
+        # Stage and publish in the same directory if a caller-facing link moves.
+        zip_path = _resolve_output_directory(zip_path.parent) / zip_path.name
 
         def check_destination() -> None:
             if not overwrite and (zip_path.exists() or zip_path.is_symlink()):
@@ -720,6 +724,7 @@ class BalancedWorkload:
 
         check_destination()
         zip_path.parent.mkdir(parents=True, exist_ok=True)
+        zip_path = _resolve_output_directory(zip_path.parent) / zip_path.name
         # Stage beside the archive under a short name so long destinations fit.
         tmp = Path(tempfile.mkdtemp(prefix=".qbalance-", dir=zip_path.parent))
         try:
@@ -755,12 +760,7 @@ class BalancedWorkload:
                         raise
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
-        if requested.is_absolute():
-            return requested
-        with suppress(OSError):
-            if requested.samefile(zip_path):
-                return requested
-        return zip_path
+        return _published_output_path(requested, zip_path)
 
 
 def _export_qasm_with_includes(
@@ -1559,7 +1559,10 @@ def _warn_about_unused_objective_terms(
     objective: Objective, evaluated: Iterable[Mapping[str, Any]]
 ) -> None:
     """Log the objective terms with no finite contribution to candidate ranking."""
-    if type(objective)._terms is not Objective._terms:
+    if (
+        type(objective)._terms is not Objective._terms
+        or type(objective)._score_and_terms is not Objective._score_and_terms
+    ):
         # A custom scorer can report terms whose names differ from its weights.
         return
     reported: set[str] = set()
@@ -1718,7 +1721,13 @@ def _shared_term_delta(
     A weighted term can round two distinct measurements to the same float.
     Subtract before multiplying, and round only the final reported delta.
     """
-    if type(objective)._terms is not Objective._terms:
+    if type(objective)._score_and_terms is not Objective._score_and_terms:
+        # Explicitly reported contributions are already weighted. Compare
+        # those values instead of recomputing the base objective's terms.
+        _, baseline, _ = _diagnostic_objective_score(objective, baseline)
+        _, selected, _ = _diagnostic_objective_score(objective, selected)
+        weights = dict.fromkeys(baseline, 1.0)
+    elif type(objective)._terms is not Objective._terms:
         # Compare the custom contributions before rounding their shared totals.
         shared_names = set(shared)
 
@@ -1728,11 +1737,12 @@ def _shared_term_delta(
                 for key, value in metrics.items()
                 if key not in _OBJECTIVE_METADATA_KEYS
             }
-            return _custom_term_totals(
+            totals, _ = _custom_term_totals(
                 (key, term)
                 for key, term in objective._terms(measured)
                 if key in shared_names
             )
+            return totals
 
         first_terms = exact_terms(baseline)
         second_terms = exact_terms(selected)
@@ -1741,7 +1751,8 @@ def _shared_term_delta(
             Fraction(),
         )
 
-    weights = dict(objective._valid_weights)
+    else:
+        weights = dict(objective._valid_weights)
     total = Fraction()
     for key in shared:
         first = _finite_comparison_value(baseline.get(key))
@@ -2107,7 +2118,10 @@ def _objective_metric_term_names(
     objective: Objective, metrics: Mapping[str, Any]
 ) -> set[str]:
     """Return measured term names, excluding workflow-generated metadata."""
-    if type(objective)._terms is Objective._terms:
+    if (
+        type(objective)._terms is Objective._terms
+        and type(objective)._score_and_terms is Objective._score_and_terms
+    ):
         names: Iterable[str] = (key for key, _ in objective._terms(metrics))
     else:
         names = _diagnostic_objective_score(objective, metrics)[2]
@@ -2202,7 +2216,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 
 # Bump when compilation output, cache keys, or artifact transport changes.
-_COMPILE_CACHE_VERSION = 111
+_COMPILE_CACHE_VERSION = 113
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:
@@ -2481,7 +2495,14 @@ def _calibration_fingerprint(backend: Any) -> str:
                             (
                                 "legacy_qubits",
                                 [
-                                    [(prop.name, prop.value) for prop in qubit]
+                                    [
+                                        (
+                                            prop.name,
+                                            prop.value,
+                                            getattr(prop, "unit", None),
+                                        )
+                                        for prop in qubit
+                                    ]
                                     for qubit in qubits
                                 ],
                             )

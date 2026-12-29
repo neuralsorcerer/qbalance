@@ -1524,6 +1524,62 @@ def test_cutting_keeps_the_fixed_map_of_an_explicit_gate_cut(basis_id, expected)
     )
 
 
+@pytest.mark.parametrize(
+    "name", ["reset", "qpd_measure", "QpD_Measure", "barrier", "delay", "measure", "rz"]
+)
+@pytest.mark.parametrize(("basis_id", "expected"), [(None, -0.5), (1, -1.0)])
+def test_cutting_preserves_defined_operations_with_reserved_names_in_basis_maps(
+    name, basis_id, expected
+):
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit_addon_cutting.qpd import QPDBasis, TwoQubitQPDGate
+
+    body = QuantumCircuit(1, name=name)
+    body.x(0)
+    basis = QPDBasis([((), ()), ((body.to_gate(),), ())], [0.25, 0.75])
+    circuit = QuantumCircuit(2, 1)
+    circuit.append(TwoQubitQPDGate(basis, basis_id=basis_id), [0, 1])
+    circuit.measure(0, 0)
+
+    experiment = prepare_cutting_experiment(circuit, 1)
+
+    assert experiment.metadata["num_subexperiments"] == (4 if basis_id is None else 2)
+    assert (
+        run_cutting_experiment(
+            experiment, experiment.subexperiments, BasicSimulator(), shots=8, seed=0
+        )
+        == expected
+    )
+    marker = circuit.data[0].operation
+    assert marker.basis.maps[1][0][0].name == name
+    assert marker.basis_id == basis_id
+
+
+@pytest.mark.parametrize("name", ["qpd_measure", "hardware_qpd_measure"])
+def test_cutting_uses_a_qpd_measurement_marker_by_type_in_basis_maps(name):
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit.circuit.library import XGate
+    from qiskit_addon_cutting.qpd import QPDBasis, TwoQubitQPDGate
+    from qiskit_addon_cutting.qpd.instructions import QPDMeasure
+
+    marker = QPDMeasure()
+    marker.name = name
+    basis = QPDBasis([((XGate(), marker), ())], [1.0])
+    circuit = QuantumCircuit(2, 1)
+    circuit.append(TwoQubitQPDGate(basis), [0, 1])
+    circuit.measure(1, 0)
+
+    experiment = prepare_cutting_experiment(circuit, 1)
+
+    assert (
+        run_cutting_experiment(
+            experiment, experiment.subexperiments, BasicSimulator(), shots=8, seed=0
+        )
+        == -1.0
+    )
+    assert marker.name == name
+
+
 @pytest.mark.parametrize("width", [1, 3])
 @pytest.mark.parametrize("renamed", [False, True])
 def test_cutting_finds_explicit_markers_in_nested_instructions(width, renamed):

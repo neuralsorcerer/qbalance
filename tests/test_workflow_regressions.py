@@ -653,6 +653,64 @@ def test_workload_publication_protects_a_late_dataset_file(
     assert dataset.load_circuits()[0] == circuit
 
 
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_workload_archive_keeps_its_destination_if_output_alias_moves(
+    tmp_path, monkeypatch, overwrite
+):
+    active = tmp_path / "active"
+    redirected = tmp_path / "redirected"
+    active.mkdir()
+    redirected.mkdir()
+    alias = tmp_path / "downloads"
+    try:
+        alias.symlink_to(active, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks are unavailable")
+
+    archive = active / "balanced.zip"
+    if overwrite:
+        archive.write_bytes(b"previous archive")
+    other_archive = redirected / archive.name
+    other_archive.write_bytes(b"unrelated archive")
+    circuit = QuantumCircuit(1, name="q")
+    circuit.x(0)
+    dataset = save_dataset(tmp_path / "source", [circuit])
+    balanced = workload.BalancedWorkload(
+        dataset, "fake:generic:2", {"q": Strategy(StrategySpec(), {})}
+    )
+    save = balanced.save
+
+    def save_and_redirect(destination, **kwargs):
+        save(destination, **kwargs)
+        alias.unlink()
+        alias.symlink_to(redirected, target_is_directory=True)
+
+    monkeypatch.setattr(balanced, "save", save_and_redirect)
+
+    published = balanced.to_download(alias / archive.name, overwrite=overwrite)
+
+    assert published.samefile(archive)
+    with ZipFile(published) as bundle:
+        assert bundle.testzip() is None
+        assert "results.json" in bundle.namelist()
+    assert set(active.iterdir()) == {archive}
+    assert other_archive.read_bytes() == b"unrelated archive"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX path traversal")
+def test_workload_archive_keeps_invalid_traversal_in_the_requested_directory(tmp_path):
+    dataset = save_dataset(tmp_path / "source", [])
+    balanced = workload.BalancedWorkload(dataset, "fake:generic:2", {})
+    regular = tmp_path / "file"
+    regular.touch()
+    unused = tmp_path / "unused"
+
+    with pytest.raises(NotADirectoryError):
+        balanced.to_download(regular / ".." / unused.name / "balanced.zip")
+
+    assert not unused.exists()
+
+
 def test_workload_export_preserves_previous_output_during_dataset_replacement(
     tmp_path, monkeypatch
 ):

@@ -68,6 +68,37 @@ def test_adjust_compares_custom_objective_terms_in_the_regression_guard(
     assert "no finite contribution" not in caplog.text
 
 
+@pytest.mark.parametrize("baseline_depth,candidate_depth", [(3, 5), (5, 3)])
+def test_regression_guard_compares_terms_reported_by_a_custom_scorer(
+    measured_workload, monkeypatch, caplog, baseline_depth, candidate_depth
+):
+    class TargetDepthObjective(Objective):
+        def _score_and_terms(self, metrics):
+            distance = float((metrics["depth"] - 8) ** 2)
+            return distance, {"target_distance": distance}
+
+    baseline = StrategySpec(optimization_level=1, routing_method="sabre")
+    candidate = StrategySpec(optimization_level=0)
+
+    def compile_for_score(circuit, backend, spec, **options):
+        depth = baseline_depth if spec == baseline else candidate_depth
+        return [circuit], {"depth": depth}
+
+    monkeypatch.setattr(workload, "_compile_cached", compile_for_score)
+    result = measured_workload.adjust(
+        objective=TargetDepthObjective({"depth": 1.0}),
+        strategies=[candidate],
+        allow_regression=False,
+    )
+
+    improves = candidate_depth > baseline_depth
+    assert result.selections["trial"].spec == (candidate if improves else baseline)
+    diagnostics = result.selection_diagnostics()["trial"]
+    assert diagnostics["comparable_objective_terms"] == ["target_distance"]
+    assert diagnostics["objective_delta"] == (-16.0 if improves else 0.0)
+    assert "no finite contribution" not in caplog.text
+
+
 @pytest.mark.parametrize("allow_regression", [False, True])
 @pytest.mark.parametrize("two_qubit_ops", [1, 2**56])
 def test_adjust_combines_custom_contributions_with_the_same_term_name(
@@ -109,6 +140,38 @@ def test_adjust_combines_custom_contributions_with_the_same_term_name(
         "operation_cost": float(two_qubit_ops + 5),
         "candidate_bonus": -10.0,
     }
+
+
+def test_adjust_ranks_exact_custom_integer_contributions(
+    measured_workload, tmp_path, monkeypatch
+):
+    class IntegerCostObjective(Objective):
+        def _terms(self, metrics):
+            yield "cost", metrics["cost"]
+            yield "credit", -(2**53)
+
+    first = StrategySpec(optimization_level=0)
+    second = StrategySpec(optimization_level=2)
+
+    def compile_for_score(circuit, backend, spec, **options):
+        cost = 2**53 + 1 if spec == first else 2**53
+        return [circuit], {"depth": 2, "cost": cost}
+
+    monkeypatch.setattr(workload, "_compile_cached", compile_for_score)
+    objective = IntegerCostObjective({})
+    result = measured_workload.adjust(objective=objective, strategies=[first, second])
+
+    assert result.selections["trial"].spec == second
+    assert objective.score({"cost": 2**53 + 1}) == 1.0
+    rankings = result.candidate_rankings()
+    assert [row["objective_score"] for row in rankings["trial"]] == [0.0, 1.0]
+    assert [row["original_index"] for row in rankings["trial"]] == [1, 0]
+
+    output = tmp_path / "integer-objective"
+    result.save(output)
+    restored = workload.load_balanced_workload(output)
+    assert restored.selections["trial"].spec == second
+    assert restored.candidate_rankings() == rankings
 
 
 def test_custom_objective_reports_replay_after_export(tmp_path, monkeypatch):
@@ -418,6 +481,17 @@ def test_adjust_keys_cache_after_an_explicit_strategy_iterator(tmp_path, monkeyp
     assert compiled == [spec]
     assert estimated_error(refreshed_strategies()) == pytest.approx(0.5)
     assert compiled == [spec, spec]
+
+
+def test_compile_cache_fingerprint_keeps_legacy_qubit_calibration_units():
+    def fingerprint(unit):
+        first_qubit = [SimpleNamespace(name="T1", value=30, unit=unit)]
+        calibration = SimpleNamespace(qubits=[first_qubit])
+        backend = SimpleNamespace(properties=lambda: calibration)
+        return workload._calibration_fingerprint(backend)
+
+    assert fingerprint("us") not in ("unknown", "none")
+    assert fingerprint("us") != fingerprint("ms")
 
 
 @pytest.mark.parametrize("runtime", ["baseline", "mitigation"])

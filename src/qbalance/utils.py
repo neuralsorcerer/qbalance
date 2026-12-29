@@ -373,6 +373,33 @@ def linked_path_targets(path: Path, inspected: set[Path]) -> Iterable[Path]:
             yield from linked_path_targets(target, inspected)
 
 
+def _published_output_path(requested: Path, destination: Path) -> Path:
+    """Keep the requested spelling when it still reaches the published output."""
+    with suppress(OSError):
+        if requested.samefile(destination):
+            return requested
+    return destination
+
+
+def _resolve_output_directory(directory: Path) -> Path:
+    """Resolve the existing prefix without normalizing a missing suffix."""
+    ancestor = directory.absolute()
+    missing: list[str] = []
+    while True:
+        try:
+            # Some realpath implementations collapse an invalid component
+            # before '..'. Validate the operating system's traversal first.
+            ancestor.stat()
+        except FileNotFoundError:
+            parent = ancestor.parent
+            if parent == ancestor:
+                raise
+            missing.append(ancestor.name)
+            ancestor = parent
+        else:
+            return ancestor.resolve(strict=True).joinpath(*reversed(missing))
+
+
 # Temporary entries are staged under random names beside their destination and
 # renamed into place.  tempfile.mkstemp and mkdtemp would pick the names too,
 # but they create owner-only entries (0600 and 0700) meant to stay private; the
@@ -703,7 +730,9 @@ def replacing_directory(
     that supports atomic exchange, a directory overwrite keeps ``target``
     continuously visible. Other overwrites move the old entry aside and put
     it back if publication fails. With ``overwrite=False``, a target created
-    while staging is preserved. The new directory keeps its creation mode.
+    while staging is preserved. If the requested parent points to a different
+    directory when publication begins, staging is discarded. The new directory
+    keeps its creation mode.
     If restoring the previous output fails, the error identifies the
     recovery path beside ``target``.
 
@@ -724,8 +753,12 @@ def replacing_directory(
     """
     overwrite = validate_flag("overwrite", overwrite)
     target = Path(target).absolute()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    staging = _create_temporary_directory(target.parent, prefix=_TEMPORARY_PREFIX)
+    requested_parent = target.parent
+    requested_parent.mkdir(parents=True, exist_ok=True)
+    parent = requested_parent.resolve(strict=True)
+    parent_stat = parent.stat()
+    target = parent / target.name
+    staging = _create_temporary_directory(parent, prefix=_TEMPORARY_PREFIX)
     committed = False
     try:
         final_mode = _grant_directory_owner_access(staging)
@@ -737,6 +770,17 @@ def replacing_directory(
         with _directory_replacement_lock(target), _atomic_write_lock(target):
             if check_destination is not None:
                 check_destination(target)
+            current_parent = None
+            with suppress(FileNotFoundError, NotADirectoryError):
+                current_parent = requested_parent.stat()
+            if current_parent is None or not os.path.samestat(
+                parent_stat, current_parent
+            ):
+                raise OSError(
+                    errno.EBUSY,
+                    "Output parent changed during staging",
+                    requested_parent,
+                )
             try:
                 if os.path.lexists(target):
                     if not overwrite:

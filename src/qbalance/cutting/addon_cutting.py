@@ -637,11 +637,36 @@ def _canonical_subexperiment(subexperiment: Any, name: str) -> Any:
 
 
 def _prepare_cut_markers(circuit: Any) -> Any:
-    """Refresh cut definitions and preserve fixed map choices before partitioning."""
+    """Refresh cut definitions and normalize their maps before partitioning."""
+    from qiskit import QuantumCircuit
+    from qiskit.transpiler import PassManager
     from qiskit_addon_cutting.qpd import QPDBasis, TwoQubitQPDGate
+    from qiskit_addon_cutting.qpd.instructions import QPDMeasure
 
     if not circuit.get_instructions("qpd_2q"):
         return circuit
+
+    names = _cutting_name_pass()
+    resolve_names = PassManager(names)
+
+    def renamed_readout(operation: Any) -> bool:
+        return isinstance(operation, QPDMeasure) and operation.name != "qpd_measure"
+
+    def resolve_operations(operations: Sequence[Any]) -> Sequence[Any]:
+        if not any(
+            renamed_readout(operation) or names._conflicts(operation, annotated=False)
+            for operation in operations
+        ):
+            return operations
+        # The add-on expands these maps after the enclosing circuit's
+        # name-resolution pass. Resolve them before its name-based rewrites.
+        local = QuantumCircuit(1)
+        for operation in operations:
+            if renamed_readout(operation):
+                operation = operation.copy("qpd_measure")
+            local.append(operation, [0], copy=False)
+        return tuple(entry.operation for entry in resolve_names.run(local).data)
+
     prepared = circuit.copy_empty_like()
     for entry in circuit.data:
         gate = entry.operation
@@ -661,6 +686,14 @@ def _prepare_cut_markers(circuit: Any) -> Any:
             ]
             maps, coeffs = zip(*active)
             basis = QPDBasis(maps, coeffs)
+        resolved_maps = []
+        changed = False
+        for term in basis.maps:
+            resolved = tuple(resolve_operations(ops) for ops in term)
+            changed |= any(after is not before for before, after in zip(term, resolved))
+            resolved_maps.append(resolved)
+        if changed:
+            basis = QPDBasis(resolved_maps, basis.coeffs)
         # partition_problem assigns the cut ID to both halves through the
         # definition. Rebuild it so no already-expanded label survives.
         compact = TwoQubitQPDGate(basis, label=gate.label)

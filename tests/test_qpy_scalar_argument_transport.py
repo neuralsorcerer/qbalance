@@ -146,6 +146,7 @@ def test_dataset_preserves_list_instruction_arguments(tmp_path):
     assert Operator(restored).equiv(Operator(XGate()))
 
 
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
 @pytest.mark.parametrize(
     ("scalar", "number", "native_type"),
     [
@@ -155,21 +156,27 @@ def test_dataset_preserves_list_instruction_arguments(tmp_path):
     ids=["signed", "unsigned"],
 )
 def test_dataset_preserves_numpy_long_long_instruction_scalars(
-    tmp_path, scalar, number, native_type
+    tmp_path, scalar, number, native_type, nested
 ):
     def program(value):
         body = QuantumCircuit(1, name="implementation")
         body.x(0)
-        operation = Instruction("integer_payload", 1, 0, [(value,)])
+        operation = Instruction(
+            "integer_payload", 1, 0, [(value,) if nested else value]
+        )
         operation.definition = body
         source = QuantumCircuit(1, name="integer_aliases")
         source.append(operation, [0])
         return source
 
+    def payload(circuit):
+        (param,) = circuit.data[0].operation.params
+        return param[0] if nested else param
+
     source = program(scalar(number))
     dataset = save_dataset(tmp_path / "dataset", [source])
     (restored,) = dataset.load_circuits()
-    ((actual,),) = restored.data[0].operation.params
+    actual = payload(restored)
     assert type(actual) is scalar
     assert int(actual) == number
     assert fingerprint_circuit(restored) == fingerprint_circuit(source)
@@ -183,7 +190,9 @@ def test_dataset_preserves_numpy_long_long_instruction_scalars(
 
     with (dataset.root / dataset.records[0].artifact).open("rb") as stream:
         (stock,) = qpy.load(stream)
-    ((carrier,),) = stock.data[0].operation.params
+    carrier = payload(stock)
+    if qpy.QPY_VERSION >= 17 and not nested:
+        (carrier,) = carrier
     assert isinstance(carrier, np.ndarray)
     assert carrier.shape == (1,)
     assert int(carrier[0]) == number
@@ -249,6 +258,145 @@ def test_qpy_longdouble_rejects_precision_unavailable_on_this_platform():
     significand = (1 << precision) + 1
     with pytest.raises(ValueError, match="cannot .*exactly on this platform"):
         decode_scalar_argument(f"{significand:#x}p{-precision}", ["numpy_longdouble"])
+
+
+@pytest.mark.parametrize(
+    ("scalar", "number"),
+    [
+        (np.int64, (1 << 53) + 1),
+        (np.int64, -(1 << 53) - 1),
+        (np.uint64, (1 << 63) + 1),
+    ],
+    ids=["signed", "negative", "unsigned"],
+)
+def test_stock_qpy_reads_the_exact_direct_numpy_integer_argument(
+    tmp_path, scalar, number
+):
+    body = QuantumCircuit(1, name="implementation")
+    body.x(0)
+    operation = Instruction("integer_payload", 1, 0, [scalar(number)])
+    operation.definition = body
+    source = QuantumCircuit(1, name="native_integer")
+    source.append(operation, [0])
+
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    with (dataset.root / dataset.records[0].artifact).open("rb") as stream:
+        (stock,) = qpy.load(stream)
+    (carrier,) = stock.data[0].operation.params
+    if isinstance(carrier, tuple):
+        (carrier,) = carrier
+    assert int(np.asarray(carrier).item()) == number
+    assert Operator(stock).equiv(Operator(XGate()))
+
+    (restored,) = dataset.load_circuits()
+    (value,) = restored.data[0].operation.params
+    assert type(value) is scalar
+    assert int(value) == number
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+
+
+@pytest.mark.skipif(np.clongdouble is np.complex128, reason="no distinct clongdouble")
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
+def test_dataset_preserves_finite_numpy_clongdouble_instruction_arguments(
+    tmp_path, nested
+):
+    def complex_scalar(real, imag):
+        value = np.empty((), dtype=np.clongdouble)
+        value.real[...] = real
+        value.imag[...] = imag
+        return np.clongdouble(value[()])
+
+    def program(value):
+        body = QuantumCircuit(1, name="implementation")
+        body.x(0)
+        operation = Instruction(
+            "complex_payload", 1, 0, [(value,) if nested else value]
+        )
+        operation.definition = body
+        source = QuantumCircuit(1, name="exact_complex")
+        source.append(operation, [0])
+        return source
+
+    def payload(circuit):
+        (value,) = circuit.data[0].operation.params
+        return value[0] if nested else value
+
+    one, two = np.longdouble(1), np.longdouble(2)
+    distinct = np.nextafter(one, two)
+    negative_zero = np.longdouble("-0")
+    source = program(complex_scalar(distinct, negative_zero))
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+    actual = payload(restored)
+    assert type(actual) is np.clongdouble
+    assert actual.real.as_integer_ratio() == distinct.as_integer_ratio()
+    assert actual.imag == 0 and np.signbit(actual.imag)
+    fingerprint = fingerprint_circuit(source)
+    assert fingerprint == fingerprint_circuit(restored)
+    assert fingerprint != fingerprint_circuit(
+        program(complex_scalar(one, negative_zero))
+    )
+    assert fingerprint != fingerprint_circuit(program(complex_scalar(distinct, 0)))
+
+    with (dataset.root / dataset.records[0].artifact).open("rb") as stream:
+        (stock,) = qpy.load(stream)
+    assert type(payload(stock)) is str
+    assert Operator(stock).equiv(Operator(XGate()))
+    assert Operator(restored).equiv(Operator(XGate()))
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
+@pytest.mark.parametrize(
+    ("shape", "dtype", "number"),
+    [
+        ((), ">i8", (1 << 53) + 1),
+        ((), "<u8", (1 << 63) + 1),
+        ((), "f4", -0.0),
+        ((1, 1), ">i8", (1 << 53) + 1),
+    ],
+    ids=["signed", "unsigned", "signed-zero", "matrix"],
+)
+def test_dataset_preserves_single_element_numpy_instruction_arguments(
+    tmp_path, nested, shape, dtype, number
+):
+    body = QuantumCircuit(1, name="implementation")
+    body.x(0)
+
+    def program(value):
+        operation = Instruction("array_payload", 1, 0, [(value,) if nested else value])
+        operation.definition = body
+        circuit = QuantumCircuit(1, name="zero_dimensional_array")
+        circuit.append(operation, [0])
+        return circuit
+
+    def payload(circuit):
+        (param,) = circuit.data[0].operation.params
+        return param[0] if nested else param
+
+    original = np.array(number, dtype=dtype).reshape(shape)
+    source = program(original)
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+    actual = payload(restored)
+    assert type(actual) is np.ndarray
+    assert actual.shape == shape and actual.dtype == original.dtype
+    assert actual.tobytes() == original.tobytes()
+    fingerprint = fingerprint_circuit(source)
+    assert fingerprint == fingerprint_circuit(restored)
+    assert fingerprint != fingerprint_circuit(program(original.reshape(1)))
+    assert fingerprint != fingerprint_circuit(program(float(number)))
+    assert fingerprint != fingerprint_circuit(program((original,)))
+
+    with (dataset.root / dataset.records[0].artifact).open("rb") as stream:
+        (stock,) = qpy.load(stream)
+    carrier = payload(stock)
+    if qpy.QPY_VERSION >= 17 and not nested:
+        (carrier,) = carrier
+    assert type(carrier) is np.ndarray
+    assert carrier.shape == shape
+    assert carrier.dtype == original.dtype and carrier.tobytes() == original.tobytes()
+    assert Operator(stock).equiv(Operator(XGate()))
+    assert Operator(restored).equiv(Operator(XGate()))
 
 
 @pytest.mark.parametrize("kind", [Instruction, Gate])

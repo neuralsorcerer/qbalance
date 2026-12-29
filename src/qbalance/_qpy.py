@@ -511,12 +511,15 @@ def _encode_operations(
             children[key] = details
         return rewritten
 
-    def encode_scalar(path: str, value: Any, *, generic_instruction: bool) -> Any:
+    def encode_scalar(
+        path: str, value: Any, *, generic_instruction: bool, argument_path: str
+    ) -> Any:
         carrier, record = encode_scalar_argument(
             value,
             rust_writer=native_loops,
             wide_integers=generic_instruction,
             legacy_registers=legacy_registers and generic_instruction,
+            direct_argument=generic_instruction and path == argument_path,
         )
         if record is not None:
             scalar_arguments[path] = record
@@ -583,13 +586,6 @@ def _encode_operations(
                 )
             )
             positions = count()
-            rewrite_scalar = (
-                partial(
-                    encode_scalar, generic_instruction=type(operation) is Instruction
-                )
-                if type(operation) in (Gate, Instruction)
-                else None
-            )
 
             def encode_argument(value: Any) -> Any:
                 key = f"{index}.params.{next(positions)}"
@@ -605,7 +601,15 @@ def _encode_operations(
                     remap_parameter(value, key),
                     key,
                     encode_literal,
-                    rewrite_scalar,
+                    (
+                        partial(
+                            encode_scalar,
+                            generic_instruction=type(operation) is Instruction,
+                            argument_path=key,
+                        )
+                        if type(operation) in (Gate, Instruction)
+                        else None
+                    ),
                     rewrite_sequence=(
                         encode_sequence if type(operation) is Instruction else None
                     ),
@@ -1130,6 +1134,8 @@ def _decode_operations(
         return decode_scalar_argument(value, scalar_arguments[path])
 
     def decode_sequence(path: str, value: Any) -> Any:
+        if path in unrestored_scalars:
+            return decode_scalar(path, value)
         if path not in unrestored_lists:
             return value
         if type(value) is not tuple:
@@ -1173,7 +1179,8 @@ def _decode_operations(
                     decode_scalar if scalar_arguments else None,
                     rewrite_sequence=(
                         decode_sequence
-                        if type(operation) is Instruction and list_arguments
+                        if scalar_arguments
+                        or (type(operation) is Instruction and list_arguments)
                         else None
                     ),
                 )
@@ -1378,7 +1385,8 @@ def _decode_operations(
         extra = switch_extra_clbits.get(index, 0)
         return clbits[:-extra] if extra else clbits
 
-    decoded = _rewrite_operations(
+    rewrite = partial(
+        _rewrite_operations,
         restored,
         decode_child,
         decode_instruction,
@@ -1389,6 +1397,18 @@ def _decode_operations(
         ),
         remap_clbits=restore_clbits,
     )
+    if ["numpy_single_element_array"] in scalar_arguments.values():
+        # Older NumPy permits this scalar conversion after a warning. Raising
+        # the warning here makes Qiskit keep the original array argument.
+        with warning_filter_lock, warnings.catch_warnings():
+            warnings.filterwarnings(
+                "error",
+                message=r"Conversion of an array with ndim > 0 to a scalar is deprecated",
+                category=DeprecationWarning,
+            )
+            decoded = rewrite()
+    else:
+        decoded = rewrite()
     if unrestored or missing_children:
         raise ValueError("QBalance QPY delay record refers to a missing instruction")
     if unrestored_boxes:

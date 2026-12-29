@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
 import sys
 import types
@@ -3083,6 +3084,40 @@ def test_matrix_returns_the_published_file_after_an_absolute_alias_moves(
     payload = json.loads(result.read_text(encoding="utf-8"))
     assert [row["circuit"] for row in payload["results"]] == ["trial"]
     assert payload["results"][0]["metrics"]["depth"] == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX parent traversal")
+def test_matrix_rejects_an_output_parent_that_becomes_non_traversable(
+    tmp_path, monkeypatch
+):
+    from qiskit import QuantumCircuit
+
+    from qbalance.dataset import save_dataset
+
+    dataset = save_dataset(tmp_path / "dataset", [QuantumCircuit(1, name="trial")])
+    intermediate = tmp_path / "intermediate"
+    intermediate.mkdir()
+    previous = tmp_path / "matrix.json"
+    previous.write_text("previous results", encoding="utf-8")
+    requested = intermediate / ".." / previous.name
+    evaluate_trial = matrix_mod._evaluate_trial
+
+    def evaluate_and_replace_parent(*args, **kwargs):
+        metrics = evaluate_trial(*args, **kwargs)
+        intermediate.rmdir()
+        intermediate.write_text("now a file", encoding="utf-8")
+        return metrics
+
+    monkeypatch.setattr(matrix_mod, "_evaluate_trial", evaluate_and_replace_parent)
+    with pytest.raises(NotADirectoryError):
+        matrix_mod.run_matrix(
+            dataset.root,
+            ["fake:generic:2"],
+            [StrategySpec(optimization_level=0)],
+            requested,
+        )
+
+    assert previous.read_text(encoding="utf-8") == "previous results"
 
 
 @pytest.mark.parametrize("moved_by", ["backends", "strategies"])

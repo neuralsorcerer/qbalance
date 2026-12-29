@@ -34,6 +34,8 @@ from qbalance.strategies import StrategySpec, coerce_strategy_specs
 from qbalance.transpile.pipeline import compile_ensemble
 from qbalance.utils import (
     _directory_replacement_lock,
+    _published_output_path,
+    _resolve_output_directory,
     atomic_write_bytes,
     strict_json_value,
     validate_flag,
@@ -130,7 +132,7 @@ def run_matrix(
     ds = load_dataset(dataset_path)
     if any(record.format == "qasm" for record in ds.records):
         ds._qasm_include_cwd = caller_dir
-    initial_output_parent = _resolve_output_parent(output_path.parent)
+    initial_output_parent = _resolve_output_directory(output_path.parent)
     check_dataset_output_file(ds, initial_output_parent / output_path.name)
     # Keep the evaluated directory and initial output boundary even if the
     # dataset path is a symlink that moves while resolving a backend.
@@ -210,7 +212,7 @@ def run_matrix(
     output = json.dumps(strict_json_value(payload), indent=2, allow_nan=False).encode(
         "utf-8"
     )
-    output_parent = _resolve_output_parent(output_path.parent)
+    output_parent = _resolve_output_directory(output_path.parent)
     in_source = initially_in_source or _inside_source(output_parent, source_root)
     if not in_source:
         # A replacement may redirect the dataset path to the output directory.
@@ -230,20 +232,7 @@ def run_matrix(
                 dataset_path, DATASET_INDEX, source_identity, "Dataset"
             )
         atomic_write_bytes(destination, output)
-    with suppress(OSError):
-        if out_json.samefile(destination):
-            return out_json
-    return destination
-
-
-def _resolve_output_parent(path: Path) -> Path:
-    """Resolve an existing or prospective output directory."""
-    resolved = Path(os.path.realpath(path))
-    # The output directory may not exist yet. Validate other failures via
-    # stat, since Path.resolve converts link loops to RuntimeError on 3.12.
-    with suppress(FileNotFoundError):
-        resolved.stat()
-    return resolved
+    return _published_output_path(out_json, destination)
 
 
 def _inside_source(parent: Path, source: Path) -> bool:

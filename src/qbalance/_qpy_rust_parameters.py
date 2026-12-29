@@ -79,12 +79,14 @@ def _normalize_element(
         end = offset + _INLINE_ELEMENT.size
         if end > len(payload):
             raise ValueError("Truncated QPY inline parameter vector element")
-        name_size, size, uuid_bytes, element_index = _INLINE_ELEMENT.unpack_from(
+        name_size, _, uuid_bytes, element_index = _INLINE_ELEMENT.unpack_from(
             payload, offset
         )
         uuid = int.from_bytes(uuid_bytes, "big")
         end += name_size
-        if end > len(payload) or element_index >= size or uuid < element_index:
+        # An element can remain in a circuit after its vector has shrunk.
+        # The inline record carries its UUID and preserves the authored size.
+        if end > len(payload) or uuid < element_index:
             raise ValueError("Invalid QPY inline parameter vector element")
         return payload[offset:end], uuid
 

@@ -4,6 +4,8 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
+import re
+import warnings
 from io import BytesIO
 from types import SimpleNamespace
 from uuid import UUID
@@ -57,6 +59,23 @@ def _assert_loop(operation, index, label):
     return operation.blocks[0]
 
 
+def _append_exact_loop(circuit, loop):
+    try:
+        circuit.append(loop, [0])
+    except TypeError as error:
+        message = str(error)
+        if (
+            qpy.QPY_VERSION == 17
+            and "failed to extract enum ForCollection" in message
+            and (
+                "can't convert negative int to unsigned" in message
+                or "Python int too large to convert to C long" in message
+            )
+        ):
+            pytest.skip("Qiskit does not accept these authored loop indices")
+        raise
+
+
 @pytest.mark.parametrize("use_index", [True, False])
 def test_qpy_preserves_used_and_unused_vector_loop_parameters(use_index):
     index = ParameterVector("index", 1)[0]
@@ -87,7 +106,7 @@ def test_qpy_preserves_numpy_loop_indices_that_can_bind(legacy, mixed):
         iteration = QuantumCircuit(1, name="iteration")
         iteration.ry(parameter, 0)
         definition = QuantumCircuit(1, name="loop_definition")
-        definition.append(ForLoopOp(indices, parameter, iteration), [0])
+        _append_exact_loop(definition, ForLoopOp(indices, parameter, iteration))
         wrapper = Instruction("loop_wrapper", 1, 0, list(definition.parameters))
         wrapper.definition = definition
         circuit = QuantumCircuit(1, name="numpy_loop")
@@ -140,7 +159,7 @@ def test_qpy_preserves_wide_ranges_with_representable_loop_indices(indices):
 
     def program(indexset):
         circuit = QuantumCircuit(1, name="range_loop")
-        circuit.append(ForLoopOp(indexset, parameter, body, label="sweep"), [0])
+        _append_exact_loop(circuit, ForLoopOp(indexset, parameter, body, label="sweep"))
         return circuit
 
     def bound_angles(circuit):
@@ -240,7 +259,27 @@ def test_qpy_preserves_shadowed_and_inherited_vector_binder_sizes(shadow, retain
         return
 
     stream.seek(0)
-    (plain,) = qpy.load(stream)
+    if qpy.QPY_VERSION == 17:
+        # The native reader can report unused vector UUIDs. The bound
+        # semantics below still apply to the circuit produced by that reader.
+        missing = "0, 1, 2" if retained else "1, 2, 3"
+        expected_warning = (
+            "The ParameterVector: 'index' is not fully identical to its "
+            f"pre-serialization state. Elements {missing} in the ParameterVector "
+            "will be not equal to the pre-serialized ParameterVector as they "
+            "weren't used in the circuit: nested_loops"
+        )
+        with warnings.catch_warnings(record=True) as warned:
+            warnings.filterwarnings(
+                "always",
+                message=rf"{re.escape(expected_warning)}\Z",
+                category=UserWarning,
+                module=r"qiskit\.qpy\.binary_io\.circuits\Z",
+            )
+            (plain,) = qpy.load(stream)
+        assert [str(item.message) for item in warned] in ([], [expected_warning])
+    else:
+        (plain,) = qpy.load(stream)
     expected = [0.125]
     for outer_value in (2, 3):
         expected.append(outer_value)
@@ -283,6 +322,7 @@ def test_qpy_fingerprint_preserves_retained_annotated_loop(exponent):
     ]
 
     expected = fingerprint_circuit(source)
+    assert fingerprint_circuit(source) == expected
     assert fingerprint_circuit(restored) == expected
     assert fingerprint_circuit(_round_trip(restored)) == expected
     assert fingerprint_circuit(program(stop=4)) != expected

@@ -1281,6 +1281,55 @@ def test_cli_directory_publication_preserves_a_late_file(
         assert out.is_dir()
 
 
+def test_compile_reports_the_published_directory_after_the_output_link_moves(
+    tmp_path, monkeypatch
+):
+    from qiskit import QuantumCircuit
+    from typer.testing import CliRunner
+
+    import qbalance.utils as utils_module
+    from qbalance.dataset import save_dataset
+
+    original = tmp_path / "original"
+    redirected = tmp_path / "redirected"
+    original.mkdir()
+    redirected.mkdir()
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(original, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlinks are unavailable")
+    dataset = save_dataset(tmp_path / "input", [QuantumCircuit(1, name="trial")])
+    published = original.resolve() / "out"
+    replace_with_retry = utils_module._replace_with_retry
+
+    def replace_and_redirect(source, destination):
+        replace_with_retry(source, destination)
+        if destination == published:
+            alias.unlink()
+            alias.symlink_to(redirected, target_is_directory=True)
+
+    monkeypatch.setattr(utils_module, "_replace_with_retry", replace_and_redirect)
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "compile",
+            str(dataset.root),
+            "--backend",
+            "fake:generic:2",
+            "--out",
+            str(alias / "out"),
+            "--overwrite",
+        ],
+        env={"COLUMNS": "250"},
+    )
+
+    assert result.exit_code == 0, result.output
+    assert str(published) in result.output
+    assert (published / "compiled" / "trial.qpy").is_file()
+    assert not (redirected / "out").exists()
+
+
 def test_compile_checks_the_output_before_loading_the_dataset(tmp_path):
     """--out is validated before any work, like adjust and dataset."""
     from typer.testing import CliRunner

@@ -253,6 +253,83 @@ def test_save_dataset_can_replace_symlink_to_working_directory(tmp_path, monkeyp
     assert load_dataset(link).names() == ["after"]
 
 
+@pytest.mark.parametrize("dump_fails", [False, True], ids=["commit", "write-error"])
+def test_save_dataset_cleans_staging_if_output_parent_link_moves(
+    tmp_path, monkeypatch, dump_fails
+):
+    from qiskit import QuantumCircuit
+
+    import qbalance.dataset as dataset_module
+
+    original = tmp_path / "original"
+    redirected = tmp_path / "redirected"
+    original.mkdir()
+    redirected.mkdir()
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(original, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlinks are unavailable")
+    save_dataset(original / "out", [QuantumCircuit(1, name="original")])
+    save_dataset(redirected / "out", [QuantumCircuit(1, name="redirected")])
+    dump_qpy = dataset_module.dump_qpy
+
+    def move_output_alias(*args, **kwargs):
+        dump_qpy(*args, **kwargs)
+        alias.unlink()
+        alias.symlink_to(redirected, target_is_directory=True)
+        if dump_fails:
+            raise RuntimeError("serialization stopped")
+
+    monkeypatch.setattr(dataset_module, "dump_qpy", move_output_alias)
+    with pytest.raises(RuntimeError if dump_fails else OSError) as raised:
+        save_dataset(alias / "out", [QuantumCircuit(1, name="new")], overwrite=True)
+
+    assert load_dataset(original / "out").names() == ["original"]
+    assert load_dataset(redirected / "out").names() == ["redirected"]
+    assert [path.name for path in original.iterdir() if path.is_dir()] == ["out"]
+    assert [path.name for path in redirected.iterdir() if path.is_dir()] == ["out"]
+    assert ("serialization stopped" if dump_fails else "Output parent changed") in str(
+        raised.value
+    )
+
+
+def test_save_dataset_returns_published_root_when_parent_link_moves_after_rename(
+    tmp_path, monkeypatch
+):
+    from qiskit import QuantumCircuit
+
+    import qbalance.utils as utils_module
+
+    original = tmp_path / "original"
+    redirected = tmp_path / "redirected"
+    original.mkdir()
+    redirected.mkdir()
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(original, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlinks are unavailable")
+    save_dataset(redirected / "out", [QuantumCircuit(1, name="other")])
+    published = original.resolve() / "out"
+    replace_with_retry = utils_module._replace_with_retry
+
+    def replace_and_redirect(source, destination):
+        replace_with_retry(source, destination)
+        if destination == published:
+            alias.unlink()
+            alias.symlink_to(redirected, target_is_directory=True)
+
+    monkeypatch.setattr(utils_module, "_replace_with_retry", replace_and_redirect)
+    circuit = QuantumCircuit(1, name="published")
+    circuit.x(0)
+    result = save_dataset(alias / "out", [circuit], overwrite=True)
+
+    assert result.root == published
+    assert result.load_circuits() == [circuit]
+    assert load_dataset(alias / "out").names() == ["other"]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX directory removal")
 def test_save_dataset_can_replace_unrelated_absolute_path_from_removed_cwd(
     tmp_path, monkeypatch

@@ -130,13 +130,9 @@ def _safe_get_qubit_readout_error(backend: Any, q: int) -> Optional[float]:
     return None
 
 
-def _safe_get_t1(backend: Any, q: int) -> Optional[float]:
-    """Return qubit ``q``'s calibrated T1, or ``None`` when unavailable.
-
-    Targets report seconds and legacy properties usually microseconds, so
-    compare values only within one backend.
-    """
-    value = _target_qubit_property(_backend_target(backend), q, "t1")
+def _safe_get_coherence_time(backend: Any, q: int, name: str) -> Optional[float]:
+    """Return a target coherence time or convert a legacy calibration to seconds."""
+    value = _target_qubit_property(_backend_target(backend), q, name.lower())
     if value is not None:
         return value
 
@@ -144,36 +140,32 @@ def _safe_get_t1(backend: Any, q: int) -> Optional[float]:
         props = backend.properties()
         if props is None:
             return None
-        qprops = props.qubits[q]
-        for item in qprops:
-            if getattr(item, "name", None) == "T1":
-                return _coerce_finite_float(item.value)
+        for item in props.qubits[q]:
+            if getattr(item, "name", None) != name:
+                continue
+            value = _coerce_finite_float(item.value)
+            unit = (getattr(item, "unit", None) or "").strip().replace("μ", "µ")
+            if value is None or not unit:
+                # Some legacy providers already report seconds without a unit.
+                return value
+            if len(unit) > 2 or not unit.endswith("s"):
+                return None
+            from qiskit.utils.units import apply_prefix
+
+            return _coerce_finite_float(apply_prefix(value, unit))
     except Exception:
         return None
     return None
+
+
+def _safe_get_t1(backend: Any, q: int) -> Optional[float]:
+    """Return qubit ``q``'s calibrated T1, or ``None`` when unavailable."""
+    return _safe_get_coherence_time(backend, q, "T1")
 
 
 def _safe_get_t2(backend: Any, q: int) -> Optional[float]:
-    """Return qubit ``q``'s calibrated T2, or ``None`` when unavailable.
-
-    Targets report seconds and legacy properties usually microseconds, so
-    compare values only within one backend.
-    """
-    value = _target_qubit_property(_backend_target(backend), q, "t2")
-    if value is not None:
-        return value
-
-    try:
-        props = backend.properties()
-        if props is None:
-            return None
-        qprops = props.qubits[q]
-        for item in qprops:
-            if getattr(item, "name", None) == "T2":
-                return _coerce_finite_float(item.value)
-    except Exception:
-        return None
-    return None
+    """Return qubit ``q``'s calibrated T2, or ``None`` when unavailable."""
+    return _safe_get_coherence_time(backend, q, "T2")
 
 
 def _registered_gate_names(target: Any) -> dict[str, list[str]]:
@@ -1740,11 +1732,8 @@ def noise_aware_initial_layout(backend: Any, circuit: Any) -> Optional[Any]:
     t1s = [_safe_get_t1(backend, q) for q in range(phys_n)]
     t2s = [_safe_get_t2(backend, q) for q in range(phys_n)]
 
-    # Coherence times are compared relative to the backend's own median, which
-    # makes the term independent of units: Targets report seconds (~1e-4)
-    # while legacy properties report microseconds.  A qubit missing a value is
-    # treated as median (neutral) rather than handed an absolute default that
-    # could dwarf -- or be dwarfed by -- the calibrated qubits' values.
+    # Compare coherence times relative to the backend's median. Missing
+    # values contribute the median so their effect on placement is neutral.
     ro = _fill_missing_with_median(readout, fallback=0.02)
     t1 = _relative_to_median(t1s)
     t2 = _relative_to_median(t2s)

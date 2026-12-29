@@ -308,6 +308,81 @@ def render_report(request):
     return request.param
 
 
+@pytest.fixture
+def linked_report_directory(tmp_path):
+    active = tmp_path / "active"
+    redirected = tmp_path / "redirected"
+    active.mkdir()
+    redirected.mkdir()
+    alias = tmp_path / "reports"
+    try:
+        alias.symlink_to(active, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks are unavailable")
+    return alias, active, redirected
+
+
+@pytest.mark.parametrize("relative", [False, True], ids=["absolute", "relative"])
+def test_report_returns_the_written_file_if_output_alias_moves(
+    tmp_path, monkeypatch, render_report, linked_report_directory, relative
+):
+    alias, active, redirected = linked_report_directory
+    matrix = _matrix_with(tmp_path, "original backend", {})
+    filename = (
+        "report.html" if render_report is report_html.render_html else "report.md"
+    )
+    previous = redirected / filename
+    previous.write_text("previous report", encoding="utf-8")
+    atomic_write = report_common.atomic_write_bytes
+
+    def write_and_redirect(path, payload):
+        atomic_write(path, payload)
+        alias.unlink()
+        alias.symlink_to(redirected, target_is_directory=True)
+
+    monkeypatch.setattr(report_common, "atomic_write_bytes", write_and_redirect)
+    monkeypatch.chdir(tmp_path)
+
+    published = render_report(matrix, Path(alias.name) if relative else alias)
+
+    assert published.samefile(active / filename)
+    assert "original backend" in published.read_text(encoding="utf-8")
+    assert previous.read_text(encoding="utf-8") == "previous report"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX path traversal")
+def test_report_keeps_invalid_traversal_in_the_requested_directory(
+    tmp_path, render_report
+):
+    matrix = _matrix_with(tmp_path, "original backend", {})
+    regular = tmp_path / "file"
+    regular.touch()
+    unused = tmp_path / "unused"
+
+    with pytest.raises(NotADirectoryError):
+        render_report(matrix, regular / ".." / unused.name)
+
+    assert not unused.exists()
+
+
+def test_report_does_not_create_the_target_of_a_dangling_output_link(
+    tmp_path, render_report
+):
+    matrix = _matrix_with(tmp_path, "original backend", {})
+    target = tmp_path / "missing"
+    alias = tmp_path / "reports"
+    try:
+        alias.symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks are unavailable")
+
+    with pytest.raises(FileExistsError):
+        render_report(matrix, alias)
+
+    assert alias.is_symlink()
+    assert not target.exists()
+
+
 @pytest.mark.parametrize("change_directory", [False, True])
 def test_relative_report_outputs_follow_the_entry_directory(
     tmp_path, monkeypatch, render_report, change_directory
@@ -369,6 +444,31 @@ def test_report_command_keeps_both_formats_at_the_entry_destination(
             encoding="utf-8"
         )
     assert not (other / "reports").exists()
+
+
+def test_report_command_keeps_its_destination_after_output_alias_moves(
+    tmp_path, monkeypatch, linked_report_directory
+):
+    pytest.importorskip("jinja2")
+    from qbalance import cli
+
+    alias, active, redirected = linked_report_directory
+    matrix = _matrix_with(tmp_path, "original backend", {})
+    load_matrix = cli._load_matrix_snapshot
+
+    def load_and_redirect(path, **kwargs):
+        snapshot = load_matrix(path, **kwargs)
+        alias.unlink()
+        alias.symlink_to(redirected, target_is_directory=True)
+        return snapshot
+
+    monkeypatch.setattr(cli, "_load_matrix_snapshot", load_and_redirect)
+
+    cli.report_cmd(matrix, alias, html=True)
+
+    for name in ("report.md", "report.html"):
+        assert "original backend" in (active / name).read_text(encoding="utf-8")
+    assert not list(redirected.iterdir())
 
 
 @pytest.mark.parametrize(
@@ -449,6 +549,32 @@ def test_report_pair_keeps_its_destination_when_staging_changes_directory(
         "html",
     ]
     assert not (other / "reports").exists()
+
+
+def test_report_pair_keeps_its_destination_if_output_alias_moves_during_staging(
+    tmp_path, monkeypatch, linked_report_directory
+):
+    alias, active, redirected = linked_report_directory
+    matrix = _matrix_with(tmp_path, "original backend", {})
+    write_report = report_common.write_report
+
+    def stage_and_redirect(source, destination, content):
+        staged = write_report(source, destination, content)
+        if destination.name == "report.md":
+            alias.unlink()
+            alias.symlink_to(redirected, target_is_directory=True)
+        return staged
+
+    monkeypatch.setattr(report_common, "write_report", stage_and_redirect)
+
+    published = report_common.write_report_pair(matrix, alias, "markdown", "html")
+
+    assert [path.read_text(encoding="utf-8") for path in published] == [
+        "markdown",
+        "html",
+    ]
+    assert {path.name for path in active.iterdir()} == {"report.md", "report.html"}
+    assert not list(redirected.iterdir())
 
 
 @pytest.mark.parametrize(

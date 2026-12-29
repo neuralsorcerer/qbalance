@@ -2375,6 +2375,47 @@ def test_layout_for_single_qubit_circuit_can_choose_an_isolated_qubit():
     assert layout[circuit.qubits[0]] == 25
 
 
+@pytest.mark.parametrize(
+    ("unit", "legacy_t1", "legacy_t2"),
+    [("us", 30, 25), ("μs", 30, 25), ("ns", 30_000, 25_000)],
+)
+def test_noise_aware_compile_compares_target_and_legacy_coherence_units(
+    unit, legacy_t1, legacy_t2
+):
+    from qiskit.providers import QubitProperties
+
+    target = Target(
+        num_qubits=2,
+        qubit_properties=[
+            QubitProperties(t1=120e-6, t2=100e-6),
+            QubitProperties(),
+        ],
+    )
+    readout = InstructionProperties(error=0.02)
+    target.add_instruction(Measure(), {(0,): readout, (1,): readout})
+    calibration = SimpleNamespace(
+        qubits=[
+            [],
+            [
+                SimpleNamespace(name="T1", value=legacy_t1, unit=unit),
+                SimpleNamespace(name="T2", value=legacy_t2, unit=unit),
+            ],
+        ],
+    )
+    backend = SimpleNamespace(target=target, properties=lambda: calibration)
+    circuit = QuantumCircuit(1, 1)
+    circuit.measure(0, 0)
+
+    compiled, _ = pipeline.compile_one(
+        circuit,
+        backend,
+        StrategySpec(optimization_level=0, layout_method=pipeline.NOISE_AWARE_LAYOUT),
+    )
+
+    assert compiled.layout.final_index_layout() == [0]
+    assert compiled.data[0].qubits == (compiled.qubits[0],)
+
+
 @pytest.mark.parametrize("interaction", [False, True])
 def test_noise_aware_layout_places_measurements_on_readout_capable_qubits(interaction):
     target = Target(num_qubits=2)

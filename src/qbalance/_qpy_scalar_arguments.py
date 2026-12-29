@@ -21,7 +21,13 @@ from qbalance._qpy_wide_switch import (
 _INVALID = "Invalid QBalance QPY instruction scalar"
 _LONGDOUBLE_PRECISION = "QPY cannot represent a longdouble exactly on this platform"
 _SIGNED_LIMIT = 1 << 63
+_NUMPY_NUMBER_KINDS = frozenset("biufc")
 _NUMPY_LONG_LONG_TYPES = {"longlong": np.longlong, "ulonglong": np.ulonglong}
+_NUMPY_INTEGER_CARRIERS = {
+    **_NUMPY_LONG_LONG_TYPES,
+    "int64": np.int64,
+    "uint64": np.uint64,
+}
 _NUMPY_SCALARS = {
     np.bool_,
     np.int8,
@@ -82,7 +88,18 @@ def encode_scalar_argument(
     rust_writer: bool,
     wide_integers: bool = False,
     legacy_registers: bool = False,
+    direct_argument: bool = False,
 ) -> tuple[Any, list[Any] | None]:
+    if (
+        rust_writer
+        and direct_argument
+        and type(value) is np.ndarray
+        and value.size == 1
+        and value.dtype.kind in _NUMPY_NUMBER_KINDS
+    ):
+        # Direct array arguments may be coerced to a double. A tuple keeps
+        # the exact shape, dtype, and data in the typed array record.
+        return (value,), ["numpy_single_element_array"]
     if type(value) is bool:
         return value, ["bool", value]
     if type(value) is int:
@@ -92,12 +109,27 @@ def encode_scalar_argument(
             return hex(value), ["wide_int"]
         if rust_writer:
             return value, ["int", str(value)]
-    if wide_integers and type(value) in _NUMPY_LONG_LONG_TYPES.values():
+    integer_alias = type(value) in _NUMPY_LONG_LONG_TYPES.values()
+    if wide_integers and (
+        integer_alias
+        or (
+            rust_writer
+            and direct_argument
+            and type(value) in (np.int64, np.uint64)
+            and int(value) != int(float(value))
+        )
+    ):
         # The native writer may coerce a scalar or zero-dimensional array to
         # double. A one-element typed array keeps all bits for stock readers.
         # The dtype string alone cannot distinguish longlong from int64.
-        name = "longlong" if value.dtype.kind == "i" else "ulonglong"
-        return np.asarray([value], dtype=value.dtype), ["numpy_integer_alias", name]
+        name = value.dtype.name
+        if integer_alias:
+            name = "longlong" if value.dtype.kind == "i" else "ulonglong"
+        integer_array = np.asarray([value], dtype=value.dtype)
+        return (
+            (integer_array,) if rust_writer and direct_argument else integer_array,
+            ["numpy_integer_alias", name],
+        )
     if (
         wide_integers
         and type(value) is np.longdouble
@@ -106,6 +138,15 @@ def encode_scalar_argument(
     ):
         # Native longdouble bytes can include ABI-specific padding.
         return _encode_finite_longdouble(value), ["numpy_longdouble"]
+    if (
+        wide_integers
+        and type(value) is np.clongdouble
+        and type(value) is not np.complex128
+        and np.isfinite(value)
+    ):
+        real = _encode_finite_longdouble(value.real)
+        imaginary = _encode_finite_longdouble(value.imag)
+        return f"{real},{imaginary}", ["numpy_clongdouble"]
     if type(value) in _NUMPY_SCALARS:
         # Some readers return NumPy scalars as zero-dimensional arrays,
         # others convert them to Python doubles. Keep the scalar bytes.
@@ -166,6 +207,15 @@ def decode_scalar_argument(
         raise ValueError(_INVALID)
     if record == ["numpy_longdouble"] and type(value) is str:
         return _decode_finite_longdouble(value)
+    if record == ["numpy_clongdouble"] and type(value) is str:
+        real, separator, imaginary = value.partition(",")
+        if not separator:
+            raise ValueError(_INVALID)
+        # Assemble the components without converting them to Python complex.
+        number = np.empty((), dtype=np.clongdouble)
+        number.real[...] = _decode_finite_longdouble(real)
+        number.imag[...] = _decode_finite_longdouble(imaginary)
+        return np.clongdouble(number[()])
     result: Any
     try:
         match record:
@@ -190,7 +240,9 @@ def decode_scalar_argument(
                     raise ValueError(_INVALID)
                 result = np.frombuffer(bytes.fromhex(encoded), dtype=dtype)[0]
             case ["numpy_integer_alias", str() as name]:
-                constructor = _NUMPY_LONG_LONG_TYPES.get(name)
+                constructor = _NUMPY_INTEGER_CARRIERS.get(name)
+                if type(value) is tuple and len(value) == 1:
+                    (value,) = value
                 if constructor is None or not isinstance(value, np.ndarray):
                     raise ValueError(_INVALID)
                 dtype = np.dtype(constructor)
@@ -201,6 +253,17 @@ def decode_scalar_argument(
                 ):
                     raise ValueError(_INVALID)
                 return constructor(value[0])
+            case ["numpy_single_element_array"]:
+                if type(value) is not tuple or len(value) != 1:
+                    raise ValueError(_INVALID)
+                (array,) = value
+                if (
+                    type(array) is not np.ndarray
+                    or array.size != 1
+                    or array.dtype.kind not in _NUMPY_NUMBER_KINDS
+                ):
+                    raise ValueError(_INVALID)
+                return array
             case ["register"]:
                 return decode_legacy_register_reference(value)
             case _:

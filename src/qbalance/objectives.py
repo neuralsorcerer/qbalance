@@ -47,14 +47,25 @@ def _rounded_score(total: Fraction) -> float:
         return math.inf if total > 0 else -math.inf
 
 
-def _custom_term_totals(terms: Iterable[tuple[str, float]]) -> dict[str, Fraction]:
-    """Combine named contributions before rounding or comparing their totals."""
+def _custom_term_totals(
+    terms: Iterable[tuple[str, float]],
+) -> tuple[dict[str, Fraction], bool]:
+    """Sum exact named contributions and report whether every term was usable."""
     totals: dict[str, Fraction] = {}
+    all_finite = True
     for key, term in terms:
-        value = _objective_metric_value(term)
-        if value is not None:
+        # Custom contributions are numbers, even though base metrics may
+        # contain numeric text. Preserve the scorer's legacy rejection of text.
+        value = (
+            None
+            if isinstance(term, (str, bytes, bytearray))
+            else _objective_metric_value(term)
+        )
+        if value is None:
+            all_finite = False
+        else:
             totals[key] = totals.get(key, Fraction()) + Fraction(value)
-    return totals
+    return totals, all_finite
 
 
 @dataclass(frozen=True)
@@ -137,8 +148,12 @@ class Objective:
         """Return the score, reportable terms, and names of all contributions."""
         if type(self)._terms is not Objective._terms:
             measured = list(self._terms(metrics))
-            score = _sum_finite_terms([term for _, term in measured])
-            totals = _custom_term_totals(measured)
+            totals, all_finite = _custom_term_totals(measured)
+            score = (
+                _rounded_score(sum(totals.values(), Fraction()))
+                if all_finite
+                else _sum_finite_terms([term for _, term in measured])
+            )
             reported = {
                 key: rounded
                 for key, total in totals.items()

@@ -1594,9 +1594,9 @@ def test_aer_compares_computed_wide_unsigned_operands(width, store_result):
 @pytest.mark.parametrize("width", [33, 70])
 @pytest.mark.parametrize("mode", ["store", "if", "switch"])
 @pytest.mark.parametrize("flag_value", [0, 1])
-@pytest.mark.parametrize("indexed_operand", [False, True])
+@pytest.mark.parametrize("operand", ["direct", "index", "computed", "wide_comparison"])
 def test_aer_preserves_wide_unsigned_expressions_with_a_measured_boolean_operand(
-    width, mode, flag_value, indexed_operand
+    width, mode, flag_value, operand
 ):
     aer = pytest.importorskip("qiskit_aer")
     from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
@@ -1614,7 +1614,13 @@ def test_aer_preserves_wide_unsigned_expressions_with_a_measured_boolean_operand
     # A declared width larger than all registers also needs a finite bound
     # on the UInt created from the measured bit.
     unsigned = types.Uint(width + 1 if mode == "if" else width)
-    flag = expr.index(output, 0) if indexed_operand else output[0]
+    flag = expr.index(output, 0) if operand == "index" else output[0]
+    expected_flag = flag_value
+    if operand in {"computed", "wide_comparison"}:
+        flag = expr.logic_not(flag)
+        expected_flag = 1 - flag_value
+    if operand == "wide_comparison":
+        flag = expr.logic_and(flag, expr.equal(expr.bit_and(source, high), high))
     value = expr.bit_or(expr.cast(source, unsigned), expr.cast(flag, unsigned))
     if mode == "store":
         circuit.store(source, value)
@@ -1629,12 +1635,43 @@ def test_aer_preserves_wide_unsigned_expressions_with_a_measured_boolean_operand
                 circuit.x(1)
     circuit.measure(1, output[1])
     original = circuit.copy()
-    result_bit = flag_value if mode != "store" else 0
-    stored = initial | flag_value if mode == "store" else initial
+    result_bit = expected_flag if mode != "store" else 0
+    stored = initial | expected_flag if mode == "store" else initial
 
     assert runner.run_counts(
         aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
     ) == {f"{result_bit}{flag_value} {stored:0{width}b}": 4}
+    assert circuit == original
+
+
+@pytest.mark.parametrize("mode", ["if", "switch"])
+@pytest.mark.parametrize("flag_value", [0, 1])
+def test_aer_compares_a_widened_boolean_without_a_register_operand(mode, flag_value):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr, types
+
+    circuit = QuantumCircuit(2, 2)
+    if flag_value:
+        circuit.x(0)
+    circuit.measure(0, 0)
+    selector = expr.cast(expr.logic_not(circuit.clbits[0]), types.Uint(70))
+    unreachable = 1 << 69
+    if mode == "if":
+        with circuit.if_test(
+            expr.logic_or(expr.equal(selector, 1), expr.equal(selector, unreachable))
+        ):
+            circuit.x(1)
+    else:
+        with circuit.switch(selector) as case:
+            with case(1, unreachable):
+                circuit.x(1)
+    circuit.measure(1, 1)
+    original = circuit.copy()
+
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
+    ) == {f"{1 - flag_value}{flag_value}": 4}
     assert circuit == original
 
 

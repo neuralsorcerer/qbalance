@@ -37,7 +37,6 @@ from qbalance.objectives import load_objective
 from qbalance.plugins import list_plugins
 from qbalance.reports.common import (
     _load_matrix_snapshot,
-    _published_report_path,
     check_report_output,
     matrix_results,
     write_report_pair,
@@ -47,6 +46,8 @@ from qbalance.reports.markdown import _render_markdown_content, render_markdown
 from qbalance.strategies import StrategySpec, _load_strategy_specs, load_strategy_specs
 from qbalance.utils import (
     _grant_directory_owner_access,
+    _published_output_path,
+    _resolve_output_directory,
     linked_path_targets,
     replacing_directory,
     strict_json_value,
@@ -457,7 +458,7 @@ def report_cmd(
     """Render a matrix JSON file as report.md (and report.html with --html)."""
     matrix_json = Path(matrix_json).absolute()
     requested = Path(out)
-    out = requested.absolute()
+    out = _resolve_output_directory(requested)
     check_report_output(matrix_json, out / "report.md")
     if html:
         check_report_output(matrix_json, out / "report.html")
@@ -476,7 +477,7 @@ def report_cmd(
     else:
         paths = [render_markdown(matrix_json, out)]
     for path in paths:
-        path = _published_report_path(requested / path.name, path)
+        path = _published_output_path(requested / path.name, path)
         console.print(f"[green]Wrote[/green] {escape(str(path))}")
 
 
@@ -618,7 +619,8 @@ def compile_cmd(
         )
         if compiled_dir_mode is not None:
             compiled_dir.chmod(compiled_dir_mode, follow_symlinks=False)
-    console.print(f"[green]Wrote[/green] {escape(str(out))}")
+    published = _published_output_path(out, staging.parent / out.name)
+    console.print(f"[green]Wrote[/green] {escape(str(published))}")
 
 
 if __name__ == "__main__":

@@ -704,11 +704,11 @@ def _aer_uint_comparison_bits(
     from qiskit.circuit.classical import expr, types
 
     if isinstance(operand.type, types.Bool):
-        if isinstance(operand, expr.Value) or (
-            isinstance(operand, expr.Var) and isinstance(operand.var, Clbit)
-        ):
-            return [operand] if start == 0 and width > 0 else []
-        return None
+        # Casting a computed Bool to Uint contributes just this low bit.
+        # Its own comparison or index may also need lowering before use.
+        if start == 0 and width > 0:
+            return [_lower_aer_classical_expressions(operand)]
+        return []
     if not isinstance(operand.type, types.Uint):
         return None
     width = max(0, min(width, operand.type.width - start))
@@ -843,9 +843,7 @@ def _aer_uint_significant_width(operand: Any) -> int | None:
     if isinstance(operand.type, types.Bool):
         if isinstance(operand, expr.Value):
             return int(bool(operand.value))
-        if isinstance(operand, expr.Var) and isinstance(operand.var, Clbit):
-            return 1
-        return None
+        return 1
     if not isinstance(operand.type, types.Uint):
         return None
     width = int(operand.type.width)
@@ -913,7 +911,7 @@ def _lower_aer_wide_register_comparison(expression: Any) -> Any:
         ),
         default=0,
     )
-    if not register_width or width <= 0:
+    if width <= 0:
         return expression
     has_literal_shift = _has_aer_literal_shift(left) or _has_aer_literal_shift(right)
     if (
@@ -952,7 +950,7 @@ def _lower_aer_wide_register_comparison(expression: Any) -> Any:
         projection_width = (
             max(register_width, _AER_UINT_REGISTER_READ_BITS)
             if has_literal_shift
-            else register_width
+            else max(1, register_width)
         )
         if width > projection_width:
             return expression

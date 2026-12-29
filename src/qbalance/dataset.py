@@ -43,6 +43,7 @@ from qbalance.logging import get_logger
 from qbalance.utils import (
     _circuit_schedule,
     _grant_directory_owner_access,
+    _published_output_path,
     _unique_json_object,
     dump_json,
     linked_path_targets,
@@ -716,7 +717,8 @@ def save_dataset(
             ``dataset_dir``.
 
     Returns:
-        The saved dataset with an absolute root path.
+        The saved dataset with an absolute root path. If the requested path
+        redirects after publication, the root is the path used for publication.
 
     Raises:
         FileExistsError: If ``dataset_dir`` exists and ``overwrite`` is
@@ -726,6 +728,8 @@ def save_dataset(
             ``None``, has a non-string key, or is not JSON-serializable.
             Replacing the working directory or an ancestor raises this error.
         TypeError: If an entry in ``circuits`` is not a single circuit.
+        OSError: If the output cannot be written or its parent path changes to
+            a different directory during staging.
         OptionalDependencyError: If qiskit is not installed.
     """
     return _save_dataset(dataset_dir, circuits, metadata, overwrite=overwrite)
@@ -806,7 +810,10 @@ def _save_dataset(
         dump_json(tmp_dir / DATASET_INDEX, _index_payload(records))
         identity = _directory_identity(tmp_dir, DATASET_INDEX)
 
-    dataset = CircuitDataset(dataset_dir, records)
+    published_root = _published_output_path(
+        dataset_dir, tmp_dir.parent / dataset_dir.name
+    )
+    dataset = CircuitDataset(published_root, records)
     dataset._root_identity = identity
     return dataset
 

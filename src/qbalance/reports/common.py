@@ -32,7 +32,9 @@ from qbalance.utils import (
     _decode_json,
     _directory_write_lock,
     _has_numpy_mask,
+    _published_output_path,
     _replace_with_retry,
+    _resolve_output_directory,
     _try_posix_rename_exchange,
     atomic_write_bytes,
     finite_float_or_none,
@@ -113,15 +115,6 @@ def check_report_output(
         )
 
 
-def _published_report_path(requested: Path, destination: Path) -> Path:
-    """Keep a relative spelling when it still opens the published report."""
-    if not requested.is_absolute():
-        with suppress(OSError):
-            if requested.samefile(destination):
-                return requested
-    return destination
-
-
 def write_report(
     matrix_json: Path,
     destination: Path,
@@ -132,15 +125,17 @@ def write_report(
     """Publish a complete report and preserve the matrix it was rendered from."""
     matrix_json = Path(matrix_json).absolute()
     requested = Path(destination)
-    destination = requested.absolute()
+    directory = _resolve_output_directory(requested.parent)
     # Filesystem names and legacy JSON labels can contain lone surrogates.
     # Show them as literal escapes while preserving valid Unicode in the report.
     payload = content.encode("utf-8", errors="backslashreplace")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with _directory_write_lock(destination.parent):
+    directory.mkdir(parents=True, exist_ok=True)
+    directory = _resolve_output_directory(directory)
+    destination = directory / requested.name
+    with _directory_write_lock(directory):
         check_report_output(matrix_json, destination, source_stat=source_stat)
         atomic_write_bytes(destination, payload)
-    return _published_report_path(requested, destination)
+    return _published_output_path(requested, destination)
 
 
 def _backup_report(source: Path, backup: Path) -> None:
@@ -209,11 +204,12 @@ def write_report_pair(
     """Stage both reports, then publish them together with rollback on failure."""
     matrix_json = Path(matrix_json).absolute()
     requested = Path(out_dir)
-    out_dir = requested.absolute()
+    out_dir = _resolve_output_directory(requested)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = _resolve_output_directory(out_dir)
     markdown_path = out_dir / "report.md"
     html_path = out_dir / "report.html"
     reports = ((markdown_path, markdown), (html_path, html))
-    out_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".qbalance-report-", dir=out_dir) as temporary:
         staging = Path(temporary)
         if os.name == "posix":
@@ -228,7 +224,7 @@ def write_report_pair(
                 check_report_output(matrix_json, destination, source_stat=source_stat)
             _publish_report_pair(staging, markdown_path, html_path)
     return [
-        _published_report_path(requested / destination.name, destination)
+        _published_output_path(requested / destination.name, destination)
         for destination, _ in reports
     ]
 
