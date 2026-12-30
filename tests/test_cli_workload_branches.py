@@ -208,7 +208,7 @@ def test_remaining_branch_coverage(monkeypatch, tmp_path):
     assert met["estimated_error"] is None
 
     # A missing QPY writer must leave the previous compile output intact.
-    rec = types.SimpleNamespace(name="c0", artifact="c0.qpy")
+    rec = types.SimpleNamespace(name="c0", artifact="c0.qpy", format="qpy")
     ds = types.SimpleNamespace(
         root=tmp_path, records=[rec], load_circuits=lambda: [_Circ()]
     )
@@ -565,11 +565,13 @@ def test_compile_overwrite_refuses_to_delete_the_source_dataset(tmp_path):
 
 
 @pytest.mark.parametrize("overwrite", [False, True])
+@pytest.mark.parametrize("change_cwd", [False, True], ids=["same-cwd", "changed-cwd"])
 def test_compile_preserves_qasm_includes_that_its_output_would_shadow(
-    tmp_path, monkeypatch, overwrite
+    tmp_path, monkeypatch, overwrite, change_cwd
 ):
     from typer.testing import CliRunner
 
+    from qbalance import backends
     from qbalance.dataset import DATASET_INDEX, load_dataset
 
     monkeypatch.chdir(tmp_path)
@@ -595,6 +597,16 @@ def test_compile_preserves_qasm_includes_that_its_output_would_shadow(
         destination.mkdir()
         (destination / "prior.txt").write_text("previous output", encoding="ascii")
         arguments.append("--overwrite")
+    if change_cwd:
+        alternate = tmp_path / "backend-working-directory"
+        alternate.mkdir()
+        resolve_backend = backends.resolve_backend
+
+        def resolve_from_another_directory(spec):
+            monkeypatch.chdir(alternate)
+            return resolve_backend(spec)
+
+        monkeypatch.setattr(backends, "resolve_backend", resolve_from_another_directory)
 
     result = CliRunner().invoke(cli.app, arguments, env={"COLUMNS": "220"})
 
@@ -604,6 +616,7 @@ def test_compile_preserves_qasm_includes_that_its_output_would_shadow(
         assert list(destination.iterdir()) == [destination / "prior.txt"]
     else:
         assert not destination.exists()
+    monkeypatch.chdir(tmp_path)
     assert load_dataset(source).load_circuits() == original
 
 

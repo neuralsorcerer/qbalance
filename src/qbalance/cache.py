@@ -172,13 +172,20 @@ def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]
         ``(circuits, meta)``, or ``None`` when the entry is incomplete or its
         digest does not match. Digest hex digits may use either case. JSON
         metadata can include a UTF-8, UTF-16, or UTF-32 byte-order mark.
+        Both files are read from the same resolved cache directory.
 
     Raises:
         OptionalDependencyError: If qiskit is unavailable.
         ValueError: If the entry holds no circuit or its metadata is invalid.
     """
-    meta = entry.dir / "meta.json"
-    qpy_path = entry.dir / "compiled.qpy"
+    try:
+        if not entry.dir.is_dir():
+            return None
+        directory = entry.dir.resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    meta = directory / "meta.json"
+    qpy_path = directory / "compiled.qpy"
     if not (meta.exists() and qpy_path.exists()):
         return None
     try:
@@ -334,11 +341,12 @@ def _publish_compiled(
 def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
     """Persist a compiled circuit, or a list of them, with its metadata.
 
-    Both files are serialized before publication. The metadata records circuit
-    schedules and the digest of the circuit bytes, so a reader that observes
-    mismatched files during an update treats the entry as a miss. On failure,
-    the previous files are restored when possible. Identical owned QPY bytes
-    are reused. Identical linked bytes are replaced before metadata commits.
+    Both files are serialized before publication and published in one resolved
+    cache directory. The metadata records circuit schedules and the digest of
+    the circuit bytes, so a reader that observes mismatched files during an
+    update treats the entry as a miss. On failure, the previous files are
+    restored when possible. Identical owned QPY bytes are reused. Identical
+    linked bytes are replaced before metadata commits.
 
     Args:
         entry: Where to store the circuits.
@@ -380,5 +388,6 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
 
     # Serialize publication only. QPY and metadata encoding can run concurrently.
     entry.dir.mkdir(parents=True, exist_ok=True)
-    with _directory_write_lock(entry.dir):
-        _publish_compiled(entry.dir, payload, metadata.encode("utf-8"), digest=digest)
+    directory = entry.dir.resolve(strict=True)
+    with _directory_write_lock(directory):
+        _publish_compiled(directory, payload, metadata.encode("utf-8"), digest=digest)

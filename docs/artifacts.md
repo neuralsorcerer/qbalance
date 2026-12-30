@@ -27,7 +27,7 @@ The dataset loader supports index versions 1 and 2. An index without a version i
 
 JSON objects in saved artifacts must have unique keys. Dataset SHA-256 digests accept uppercase and lowercase hexadecimal digits.
 
-QASM programs with custom `include` references need those files on Qiskit's include path when reloading. Dataset loading, workload adjustment, and matrix evaluation use the working directory where the call started for the caller-directory part of that search. Each digest covers the artifact it identifies.
+QASM programs with custom `include` references need those files on Qiskit's include path when reloading. Dataset loading, workload adjustment, matrix evaluation, and CLI compilation use the original working directory for the caller-directory part of that search. Each digest covers the artifact it identifies.
 
 Create datasets programmatically with `qbalance.save_dataset(...)` and load them with `qbalance.load_dataset(...)` or `qbalance.load_data("tiny")`.
 Dataset saving captures the sequence of circuits and copies the supplied record metadata before serializing the first circuit. `CircuitDataset.load_circuits()` uses the records and root taken at the start of the read.
@@ -80,7 +80,7 @@ QBalance preserves exact integer and Boolean arguments of ordinary custom gates 
 
 List arguments on ordinary custom gates and instructions appear as tuples to plain Qiskit readers. QBalance loaders restore the original list and tuple nesting, including nested circuits and scalar arguments.
 
-When writing Rust QPY, QBalance wraps direct one-element NumPy numeric array arguments and integer alias carriers in tuples. Direct `int64` and `uint64` arguments that would round in binary64 also use this carrier. The tuples preserve the array shape, dtype, and value for plain Qiskit. QBalance loaders unwrap them on replay. Finite NumPy `clongdouble` scalars store both components using the exact text representation for `longdouble`, including signed zeros.
+When writing Rust QPY, QBalance wraps direct one-element NumPy numeric array arguments and integer alias carriers in tuples. Direct `int64` and `uint64` arguments that would round in binary64 also use this carrier. The tuples preserve the array shape, dtype, and value for plain Qiskit. Direct Python integers within the signed 64-bit range that would round in binary64 appear in single-element tuples in generic instructions. QBalance loaders unwrap these carriers on replay. The text representation for `longdouble` and `clongdouble` preserves finite components, signed zeros, and signed infinities.
 
 QBalance stores the register widths of arithmetic adders and multipliers and the piecewise parameters of linear amplitude function gates. It also preserves Boolean gate flags, exact XOR masks, comparator thresholds and directions, weighted sums, and quadratic form coefficients. A `LinearFunction` constructed from a circuit retains both its captured matrix and its original circuit. QBalance restores the base gate, control state, target count, and label of multi-controlled multi-target gates. Rotation vector gates retain their Euler decomposition basis, and Mølmer–Sørensen gates retain scalar and matrix interaction angles. When reading stock QPY v17 on Qiskit 2.4, QBalance also restores Pauli product measurements and bindable Pauli product rotations.
 

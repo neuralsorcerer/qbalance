@@ -266,12 +266,12 @@ def test_qpy_longdouble_rejects_precision_unavailable_on_this_platform():
         (np.int64, (1 << 53) + 1),
         (np.int64, -(1 << 53) - 1),
         (np.uint64, (1 << 63) + 1),
+        (int, (1 << 63) - 1),
+        (int, -(1 << 63) + 1),
     ],
-    ids=["signed", "negative", "unsigned"],
+    ids=["signed", "negative", "unsigned", "python-positive", "python-negative"],
 )
-def test_stock_qpy_reads_the_exact_direct_numpy_integer_argument(
-    tmp_path, scalar, number
-):
+def test_stock_qpy_reads_the_exact_direct_integer_argument(tmp_path, scalar, number):
     body = QuantumCircuit(1, name="implementation")
     body.x(0)
     operation = Instruction("integer_payload", 1, 0, [scalar(number)])
@@ -337,6 +337,47 @@ def test_dataset_preserves_finite_numpy_clongdouble_instruction_arguments(
         program(complex_scalar(one, negative_zero))
     )
     assert fingerprint != fingerprint_circuit(program(complex_scalar(distinct, 0)))
+
+    with (dataset.root / dataset.records[0].artifact).open("rb") as stream:
+        (stock,) = qpy.load(stream)
+    assert type(payload(stock)) is str
+    assert Operator(stock).equiv(Operator(XGate()))
+    assert Operator(restored).equiv(Operator(XGate()))
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
+@pytest.mark.parametrize(
+    ("value", "native_type"),
+    [
+        (np.longdouble("inf"), np.float64),
+        (np.longdouble("-inf"), np.float64),
+        (np.clongdouble(complex(float("-inf"), float("inf"))), np.complex128),
+    ],
+    ids=["positive", "negative", "complex"],
+)
+def test_dataset_preserves_extended_numpy_infinities(
+    tmp_path, nested, value, native_type
+):
+    if type(value) is native_type:
+        pytest.skip("NumPy uses the standard scalar type for this precision")
+
+    body = QuantumCircuit(1, name="implementation")
+    body.x(0)
+    operation = Instruction("extended_infinity", 1, 0, [(value,) if nested else value])
+    operation.definition = body
+    source = QuantumCircuit(1, name="infinity_payload")
+    source.append(operation, [0])
+
+    def payload(circuit):
+        (argument,) = circuit.data[0].operation.params
+        return argument[0] if nested else argument
+
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+    actual = payload(restored)
+    assert type(actual) is type(value)
+    assert actual.real == value.real and actual.imag == value.imag
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
 
     with (dataset.root / dataset.records[0].artifact).open("rb") as stream:
         (stock,) = qpy.load(stream)

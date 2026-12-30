@@ -46,7 +46,9 @@ _NUMPY_SCALARS = {
 }
 
 
-def _encode_finite_longdouble(value: np.longdouble) -> str:
+def _encode_longdouble(value: np.longdouble) -> str:
+    if np.isinf(value):
+        return "-inf" if np.signbit(value) else "inf"
     numerator, denominator = value.as_integer_ratio()
     if not numerator:
         return "-0x0p0" if np.signbit(value) else "0x0p0"
@@ -57,7 +59,9 @@ def _encode_finite_longdouble(value: np.longdouble) -> str:
     return f"{numerator >> zeros:#x}p{exponent}"
 
 
-def _decode_finite_longdouble(payload: str) -> np.longdouble:
+def _decode_longdouble(payload: str) -> np.longdouble:
+    if payload in ("inf", "-inf"):
+        return np.longdouble(payload)
     try:
         hexadecimal, decimal = payload.split("p")
         significand = int(hexadecimal, 16)
@@ -77,7 +81,7 @@ def _decode_finite_longdouble(payload: str) -> np.longdouble:
         result = np.longdouble(np.ldexp(np.longdouble(str(significand)), exponent))
     else:
         result = np.longdouble("-0" if payload.startswith("-") else "0")
-    if not np.isfinite(result) or _encode_finite_longdouble(result) != payload:
+    if not np.isfinite(result) or _encode_longdouble(result) != payload:
         raise ValueError(_LONGDOUBLE_PRECISION)
     return result
 
@@ -103,10 +107,15 @@ def encode_scalar_argument(
     if type(value) is bool:
         return value, ["bool", value]
     if type(value) is int:
-        if wide_integers and not -_SIGNED_LIMIT <= value < _SIGNED_LIMIT:
-            # QPY integers have a signed 64-bit field. Hexadecimal strings
-            # keep the exact value regardless of its size or Python's decimal limit.
-            return hex(value), ["wide_int"]
+        if wide_integers:
+            if not -_SIGNED_LIMIT <= value < _SIGNED_LIMIT:
+                # QPY integers have a signed 64-bit field. Hexadecimal strings
+                # keep the exact value regardless of its size or Python's decimal limit.
+                return hex(value), ["wide_int"]
+            if rust_writer and direct_argument and int(float(value)) != value:
+                # The native instruction writer coerces bare integers to
+                # double, but integers inside a tuple use the signed field.
+                return (value,), ["signed_int_tuple"]
         if rust_writer:
             return value, ["int", str(value)]
     integer_alias = type(value) in _NUMPY_LONG_LONG_TYPES.values()
@@ -134,18 +143,18 @@ def encode_scalar_argument(
         wide_integers
         and type(value) is np.longdouble
         and type(value) is not np.float64
-        and np.isfinite(value)
+        and not np.isnan(value)
     ):
         # Native longdouble bytes can include ABI-specific padding.
-        return _encode_finite_longdouble(value), ["numpy_longdouble"]
+        return _encode_longdouble(value), ["numpy_longdouble"]
     if (
         wide_integers
         and type(value) is np.clongdouble
         and type(value) is not np.complex128
-        and np.isfinite(value)
+        and not np.isnan(value)
     ):
-        real = _encode_finite_longdouble(value.real)
-        imaginary = _encode_finite_longdouble(value.imag)
+        real = _encode_longdouble(value.real)
+        imaginary = _encode_longdouble(value.imag)
         return f"{real},{imaginary}", ["numpy_clongdouble"]
     if type(value) in _NUMPY_SCALARS:
         # Some readers return NumPy scalars as zero-dimensional arrays,
@@ -206,15 +215,15 @@ def decode_scalar_argument(
     ):
         raise ValueError(_INVALID)
     if record == ["numpy_longdouble"] and type(value) is str:
-        return _decode_finite_longdouble(value)
+        return _decode_longdouble(value)
     if record == ["numpy_clongdouble"] and type(value) is str:
         real, separator, imaginary = value.partition(",")
         if not separator:
             raise ValueError(_INVALID)
         # Assemble the components without converting them to Python complex.
         number = np.empty((), dtype=np.clongdouble)
-        number.real[...] = _decode_finite_longdouble(real)
-        number.imag[...] = _decode_finite_longdouble(imaginary)
+        number.real[...] = _decode_longdouble(real)
+        number.imag[...] = _decode_longdouble(imaginary)
         return np.clongdouble(number[()])
     result: Any
     try:
@@ -225,6 +234,15 @@ def decode_scalar_argument(
                 result = int(digits)
                 if str(result) != digits:
                     raise ValueError(_INVALID)
+            case ["signed_int_tuple"] if type(value) is tuple and len(value) == 1:
+                (result,) = value
+                if (
+                    type(result) is not int
+                    or not -_SIGNED_LIMIT <= result < _SIGNED_LIMIT
+                    or int(float(result)) == result
+                ):
+                    raise ValueError(_INVALID)
+                return result
             case ["wide_int"] if type(value) is str:
                 result = int(value, 16)
                 if hex(result) != value or -_SIGNED_LIMIT <= result < _SIGNED_LIMIT:

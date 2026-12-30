@@ -2216,7 +2216,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 
 # Bump when compilation output, cache keys, or artifact transport changes.
-_COMPILE_CACHE_VERSION = 113
+_COMPILE_CACHE_VERSION = 114
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:
@@ -2275,6 +2275,9 @@ def _target_operation_key(operation: Any) -> tuple[Any, ...]:
         operation.num_clbits,
         tuple(params),
     )
+    if isinstance(operation, ControlledGate):
+        # A renamed closed control can share the spelling of an open control.
+        key = (*key, operation.num_ctrl_qubits, operation.ctrl_state)
     if base_class is PauliEvolutionGate:
         # Only the evolution time is in params. QPY also captures the
         # Hamiltonian, its synthesis settings, and any assigned definition.
@@ -2310,8 +2313,6 @@ def _target_operation_key(operation: Any) -> tuple[Any, ...]:
             base_gate = operation.base_gate
             key = (
                 *key,
-                operation.num_ctrl_qubits,
-                operation.ctrl_state,
                 _target_operation_key(base_gate) if base_gate is not None else None,
             )
             definition = operation._definition

@@ -44,6 +44,57 @@ def test_register_assignment_taints_only_its_nonzero_slots():
     assert measurement_parity_slots(circuit) == ((0, 1), (1,))
 
 
+@pytest.mark.parametrize("width", [2, 70])
+@pytest.mark.parametrize("measure_low_bit", [False, True], ids=["padding", "low-bit"])
+def test_ensemble_tracks_zero_padding_of_a_widened_boolean(width, measure_low_bit):
+    aer = pytest.importorskip("qiskit_aer")
+    from qbalance.execution.ensemble import run_ensemble
+    from qbalance.mitigation.zne import parity_expectation_value
+
+    selector = ClassicalRegister(1, "selector")
+    signal = ClassicalRegister(1, "signal")
+    output = ClassicalRegister(width, "output")
+    circuit = QuantumCircuit(QuantumRegister(3, "q"), selector, signal, output)
+    circuit.h(0)
+    circuit.measure(0, selector[0])
+    circuit.h(1)
+    circuit.measure(1, signal[0])
+    measured = 0 if measure_low_bit else width - 1
+    with circuit.if_test((selector[0], 1)) as otherwise:
+        circuit.x(2)
+        circuit.measure(2, output[measured])
+    with otherwise:
+        circuit.store(output, expr.cast(expr.logic_not(signal[0]), types.Uint(width)))
+    circuit.store(selector[0], False)
+    circuit.store(signal[0], False)
+
+    shots = 128
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1), [circuit], {}, shots=shots, seed=13
+    )
+
+    measured_outcome = f"{1 << measured:0{width}b} 0 0"
+    assert sum(result.counts.values()) == shots
+    assert set(result.counts) == {
+        f"{0:0{width}b} 0 0",
+        f"{1:0{width}b} 0 0",
+        measured_outcome,
+    }
+    slot = circuit.find_bit(output[measured]).index
+    if measure_low_bit:
+        assert result.parity_clbits is None
+        assert (
+            result.parity_error and f"classical slots [{slot}]" in result.parity_error
+        )
+    else:
+        assert result.parity_error is None
+        assert result.parity_clbits == (slot,)
+        expected = (shots - 2 * result.counts[measured_outcome]) / shots
+        assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == (
+            expected
+        )
+
+
 @pytest.mark.parametrize("kind", ["equal", "not_equal", "negated", "widened"])
 def test_boolean_comparisons_refine_the_slot_read_by_the_selected_arm(kind):
     circuit = QuantumCircuit(2, 2)
@@ -300,6 +351,53 @@ def test_unknown_index_preserves_both_possible_original_readouts(value):
     circuit.store(selector[0], False)
 
     assert measurement_parity_slots(circuit) == ((0, 1), (0, 1) if value else ())
+
+
+@pytest.mark.parametrize(
+    ("measured", "overlaps"),
+    [(1, False), (2, True), (4, False)],
+    ids=["below-range", "reachable", "above-range"],
+)
+def test_ensemble_tracks_only_reachable_destinations_of_a_masked_index(
+    measured, overlaps
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qbalance.execution.ensemble import run_ensemble
+    from qbalance.mitigation.zne import parity_expectation_value
+
+    selector = ClassicalRegister(3, "selector")
+    output = ClassicalRegister(5, "output")
+    circuit = QuantumCircuit(QuantumRegister(3, "q"), selector, output)
+    circuit.h([0, 1])
+    circuit.measure([0, 1], [selector[0], selector[2]])
+    circuit.x(2)
+    circuit.measure(2, output[measured])
+    index = expr.bit_or(expr.bit_and(selector, 1), 2)
+    circuit.store(expr.index(output, index), True)
+    circuit.store(selector, 0)
+
+    shots = 128
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1), [circuit], {}, shots=shots, seed=13
+    )
+
+    expected_counts = {
+        f"{(1 << measured) | (1 << address):05b} 000" for address in (2, 3)
+    }
+    assert set(result.counts) == expected_counts
+    assert sum(result.counts.values()) == shots
+    slot = circuit.find_bit(output[measured]).index
+    if overlaps:
+        assert result.parity_clbits is None
+        assert (
+            result.parity_error and f"classical slots [{slot}]" in result.parity_error
+        )
+    else:
+        assert result.parity_error is None
+        assert result.parity_clbits == (slot,)
+        assert (
+            parity_expectation_value(result.counts, clbits=result.parity_clbits) == -1
+        )
 
 
 def test_known_index_overwrites_only_the_selected_readout():

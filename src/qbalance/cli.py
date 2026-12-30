@@ -559,6 +559,10 @@ def compile_cmd(
             "Qiskit QPY is required to write compiled circuits"
         ) from exc
     ds = load_dataset(dataset_dir)
+    if any(record.format == "qasm" for record in ds.records):
+        # The publication check must protect the includes used to load the
+        # circuits, even if the backend plugin changes the current directory.
+        ds._qasm_include_cwd = Path.cwd()
     if replaces_existing:
         _check_dataset_overwrite(ds, out)
     circuits = ds.load_circuits()

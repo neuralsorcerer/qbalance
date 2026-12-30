@@ -487,11 +487,12 @@ def _known_uint_store_bits(
     """Read a little-endian window of known bits, zero-extending as needed."""
     # Clip before applying operators such as complement. Bits discarded by
     # a narrowing cast or a shift stay discarded at any later wider type.
-    active_width = (
-        min(width, max(0, value.type.width - start))
-        if isinstance(value.type, types.Uint)
-        else width
-    )
+    if isinstance(value.type, types.Uint):
+        active_width = min(width, max(0, int(value.type.width) - start))
+    elif isinstance(value.type, types.Bool):
+        active_width = min(width, max(0, 1 - start))
+    else:
+        active_width = width
     padding = (0,) * (width - active_width)
     if not active_width:
         return padding
@@ -513,7 +514,7 @@ def _known_uint_store_bits(
     elif (
         isinstance(value, expr.Cast)
         and isinstance(value.type, types.Uint)
-        and isinstance(value.operand.type, types.Uint)
+        and isinstance(value.operand.type, (types.Bool, types.Uint))
     ):
         known_bits = _known_uint_store_bits(
             value.operand, state, active_width, start=start
@@ -570,12 +571,42 @@ def _known_uint_store_bits(
     return known_bits + padding
 
 
+def _indexed_write_bits(target: Any, state: _State) -> tuple[Clbit, ...] | None:
+    """Resolve destinations of an indexed store when every address fits."""
+    known = _indexed_bit(target, state)
+    if known is not None:
+        return (known,)
+    if not (
+        isinstance(target, expr.Index)
+        and isinstance(target.target, expr.Var)
+        and isinstance(target.target.var, ClassicalRegister)
+        and isinstance(target.index.type, types.Uint)
+    ):
+        return None
+    register, index = target.target.var, target.index
+    if index.type.width > len(register).bit_length():
+        return None
+    bits = _known_uint_store_bits(index, state, index.type.width)
+    fixed = sum(1 << position for position, bit in enumerate(bits) if bit == 1)
+    varying = sum(1 << position for position, bit in enumerate(bits) if bit is None)
+    upper = fixed | varying
+    if upper >= len(register):
+        return None
+    return tuple(
+        register[offset]
+        for offset in range(fixed, upper + 1)
+        if offset & ~varying == fixed
+    )
+
+
 def _after_store(operation: Any, state: _State) -> _State:
     if _is_identity_store(operation):
         return state
     target = operation.lvalue
-    indexed_bit = _indexed_bit(target, state)
-    strong_write = isinstance(target, expr.Var) or indexed_bit is not None
+    indexed_bits = _indexed_write_bits(target, state)
+    strong_write = isinstance(target, expr.Var) or (
+        indexed_bits is not None and len(indexed_bits) == 1
+    )
     if isinstance(target, expr.Var) and isinstance(target.var, ClassicalRegister):
         # Registers are little-endian. Use the lvalue's order, independent of
         # the order in which the same bits appear in the enclosing circuit.
@@ -583,8 +614,8 @@ def _after_store(operation: Any, state: _State) -> _State:
         bit_values = _known_uint_store_bits(operation.rvalue, state, len(bits))
     else:
         bits = (
-            (indexed_bit,)
-            if indexed_bit is not None
+            indexed_bits
+            if indexed_bits is not None
             else tuple(_stored_clbits(operation))
         )
         bit_values = (_known_value(operation.rvalue, state),) * len(bits)

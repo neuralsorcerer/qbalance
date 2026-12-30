@@ -2104,6 +2104,47 @@ def test_target_fingerprint_includes_custom_controlled_gate_base():
     assert calibrated != fingerprint(ZGate())
 
 
+def test_workload_cache_tracks_the_control_state_of_native_target_gates(
+    tmp_path, monkeypatch
+):
+    from qiskit.transpiler import InstructionProperties
+
+    def backend_for_control_state(state):
+        named_gate = CXGate(ctrl_state=state).to_mutable()
+        if state:
+            named_gate.name = "cx_o0"
+        target = Target(num_qubits=2)
+        target.add_instruction(named_gate, {(0, 1): InstructionProperties(error=0.25)})
+        target.add_instruction(CXGate(), {(0, 1): InstructionProperties(error=0.125)})
+        target.add_instruction(
+            XGate(), {(q,): InstructionProperties(error=0.03125) for q in range(2)}
+        )
+        return SimpleNamespace(name="calibrated", target=target)
+
+    circuit = QuantumCircuit(2, name="probe")
+    circuit.append(CXGate(ctrl_state=0), [0, 1])
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    backend = backend_for_control_state(0)
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    work = workload.Workload.from_dataset(dataset).set_target("calibrated")
+    spec = StrategySpec(optimization_level=1, routing_method="sabre")
+
+    def estimated_error(cache):
+        balanced = work.adjust(
+            strategies=[spec],
+            objective={"estimated_error": 1},
+            cache_root=tmp_path / cache,
+        )
+        return balanced.selections["probe"].metrics["estimated_error"]
+
+    assert estimated_error("shared") == pytest.approx(0.25)
+    assert estimated_error("shared") == pytest.approx(0.25)
+    backend = backend_for_control_state(1)
+    fresh = estimated_error("fresh")
+    assert fresh == pytest.approx(1 - (1 - 0.125) * (1 - 0.03125) ** 2)
+    assert estimated_error("shared") == pytest.approx(fresh)
+
+
 def test_workload_cache_tracks_generic_target_gate_definitions(tmp_path, monkeypatch):
     from qiskit.circuit import Gate
     from qiskit.transpiler import InstructionProperties

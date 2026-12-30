@@ -300,6 +300,91 @@ def test_failed_cache_update_keeps_previous_circuit_and_metadata(tmp_path):
     assert circuit.name == meta["source"] == "old"
 
 
+@pytest.fixture
+def linked_cache_directories(tmp_path):
+    from qbalance.cache import CacheEntry
+
+    original = CacheEntry("key", tmp_path / "original")
+    redirected = CacheEntry("key", tmp_path / "redirected")
+    for entry, width in ((original, 1), (redirected, 3)):
+        name = entry.dir.name
+        save_compiled(entry, QuantumCircuit(width, name=name), {"source": name})
+    alias = CacheEntry("key", tmp_path / "alias")
+    try:
+        alias.dir.symlink_to(original.dir, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlinks are unavailable")
+    return original, redirected, alias
+
+
+@pytest.mark.parametrize("write_fails", [False, True], ids=["commit", "rollback"])
+def test_cache_update_keeps_both_files_together_if_directory_link_moves(
+    linked_cache_directories, monkeypatch, write_fails
+):
+    from qbalance import cache
+
+    original, redirected, alias = linked_cache_directories
+    replacement = QuantumCircuit(2, name="replacement")
+    write = cache.atomic_write_bytes
+
+    def write_and_redirect(path, payload):
+        if path.name == "compiled.qpy" and write_fails:
+            raise OSError(errno.ENOSPC, "QPY write failed")
+        write(path, payload)
+        if path.name == "meta.json":
+            alias.dir.unlink()
+            alias.dir.symlink_to(redirected.dir, target_is_directory=True)
+
+    monkeypatch.setattr(cache, "atomic_write_bytes", write_and_redirect)
+    if write_fails:
+        with pytest.raises(OSError, match="QPY write failed"):
+            save_compiled(alias, replacement, {"source": "replacement"})
+        assert load_compiled(original) == (
+            QuantumCircuit(1, name="original"),
+            {"source": "original"},
+        )
+    else:
+        save_compiled(alias, replacement, {"source": "replacement"})
+        assert load_compiled(original) == (replacement, {"source": "replacement"})
+    assert load_compiled(redirected) == (
+        QuantumCircuit(3, name="redirected"),
+        {"source": "redirected"},
+    )
+    assert list(original.dir.glob(".qbalance-cache-*")) == []
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["digest", "legacy"])
+def test_cache_read_uses_one_directory_if_its_symlink_moves(
+    linked_cache_directories, monkeypatch, legacy
+):
+    original, redirected, alias = linked_cache_directories
+    if legacy:
+        for entry in (original, redirected):
+            (entry.dir / "meta.json").write_text(
+                json.dumps({"source": entry.dir.name}), encoding="utf-8"
+            )
+
+    read_bytes = Path.read_bytes
+
+    def read_and_redirect(path):
+        payload = read_bytes(path)
+        if path.name == "compiled.qpy":
+            alias.dir.unlink()
+            alias.dir.symlink_to(redirected.dir, target_is_directory=True)
+        return payload
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", read_and_redirect)
+        assert load_compiled(alias) == (
+            QuantumCircuit(1, name="original"),
+            {"source": "original"},
+        )
+    assert load_compiled(alias) == (
+        QuantumCircuit(3, name="redirected"),
+        {"source": "redirected"},
+    )
+
+
 @pytest.mark.parametrize("previous", ["missing", "different-circuit"])
 def test_cache_circuit_write_failure_rolls_back_metadata(
     tmp_path, monkeypatch, previous
