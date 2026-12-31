@@ -14,7 +14,7 @@ import sys
 import types
 from decimal import Decimal, localcontext
 from fractions import Fraction
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import numpy as np
 import pytest
@@ -1378,6 +1378,57 @@ def test_publication_does_not_resolve_an_include_that_became_missing(
     assert not output.exists()
     assert definition.is_symlink() and not definition.exists()
     assert prior.read_bytes() == contents
+
+
+@pytest.mark.parametrize(
+    ("ordinary_root", "extended_root"),
+    [
+        ("C:/workspace", "//?/C:/workspace"),
+        ("//server/share/workspace", "//?/UNC/server/share/workspace"),
+    ],
+    ids=["drive", "unc"],
+)
+@pytest.mark.parametrize("extended_link", [True, False], ids=["link", "destination"])
+def test_prospective_publication_matches_windows_path_prefixes(
+    monkeypatch, ordinary_root, extended_root, extended_link
+):
+    import qbalance.dataset as module
+
+    class WindowsPath(PureWindowsPath):
+        def absolute(self):
+            return self
+
+        def exists(self):
+            return self.is_dir()
+
+        def is_dir(self):
+            return self in source.parents or self in extended_source.parents
+
+        def is_file(self):
+            return False
+
+        def readlink(self):
+            if self == source:
+                return link_target
+            raise FileNotFoundError(self)
+
+        def resolve(self):
+            return self
+
+    source = WindowsPath(ordinary_root, "source", "circuit.qpy")
+    extended_source = WindowsPath(extended_root, "source", "circuit.qpy")
+    link_root, output_root = (
+        (extended_root, ordinary_root)
+        if extended_link
+        else (ordinary_root, extended_root)
+    )
+    link_target = WindowsPath(link_root, "output", "results.json")
+    published = WindowsPath(output_root, "output", "results.json")
+    monkeypatch.setattr(module, "Path", WindowsPath)
+    monkeypatch.setattr(module, "_dataset_files", lambda dataset: [(source, [])])
+
+    with pytest.raises(ValueError, match="source dataset"):
+        check_dataset_output_file(CircuitDataset(source.parent, []), published)
 
 
 @pytest.mark.parametrize(

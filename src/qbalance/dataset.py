@@ -1028,6 +1028,21 @@ def _dataset_files(dataset: CircuitDataset) -> Iterable[tuple[Path, list[Path]]]
             yield from _qasm_dependencies(source, include_cwd=dataset._qasm_include_cwd)
 
 
+def _publication_path_key(path: Path) -> Path:
+    """Compare Windows drive and UNC paths across kernel and ordinary spellings."""
+    drive = path.drive
+    if not drive.startswith("\\\\?\\"):
+        return path
+    device = drive[4:]
+    if device[:4].casefold() == "unc\\":
+        drive = "\\\\" + device[4:]
+    elif len(device) == 2 and device[1] == ":":
+        drive = device
+    else:
+        return path
+    return path.with_segments(drive + path.root, *path.parts[1:])
+
+
 def _reaches_published_file(
     paths: Iterable[Path], replacement: Path, files: set[Path], directories: set[Path]
 ) -> bool:
@@ -1038,23 +1053,25 @@ def _reaches_published_file(
         for part in path.parts[1:]:
             # A prefix in the replacement must be an actual published directory.
             # Outside it, preserve the filesystem's ordinary include lookup.
-            if current not in directories and (
-                current.is_relative_to(replacement) or not current.is_dir()
+            key = _publication_path_key(current)
+            if key not in directories and (
+                key.is_relative_to(replacement) or not current.is_dir()
             ):
                 return None
             if part == "..":
                 current = current.parent
                 continue
             current /= part
-            if current.is_relative_to(replacement):
+            key = _publication_path_key(current)
+            if key.is_relative_to(replacement):
                 continue
             try:
                 target = current.readlink()
             except OSError:
                 continue
-            if current in followed:
+            if key in followed:
                 return None
-            resolved = resolve(current.parent / target, followed | {current})
+            resolved = resolve(current.parent / target, followed | {key})
             if resolved is None:
                 return None
             current = resolved
@@ -1062,7 +1079,8 @@ def _reaches_published_file(
 
     for path in paths:
         with suppress(OSError, RuntimeError):
-            if resolve(path.absolute(), set()) in files:
+            resolved = resolve(path.absolute(), set())
+            if resolved is not None and _publication_path_key(resolved) in files:
                 return True
     return False
 
@@ -1086,7 +1104,7 @@ def check_dataset_output_file(dataset: CircuitDataset, path: Path) -> None:
         if not earlier and source_is_file:
             continue
         if replacement is None:
-            replacement = path.parent.resolve() / path.name
+            replacement = _publication_path_key(path.parent.resolve() / path.name)
             files = {replacement}
             directories = set(replacement.parents)
         if not source_is_file and _reaches_published_file(
@@ -1110,7 +1128,7 @@ def check_dataset_output_directory(
     exists = path.is_dir()
     if not exists and not files:
         return
-    published_root = path.parent.resolve() / path.name
+    published_root = _publication_path_key(path.parent.resolve() / path.name)
     published = {published_root / file for file in files}
     directories = {parent for file in published for parent in file.parents}
     root = Path(dataset.root).absolute()
