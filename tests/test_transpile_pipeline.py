@@ -469,7 +469,7 @@ def test_noise_layout_suppression_and_pipeline(monkeypatch):
     monkeypatch.setattr(
         pipeline,
         "apply_pauli_twirling",
-        lambda circuit, num_twirls, seed, target: [circuit],
+        lambda circuit, num_twirls, seed, target, callback=None: [circuit],
     )
     monkeypatch.setattr(
         pipeline, "estimate_circuit_error", lambda *args, **kwargs: 0.123

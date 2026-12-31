@@ -912,13 +912,17 @@ def _unique_json_object(
 
 
 def _decode_json(
-    data: bytes, *, parse_float: Callable[[str], Any] | None = None
+    data: bytes,
+    *,
+    parse_float: Callable[[str], Any] | None = None,
+    parse_int: Callable[[str], Any] | None = None,
 ) -> Any:
     """Decode JSON bytes using the shared duplicate-key check."""
     return json.loads(
         data,
         object_pairs_hook=_unique_json_object,
         parse_float=parse_float,
+        parse_int=parse_int,
     )
 
 
@@ -940,42 +944,49 @@ def load_json(
 
 def _schedule_inputs(circuit: Any) -> tuple[Any, ...]:
     """Capture the instruction order and operands used for timing."""
-    from qiskit.circuit import ControlFlowOp
-
-    return tuple(
-        (
-            getattr(operation, "base_class", type(operation)),
-            operation.name,
-            qubits,
-            clbits,
+    inputs = []
+    for operation, qubits, clbits in map(instruction_parts, circuit.data):
+        control: Any = None
+        if isinstance(operation, (IfElseOp, WhileLoopOp)):
+            control = operation.condition
+        elif isinstance(operation, SwitchCaseOp):
+            labels = tuple(cases for cases, _ in operation.cases_specifier())
+            control = operation.target, labels
+        elif isinstance(operation, ForLoopOp):
+            indices, binder, _ = operation.params
+            indexset = indices if isinstance(indices, range) else tuple(indices)
+            control = indexset, binder
+        elif (store := _classical_store_operation(operation)) is not None:
+            control = store.lvalue, store.rvalue
+        inputs.append(
             (
-                operation.condition
-                if isinstance(operation, (IfElseOp, WhileLoopOp))
-                else None
-            ),
-            operation.target if isinstance(operation, SwitchCaseOp) else None,
-            (
-                (operation.duration, operation.unit)
-                if isinstance(operation, (Delay, BoxOp))
-                else None
-            ),
-            (
-                tuple(_schedule_inputs(block) for block in operation.blocks)
-                if isinstance(operation, ControlFlowOp)
-                else ()
-            ),
+                getattr(operation, "base_class", type(operation)),
+                operation.name,
+                qubits,
+                clbits,
+                control,
+                (
+                    (operation.duration, operation.unit)
+                    if isinstance(operation, (Delay, BoxOp))
+                    else None
+                ),
+                (
+                    tuple(_schedule_inputs(block) for block in operation.blocks)
+                    if isinstance(operation, ControlFlowOp)
+                    else ()
+                ),
+            )
         )
-        for operation, qubits, clbits in map(instruction_parts, circuit.data)
-    )
+    return tuple(inputs)
 
 
 _ScheduleParameterSlots = tuple[tuple[int, int], ...]
 
 
 def _target_schedule_parameter_slots(
-    circuit: Any, target: Any
+    circuit: Any, target: Any, durations: Any = None
 ) -> _ScheduleParameterSlots:
-    """Find parameters whose values can select a different target registration."""
+    """Find parameters whose values can change a scheduled gate's timing."""
     from qbalance.transpile._target_operations import target_alias_source
     from qbalance.transpile.noise_aware_layout import _registered_gate_names
 
@@ -995,19 +1006,30 @@ def _target_schedule_parameter_slots(
             if name != gate_name and positions:
                 aliases[name] = (native, positions)
 
-    def parameter_positions(operation: Any) -> Iterable[int]:
+    timed_positions: dict[tuple[str, tuple[int, ...]], set[int]] = {}
+    for name, qubits, parameters in getattr(
+        durations, "duration_by_name_qubits_params", {}
+    ):
+        timed_positions.setdefault((name, qubits), set()).update(range(len(parameters)))
+
+    def parameter_positions(entry: Any) -> set[int]:
+        operation = entry.operation
+        positions = by_name.get(operation.name, set())
         alias = aliases.get(operation.name)
         if alias is not None:
-            native, positions = alias
+            native, alias_positions = alias
             if target_alias_source(operation, operation.name, native) is not None:
                 # The carrier dispatches under this registration's name.
-                return positions
-        return by_name.get(operation.name, ())
+                positions = alias_positions
+        if timed_positions:
+            wires = tuple(bit_index(circuit, bit) for bit in entry.qubits)
+            positions = positions | timed_positions.get((operation.name, wires), set())
+        return positions
 
     return tuple(
         (instruction, parameter)
         for instruction, entry in enumerate(circuit.data)
-        for parameter in sorted(parameter_positions(entry.operation))
+        for parameter in sorted(parameter_positions(entry))
         if parameter < len(getattr(entry.operation, "params", ()))
     )
 
@@ -1033,12 +1055,21 @@ def _schedule_parameter_inputs(
 
 
 def _remember_circuit_schedule(
-    circuit: Any, *, target: Any = None, slots: _ScheduleParameterSlots = ()
+    circuit: Any,
+    *,
+    target: Any = None,
+    durations: Any = None,
+    slots: _ScheduleParameterSlots = (),
 ) -> None:
     """Associate a fresh or restored schedule with the timed instructions."""
     if getattr(circuit, "op_start_times", None) is not None:
-        if target is not None:
-            slots = _target_schedule_parameter_slots(circuit, target)
+        get_durations = getattr(target, "durations", None)
+        if durations is None and callable(get_durations):
+            # A provider may supply the scheduler's table independently.
+            with suppress(Exception):
+                durations = get_durations()
+        if target is not None or durations is not None:
+            slots = _target_schedule_parameter_slots(circuit, target, durations)
         circuit._qbalance_schedule_inputs = (
             _schedule_inputs(circuit),
             slots,
@@ -1522,7 +1553,9 @@ def _uses_measured_wires(
     within_readout_group: bool = False,
 ) -> bool:
     """Check what a later instruction can do to the measurement or its wires."""
-    for operation, qubits, clbits in data:
+    for operation, qubits, clbits in executable_instruction_parts(
+        data, resolve_literals=True
+    ):
         if (
             _is_scheduling_directive(operation)
             or _is_identity_store(operation)
@@ -1531,8 +1564,7 @@ def _uses_measured_wires(
             continue
         if isinstance(operation, (ForLoopOp, IfElseOp, SwitchCaseOp)):
             if isinstance(operation, ForLoopOp):
-                blocks = () if _is_zero_trip_loop(operation) else operation.blocks
-                known = True
+                blocks, known = operation.blocks, True
             else:
                 blocks, known = _statically_reachable_blocks(operation)
             if known:
@@ -1550,12 +1582,13 @@ def _uses_measured_wires(
                     if shares_bit((outer,), readout_bits)
                 )
                 if (measured_inside or readout_inside) and _uses_measured_wires(
-                    map(instruction_parts, block.data), measured_inside, readout_inside
+                    block.data,
+                    measured_inside,
+                    readout_inside,
+                    within_readout_group=within_readout_group,
                 ):
                     return True
                 continue
-        elif _is_inactive_control_flow(operation):
-            continue
         if shares_bit(measured_qubits, qubits) or shares_bit(readout_bits, clbits):
             return True
         implicit_clbits, _ = _classical_resources(operation)

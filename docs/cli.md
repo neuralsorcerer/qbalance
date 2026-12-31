@@ -57,7 +57,7 @@ Options:
 - `--execute`: execute compiled circuits and collect counts.
 - `--shots INTEGER`: execution shots; must be a positive integer.
 - `--seed INTEGER`: non-negative seed for the candidate shuffle, bandit search, and execution (simulator and M3 calibration). With the default objective, candidates that compile identically are ordered by wall-clock compile time, so pass an `--objective` without `compile_time_s` when selections must repeat exactly across cold-cache runs.
-- `--cache-root PATH`: compiled-circuit cache directory. Omit to use the platform cache. Keep the cache and any links used to reach it outside the output directory so replacing `--out` preserves the cache path.
+- `--cache-root PATH`: compiled-circuit cache directory. Omit to use the platform cache. Keep the cache and any links used to reach it outside the output directory so replacing `--out` preserves the cache path. Workload publication rechecks the output and cache locations before replacing the directory.
 - `--profile`: record pass-level transpiler profiling where supported.
 - `--no-regression`: never select a candidate that scores worse than the baseline on the objective terms both report (the baseline runs no mitigation, so mitigation-derived terms are not compared). A regressing top candidate is replaced by the best-ranked one that does not regress, and the baseline strategy is kept only when every candidate regresses; equal scores and incomparable baselines do not trigger fallback.
 - `--overwrite`: replace the output directory.

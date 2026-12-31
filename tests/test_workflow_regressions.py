@@ -606,14 +606,26 @@ def test_workload_save_uses_one_snapshot_during_copy(tmp_path, monkeypatch, edit
 
 
 @pytest.mark.parametrize("archive", [False, True], ids=["directory", "archive"])
+@pytest.mark.parametrize(
+    "redirect_source", [False, True], ids=["stable-source", "redirected-source"]
+)
 def test_workload_publication_protects_a_late_dataset_file(
-    tmp_path, monkeypatch, archive
+    tmp_path, monkeypatch, archive, redirect_source
 ):
     circuit = QuantumCircuit(1, name="q")
     circuit.x(0)
     dataset = save_dataset(tmp_path / "source", [circuit])
+    workload_dataset = dataset
+    if redirect_source:
+        replacement = save_dataset(tmp_path / "replacement", [circuit])
+        alias = tmp_path / "source-alias"
+        try:
+            alias.symlink_to(dataset.root, target_is_directory=True)
+        except OSError:
+            pytest.skip("directory symlinks are unavailable")
+        workload_dataset = workload.load_dataset(alias)
     balanced = workload.BalancedWorkload(
-        dataset, "fake:generic:2", {"q": Strategy(StrategySpec(), {})}
+        workload_dataset, "fake:generic:2", {"q": Strategy(StrategySpec(), {})}
     )
     artifact = dataset.root / dataset.records[0].artifact
     output = tmp_path / ("balanced.zip" if archive else "balanced")
@@ -627,6 +639,9 @@ def test_workload_publication_protects_a_late_dataset_file(
             artifact.symlink_to(moved)
         except OSError:
             pytest.skip("file symlinks are not available")
+        if redirect_source:
+            alias.unlink()
+            alias.symlink_to(replacement.root, target_is_directory=True)
 
     if archive:
         original_write = workload._write_archive_member
@@ -651,6 +666,68 @@ def test_workload_publication_protects_a_late_dataset_file(
     with pytest.raises(ValueError, match="source dataset"):
         publish(output, overwrite=True)
     assert dataset.load_circuits()[0] == circuit
+
+
+@pytest.mark.parametrize(
+    ("archive", "prior_output"),
+    [(False, False), (False, True), (True, False)],
+    ids=["new-directory", "existing-directory", "archive"],
+)
+def test_workload_publication_does_not_fill_a_dangling_dataset_link(
+    tmp_path, monkeypatch, archive, prior_output
+):
+    circuit = QuantumCircuit(1, name="input")
+    circuit.x(0)
+    dataset = save_dataset(tmp_path / "source", [circuit])
+    artifact = dataset.root / dataset.records[0].artifact
+    original = artifact.read_bytes()
+    balanced = workload.BalancedWorkload(
+        dataset, "fake:generic:2", {"input": Strategy(StrategySpec(), {})}
+    )
+    output = tmp_path / ("balanced.zip" if archive else "balanced")
+    if prior_output:
+        output.mkdir()
+        (output / "previous").write_bytes(b"previous output")
+    target = output if archive else output / "results.json"
+    moved = tmp_path / "moved.qpy"
+
+    def make_dangling_source_link():
+        artifact.rename(moved)
+        try:
+            artifact.symlink_to(target)
+        except OSError:
+            pytest.skip("file symlinks are not available")
+
+    if archive:
+        original_write = workload._write_archive_member
+
+        def write_then_move(bundle, path, root):
+            original_write(bundle, path, root)
+            if path.name == "summary.txt":
+                make_dangling_source_link()
+
+        monkeypatch.setattr(workload, "_write_archive_member", write_then_move)
+    else:
+        original_write_to = balanced._write_to
+
+        def write_to_then_move(path):
+            published = original_write_to(path)
+            make_dangling_source_link()
+            return published
+
+        monkeypatch.setattr(balanced, "_write_to", write_to_then_move)
+
+    publish = balanced.to_download if archive else balanced.save
+    with pytest.raises(ValueError, match="source dataset"):
+        publish(output, overwrite=prior_output)
+
+    assert artifact.is_symlink() and not artifact.exists()
+    assert moved.read_bytes() == original
+    if prior_output:
+        assert list(output.iterdir()) == [output / "previous"]
+        assert (output / "previous").read_bytes() == b"previous output"
+    else:
+        assert not output.exists()
 
 
 @pytest.mark.parametrize("overwrite", [False, True])
@@ -3377,9 +3454,18 @@ def test_workload_caches_compiled_inputs_and_distinguishes_layouts(
         assert all(result.selections == cold.selections for result in warm)
 
 
-@pytest.fixture(params=["python-subclass", "annotated-python-subclass"])
+@pytest.fixture(
+    params=[
+        "python-subclass",
+        "annotated-python-subclass",
+        "circuit-argument",
+        "nested-circuit-argument",
+        "tuple-argument-subclass",
+        "array-argument-subclass",
+    ]
+)
 def unsafe_cache_circuit(request):
-    from qiskit.circuit import AnnotatedOperation, Gate, InverseModifier
+    from qiskit.circuit import AnnotatedOperation, Gate, Instruction, InverseModifier
 
     class CustomGate(Gate):
         def __init__(self):
@@ -3387,12 +3473,32 @@ def unsafe_cache_circuit(request):
             self.definition = QuantumCircuit(1, name="custom_body")
             self.definition.x(0)
 
+    class CustomCircuit(QuantumCircuit):
+        pass
+
+    class CustomTuple(tuple):
+        pass
+
+    class CustomArray(np.ndarray):
+        pass
+
     circuit = QuantumCircuit(1)
-    operation = (
-        CustomGate()
-        if request.param == "python-subclass"
-        else AnnotatedOperation(CustomGate(), InverseModifier())
-    )
+    if request.param == "python-subclass":
+        operation = CustomGate()
+    elif request.param == "annotated-python-subclass":
+        operation = AnnotatedOperation(CustomGate(), InverseModifier())
+    elif request.param == "circuit-argument":
+        body = CustomCircuit(1, name="custom_argument")
+        body.x(0)
+        operation = Instruction("wrapper", 1, 0, [body])
+    elif request.param == "nested-circuit-argument":
+        body = QuantumCircuit(1, name="custom_argument")
+        body.append(CustomGate(), [0])
+        operation = Instruction("wrapper", 1, 0, [[(body,)]])
+    elif request.param == "tuple-argument-subclass":
+        operation = Instruction("wrapper", 1, 0, [CustomTuple((1, 2))])
+    else:
+        operation = Instruction("wrapper", 1, 0, [np.array([1, 2]).view(CustomArray)])
     circuit.append(operation, [0])
     return circuit
 
@@ -3441,6 +3547,40 @@ def test_unsafe_compiled_instance_skips_storing_the_ensemble(
 
     assert instances[1] is unsafe_cache_circuit
     assert metrics["twirl_instances"] == 2
+
+
+def test_compile_cache_reuses_an_ordinary_nested_circuit_argument(
+    tmp_path, monkeypatch
+):
+    from qiskit.circuit import Instruction
+
+    body = QuantumCircuit(1, name="argument")
+    body.h(0)
+    circuit = QuantumCircuit(1, name="parent")
+    circuit.append(Instruction("wrapper", 1, 0, [[("literal", body)]]), [0])
+    calls = []
+
+    def compile_ensemble(circuit, **kwargs):
+        calls.append(circuit)
+        return [circuit], {"depth": 1}
+
+    monkeypatch.setattr(workload, "compile_ensemble", compile_ensemble)
+    backend, spec = object(), StrategySpec()
+    cold, cold_metrics = workload._compile_cached(
+        circuit, backend, spec, False, tmp_path
+    )
+    warm, warm_metrics = workload._compile_cached(
+        circuit, backend, spec, False, tmp_path
+    )
+
+    assert calls == [circuit]
+    assert cold_metrics == warm_metrics == {"depth": 1}
+    assert warm == cold
+    (argument,) = warm[0].data[0].operation.params
+    [(label, restored)] = argument
+    assert type(argument) is list
+    assert label == "literal"
+    assert type(restored) is QuantumCircuit and restored == body
 
 
 def test_compile_cache_preserves_noncommutative_expression_binding(

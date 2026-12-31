@@ -1197,6 +1197,50 @@ def test_qpy_preserves_fractional_box_ticks(dtype):
     )
 
 
+@pytest.mark.parametrize(
+    ("dtype", "magnitude", "unit"),
+    [
+        pytest.param(np.float16, 0.125, "us", id="half-microseconds"),
+        pytest.param(np.float32, 3.0, "dt", id="single-whole-ticks"),
+        pytest.param(np.float64, 0.125, "ns", id="double-nanoseconds"),
+        pytest.param(np.longdouble, 0.125, "dt", id="extended-fractional-ticks"),
+        pytest.param(np.longdouble, 3.0, "dt", id="extended-near-whole-ticks"),
+        pytest.param(np.longdouble, 0.125, "ps", id="extended-picoseconds"),
+    ],
+)
+def test_qpy_preserves_box_scalar_type_and_precision(dtype, magnitude, unit):
+    duration = dtype(magnitude)
+    if dtype is np.longdouble:
+        duration = np.nextafter(duration, dtype(np.inf))
+    body = QuantumCircuit(1, name="body")
+    body.x(0)
+    source = QuantumCircuit(1, name="timed_box")
+    source.append(BoxOp(body, duration=duration, unit=unit, label="timed"), [0])
+
+    artifact = BytesIO()
+    dump_qpy(qpy, source, artifact)
+    (plain,) = qpy.load(BytesIO(artifact.getvalue()))
+    (restored,) = load_qpy(qpy, BytesIO(artifact.getvalue()))
+
+    operation = restored.data[0].operation
+    assert type(operation.duration) is dtype
+    assert (operation.duration, operation.unit, operation.label) == (
+        duration,
+        unit,
+        "timed",
+    )
+    assert operation.body.data == body.data
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    carrier = plain.data[0].operation
+    if unit == "dt":
+        assert (carrier.duration, carrier.unit) == (
+            expr.mul(Duration.dt(1), float(duration)),
+            "expr",
+        )
+    else:
+        assert (carrier.duration, carrier.unit) == (float(duration), unit)
+
+
 @pytest.mark.parametrize("constructor", [IfElseOp, WhileLoopOp])
 @pytest.mark.parametrize("register_width", [4, 72])
 @pytest.mark.parametrize("previous_carrier", [False, True])

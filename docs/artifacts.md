@@ -21,13 +21,13 @@ Each index record contains:
 
 When a QPY circuit is scheduled, its version 2 index record stores `schedule` with the instruction start times, circuit duration, time unit, and `qpy_sha256`. `CircuitDataset.load_circuits()` verifies the exact artifact bytes it deserializes against any recorded digest. Workload saves verify the copied bytes before publication and retain the digest in the copied index. Older indexes without either digest still load.
 
-Schedule validation checks delays and boxes with known durations for overlaps and overruns. With zero or default classical-write latency, measurements into the same classical bit must start in circuit order. Validation uses Qiskit's device-tick rounding for delay expressions and can leave stretch-dependent durations unresolved. Changing a box duration, control-flow condition, or switch selector invalidates the previous schedule.
+Schedule validation checks delays and boxes with known durations for overlaps and overruns. With zero or default classical-write latency, measurements into the same classical bit must start in circuit order. Validation uses Qiskit's device-tick rounding for delay expressions and can leave stretch-dependent durations unresolved. A captured schedule is invalidated by edits to box durations, loop indices, branch conditions, switch selectors or case labels, and classical store operands. Editing gate parameters also invalidates a schedule when the selected duration table has parameter-specific calibrations for that operation and wire.
 
 The dataset loader supports index versions 1 and 2. An index without a version is read as version 1.
 
 JSON objects in saved artifacts must have unique keys. Dataset SHA-256 digests accept uppercase and lowercase hexadecimal digits.
 
-QASM programs with custom `include` references need those files on Qiskit's include path when reloading. Dataset loading, workload adjustment, matrix evaluation, and CLI compilation use the original working directory for the caller-directory part of that search. Each digest covers the artifact it identifies.
+QASM programs with custom `include` references need those files on Qiskit's include path when reloading. Dependency tracking covers both single-quoted and double-quoted paths. Dataset loading, workload adjustment and export, matrix evaluation, and CLI compilation use the original working directory for the caller-directory part of that search. CLI compilation, matrix export, and workload export protect the evaluated dataset's includes if its directory link moves. Publication also guards dangling dataset and QASM include links whose targets would be created by the export. Each digest covers the artifact it identifies.
 
 Create datasets programmatically with `qbalance.save_dataset(...)` and load them with `qbalance.load_dataset(...)` or `qbalance.load_data("tiny")`.
 Dataset saving captures the sequence of circuits and copies the supplied record metadata before serializing the first circuit. `CircuitDataset.load_circuits()` uses the records and root taken at the start of the read.
@@ -70,7 +70,7 @@ QBalance records the types, ownership, and positions of ancilla wires and regist
 
 Transpilation layouts also retain their register memberships and output-wire order on circuits without ancillas. When native QPY cannot represent a layout, as with sparse physical positions, QBalance stores it separately and restores it on load.
 
-These restorations also apply inside annotated base instructions and user-defined controlled gates. Open-controlled gates retain their control state. Delays used directly as an annotation base may appear as temporary instructions to plain QPY readers. The QBalance loader restores them as delays. A control-flow operation used directly as the base of a wrapper raises an error when saving with Rust QPY. Control flow inside a wrapped instruction's definition is supported.
+These restorations also apply inside annotated base instructions and user-defined controlled gates. Open-controlled gates retain their control state. Delays used directly as an annotation base may appear as temporary instructions to plain QPY readers. The QBalance loader restores them as delays. When Qiskit retains a physical delay’s integer magnitude beyond QPY’s signed 64-bit range, the export records the exact magnitude in metadata. A control-flow operation used directly as the base of a wrapper raises an error when saving with Rust QPY. Control flow inside a wrapped instruction's definition is supported.
 
 QBalance preserves the names, metadata, and parameter bindings of circuits used as instruction arguments. It also preserves authored names of control-flow bodies and custom definitions that the Rust reader otherwise replaces. Native QPY exports wrap direct circuit arguments in temporary tuples when the Rust reader would interpret the argument list as control-flow blocks. QBalance unwraps those tuples on load. It also recovers direct arguments from supported stock QPY files that trigger the same reader failure. Metadata or names omitted by the original writer cannot be recovered.
 
@@ -80,7 +80,13 @@ QBalance preserves exact integer and Boolean arguments of ordinary custom gates 
 
 List arguments on ordinary custom gates and instructions appear as tuples to plain Qiskit readers. QBalance loaders restore the original list and tuple nesting, including nested circuits and scalar arguments.
 
+For ordinary custom `Gate` parameters, QBalance stores out-of-range integers and extended-precision real values in metadata so stock readers can keep using a numeric binary64 parameter. QBalance restores the exact authored parameter, including signed zero and infinity.
+
 When writing Rust QPY, QBalance wraps direct one-element NumPy numeric array arguments and integer alias carriers in tuples. Direct `int64` and `uint64` arguments that would round in binary64 also use this carrier. The tuples preserve the array shape, dtype, and value for plain Qiskit. Direct Python integers within the signed 64-bit range that would round in binary64 appear in single-element tuples in generic instructions. QBalance loaders unwrap these carriers on replay. The text representation for `longdouble` and `clongdouble` preserves finite components, signed zeros, and signed infinities.
+
+Extended NumPy NaNs retain their sign, payload, and quiet or signaling form on binary64, x87, and binary128 formats. Replay requires the destination format to fit the payload.
+
+Circuit fingerprints ignore unused x87 storage padding in extended-precision real and complex NumPy array arguments.
 
 QBalance stores the register widths of arithmetic adders and multipliers and the piecewise parameters of linear amplitude function gates. It also preserves Boolean gate flags, exact XOR masks, comparator thresholds and directions, weighted sums, and quadratic form coefficients. A `LinearFunction` constructed from a circuit retains both its captured matrix and its original circuit. QBalance restores the base gate, control state, target count, and label of multi-controlled multi-target gates. Rotation vector gates retain their Euler decomposition basis, and Mølmer–Sørensen gates retain scalar and matrix interaction angles. When reading stock QPY v17 on Qiskit 2.4, QBalance also restores Pauli product measurements and bindable Pauli product rotations.
 
@@ -122,7 +128,7 @@ The Python QPY writer represents negative tick literals as subtraction in delay 
 
 When exporting with the Rust QPY writer, QBalance saves large integer box durations as native duration expressions up to the signed 64-bit tick limit. The QBalance loader restores the original integer tick value and `dt` unit.
 
-QBalance exports positive fractional box durations in device ticks as native duration expressions. Plain Qiskit readers retain the timing as an expression. QBalance restores the `dt` unit and the original floating-point value, including the dtype for NumPy `float16`, `float32`, and `float64` scalars. Stock QPY v17 and v18 writers stored bare fractional tick durations as integers. Recovering the fractions from those files requires the source circuits.
+QBalance exports positive fractional box durations in device ticks as native duration expressions. Plain Qiskit readers retain the timing as an expression. QBalance restores the original floating-point value and unit. For NumPy durations with a finite binary64 carrier, it also restores the scalar type and precision, including extended-precision values and physical time units. Stock QPY v17 and v18 readers can truncate bare fractional tick durations to integers. Recovering the fractions from those files requires the source circuits.
 
 ## Balanced workload output
 

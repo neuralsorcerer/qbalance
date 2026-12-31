@@ -1970,6 +1970,38 @@ def _install_fake_mthree(monkeypatch, calls):
     monkeypatch.setitem(sys.modules, "mthree.classes", classes)
 
 
+@pytest.mark.parametrize("ensemble", [False, True], ids=["single", "ensemble"])
+@pytest.mark.parametrize(
+    ("qubits", "calibration_shots", "message"),
+    [
+        ([-1], 16, "measured qubit must be a non-negative integer"),
+        ([True], 16, "measured qubit must be a non-negative integer"),
+        ([0], True, "calibration_shots must be a positive integer"),
+        ([0], 0, "calibration_shots must be a positive integer"),
+    ],
+)
+def test_mthree_rejects_invalid_calibration_inputs_before_initializing(
+    monkeypatch, ensemble, qubits, calibration_shots, message
+):
+    _install_fake_mthree(monkeypatch, [])
+
+    def forbid_calibration(*_):
+        pytest.fail("Invalid calibration inputs must be rejected before M3 initializes")
+
+    monkeypatch.setattr(sys.modules["mthree"], "M3Mitigation", forbid_calibration)
+    counts = {"1": 8}
+
+    with pytest.raises(ValueError, match=message):
+        if ensemble:
+            mthree_mod.mitigate_twirled_counts(
+                object(), [counts], [{}], qubits, calibration_shots=calibration_shots
+            )
+        else:
+            mthree_mod.apply_mthree_mitigation(
+                object(), counts, qubits, calibration_shots=calibration_shots
+            )
+
+
 def test_mitigate_twirled_counts_corrects_each_instance_before_untwirling(
     monkeypatch,
 ):

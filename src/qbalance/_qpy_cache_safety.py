@@ -11,6 +11,8 @@ from __future__ import annotations
 from functools import cache
 from typing import Any
 
+import numpy as np
+
 from qbalance._qpy import _has_unsafe_complex_replay, _uses_rust_qpy
 from qbalance._qpy_library_instructions import (
     library_instruction_types,
@@ -125,6 +127,17 @@ def cache_safe_circuit(circuit: Any, *, for_storage: bool = False) -> bool:
         _has_unsafe_complex_replay if rust_writer else unsafe_python_expression
     )
 
+    def visit_argument(value: Any, rewritten: bool, repairs_annotations: bool) -> bool:
+        if isinstance(value, QuantumCircuit):
+            return visit_circuit(value, rewritten, repairs_annotations)
+        if isinstance(value, np.ndarray):
+            return type(value) is np.ndarray
+        if isinstance(value, (tuple, list)):
+            return type(value) in (tuple, list) and all(
+                visit_argument(item, rewritten, repairs_annotations) for item in value
+            )
+        return not unsafe_expression(value)
+
     def visit_circuit(value: Any, rewritten: bool, repairs_annotations: bool) -> bool:
         identity = id(value)
         if type(value) is not QuantumCircuit or identity in visiting:
@@ -178,8 +191,8 @@ def cache_safe_circuit(circuit: Any, *, for_storage: bool = False) -> bool:
                 and callable(operation.f_x)
             ):
                 return False
-            if any(
-                unsafe_expression(parameter)
+            if not isinstance(operation, ControlFlowOp) and not all(
+                visit_argument(parameter, rewritten, repairs_annotations)
                 for parameter in getattr(operation, "params", ())
             ):
                 return False

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
 from itertools import count, groupby, product, repeat
-from math import isfinite, prod
+from math import prod
 from numbers import Integral, Real
 from types import SimpleNamespace
 from typing import (
@@ -40,6 +40,8 @@ from qbalance.utils import (
     _circuit_schedule,
     _contains_measurement,
     _is_inactive_control_flow,
+    _readout_blocks,
+    _replace_control_flow_blocks,
     bit_index,
     finite_float_or_none,
     instruction_parts,
@@ -360,7 +362,7 @@ def _cutting_name_pass() -> Any:
 def _cut_quantum_instruction(operation: Any, clbits: tuple[Any, ...]) -> Any | None:
     """Project an instruction into the quantum part of the cut problem."""
     from qiskit import QuantumCircuit
-    from qiskit.circuit import ForLoopOp, Store
+    from qiskit.circuit import BreakLoopOp, ContinueLoopOp, ForLoopOp, Store
 
     if (
         operation.name in SCHEDULING_DIRECTIVES
@@ -379,7 +381,14 @@ def _cut_quantum_instruction(operation: Any, clbits: tuple[Any, ...]) -> Any | N
             quantum.add_bits(body.qubits)
             quantum.add_register(*body.qregs)
             for entry in body.data:
-                child = _cut_quantum_instruction(entry.operation, entry.clbits)
+                child = entry.operation
+                if isinstance(child, (BreakLoopOp, ContinueLoopOp)) and entry.clbits:
+                    # A jump carries the loop's resource list without
+                    # reading it. Drop the discarded classical operands.
+                    child = child.to_mutable()
+                    child.num_clbits = 0
+                else:
+                    child = _cut_quantum_instruction(child, entry.clbits)
                 if child is not None:
                     quantum.append(child, entry.qubits, copy=False)
             return operation.replace_blocks([quantum])
@@ -388,6 +397,13 @@ def _cut_quantum_instruction(operation: Any, clbits: tuple[Any, ...]) -> Any | N
             f"Circuit cutting does not support {operation.name!r}, which uses classical data."
         )
     return operation
+
+
+def _has_readout_or_store(circuit: Any) -> bool:
+    """Check whether an authored instruction body handles classical readout."""
+    from qiskit.circuit import Measure, Store
+
+    return any(isinstance(entry.operation, (Measure, Store)) for entry in circuit.data)
 
 
 def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
@@ -403,12 +419,7 @@ def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
     from qiskit.transpiler import PassManager
     from qiskit.transpiler.passes import Unroll3qOrMore
 
-    def has_readout_or_store(block: Any) -> bool:
-        return any(
-            isinstance(entry.operation, (Measure, Store)) for entry in block.data
-        )
-
-    circuit, _ = _expose_defined_operations(circuit, has_readout_or_store)
+    circuit, _ = _expose_defined_operations(circuit, _has_readout_or_store)
     active = []
     changed = False
     for entry in circuit.data:
@@ -692,8 +703,10 @@ def _prepare_cut_markers(circuit: Any) -> Any:
             resolved = tuple(resolve_operations(ops) for ops in term)
             changed |= any(after is not before for before, after in zip(term, resolved))
             resolved_maps.append(resolved)
-        if changed:
-            basis = QPDBasis(resolved_maps, basis.coeffs)
+        if changed or isinstance(basis.coeffs, np.ndarray):
+            # The add-on compares coefficient sequences when matching each cut's
+            # two halves. NumPy array equality does not produce a scalar result.
+            basis = QPDBasis(resolved_maps, list(basis.coeffs))
         # partition_problem assigns the cut ID to both halves through the
         # definition. Rebuild it so no already-expanded label survives.
         compact = TwoQubitQPDGate(basis, label=gate.label)
@@ -782,10 +795,11 @@ def _prepare_explicit_cuts(circuit: Any) -> tuple[Any, bool]:
 
 
 def _expose_defined_operations(
-    circuit: Any, contains: Callable[[Any], bool]
+    circuit: Any, contains: Callable[[Any], bool], *, within_blocks: bool = False
 ) -> tuple[Any, bool]:
     """Expand stored definitions that contain a matching operation."""
     from qiskit import QuantumCircuit
+    from qiskit.circuit import ControlFlowOp
 
     if not isinstance(circuit, QuantumCircuit):
         return circuit, contains(circuit)
@@ -798,29 +812,50 @@ def _expose_defined_operations(
             return previous
         matches = contains(block)
         examined[id(block)] = (block, matches)
-        replacements = {}
+        definitions = {}
+        controls = {}
         for index, entry in enumerate(block.data):
+            operation = entry.operation
+            if within_blocks and isinstance(operation, ControlFlowOp):
+                reachable, _ = _readout_blocks(operation, resolve_constants=True)
+                blocks = operation.blocks
+                children = []
+                for child in blocks:
+                    expanded, has_match = (
+                        expand(child)
+                        if any(child is live for live in reachable)
+                        else (child, False)
+                    )
+                    matches |= has_match
+                    children.append(expanded)
+                if any(
+                    new is not old for new, old in zip(children, blocks, strict=True)
+                ):
+                    controls[index] = _replace_control_flow_blocks(operation, children)
+                continue
             # Inspect authored definitions without synthesizing lazy gates.
-            definition = getattr(entry.operation, "_definition", None)
+            definition = getattr(operation, "_definition", None)
             if definition is not None:
                 expanded, has_match = expand(definition)
                 if has_match:
-                    replacements[index] = expanded
+                    definitions[index] = expanded
 
-        if not replacements:
-            return block, matches
-        exposed = block.copy_empty_like()
-        for index, entry in enumerate(block.data):
-            if index in replacements:
-                exposed.compose(
-                    replacements[index],
-                    qubits=entry.qubits,
-                    clbits=entry.clbits,
-                    inplace=True,
-                )
-            else:
-                exposed.append(entry, copy=False)
-        result = (exposed, True)
+        result = (block, matches)
+        if definitions or controls:
+            exposed = block.copy_empty_like()
+            for index, entry in enumerate(block.data):
+                if index in definitions:
+                    exposed.compose(
+                        definitions[index],
+                        qubits=entry.qubits,
+                        clbits=entry.clbits,
+                        inplace=True,
+                    )
+                else:
+                    if index in controls:
+                        entry = entry.replace(operation=controls[index])
+                    exposed.append(entry, copy=False)
+            result = (exposed, True)
         examined[id(block)] = result
         return result
 
@@ -973,13 +1008,23 @@ def _restore_original_wires(
 
 
 def _sampling_overhead(bases: Iterable[Any]) -> float:
-    gamma = prod((float(basis.kappa) for basis in bases), start=1.0)
-    overhead = gamma * gamma
-    if not isfinite(overhead):
+    """Round the combined sampling overhead once from the signed coefficients."""
+    try:
+        gamma = prod(
+            (
+                sum(
+                    (abs(_coefficient_fraction(coeff)) for coeff in basis.coeffs),
+                    Fraction(),
+                )
+                for basis in bases
+            ),
+            start=Fraction(1),
+        )
+        return float(gamma * gamma)
+    except (OverflowError, ValueError) as exc:
         raise ValueError(
             "Cut sampling overhead exceeds the finite floating-point range."
-        )
-    return overhead
+        ) from exc
 
 
 def _plan_cuts(
@@ -1360,6 +1405,14 @@ def _cut_sampler_input(circuit: Any, shots: int) -> Any:
     return SamplerPub(circuit, shots=shots, validate=False)
 
 
+def _cut_readout_circuit(circuit: Any) -> Any:
+    """Expose authored readouts for validation without changing the submitted circuit."""
+    exposed, _ = _expose_defined_operations(
+        circuit, _has_readout_or_store, within_blocks=True
+    )
+    return exposed
+
+
 def _reconstruction_readouts(circuit: Any) -> dict[str, tuple[tuple[bool, bool], ...]]:
     """Identify reconstruction measurements and classical QPD flags."""
     from qbalance._readout_provenance import _MEASURED, _ONE, _ZERO, _output_bit_state
@@ -1407,7 +1460,9 @@ def _validate_compiled_subexperiments(
         for index, (original, output) in enumerate(
             zip(originals, outputs, strict=True)
         ):
-            if _reconstruction_readouts(original) != _reconstruction_readouts(output):
+            if _reconstruction_readouts(
+                _cut_readout_circuit(original)
+            ) != _reconstruction_readouts(_cut_readout_circuit(output)):
                 raise ValueError(
                     f"Compiled cut subexperiment {index} in partition {label!r} "
                     "changed a reconstruction readout register or measurement slot."
@@ -1467,12 +1522,13 @@ def _sampler_readout(result: Any, circuits: Sequence[Any], shots: int) -> Any:
                 "Backend returned invalid joint counts for circuit cutting."
             )
         if not raw_counts:
-            if _contains_measurement(circuit.data):
+            readout = _cut_readout_circuit(circuit)
+            if _contains_measurement(readout.data):
                 raise ValueError(
                     "Backend returned neither shot memory nor counts for a measured "
                     "cut subexperiment."
                 )
-            qpd = _reconstruction_readouts(circuit).get("qpd_measurements", ())
+            qpd = _reconstruction_readouts(readout).get("qpd_measurements", ())
             if any(classical_one for _, classical_one in qpd):
                 raise ValueError(
                     "Backend returned neither shot memory nor counts for a cut "

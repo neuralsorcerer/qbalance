@@ -2762,6 +2762,57 @@ def test_zne_rebases_an_inverse_with_an_alias_only_target(gate_name):
     assert Operator(folded).data == pytest.approx(Operator(circuit).data, abs=1e-14)
 
 
+@pytest.mark.parametrize("gate_name", ["cz", "rz"])
+@pytest.mark.parametrize("in_loop", [False, True])
+def test_zne_reuses_a_calibrated_alias_when_it_supports_the_inverse(gate_name, in_loop):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import ForLoopOp, Measure, Parameter
+    from qiskit.circuit.library import CZGate, RZGate
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, pauli_error
+
+    from qbalance.execution.runner import run_counts
+    from qbalance.mitigation import fold_global_for_backend
+    from qbalance.transpile._target_operations import make_target_alias_gate
+
+    registration = CZGate() if gate_name == "cz" else RZGate(Parameter("angle"))
+    pulse = CZGate() if gate_name == "cz" else RZGate(0.23)
+    qubits = tuple(range(pulse.num_qubits, 0, -1))
+    alias = "calibrated_pulse"
+    target = Target(num_qubits=pulse.num_qubits + 1)
+    target.add_instruction(registration, {qubits: None})
+    target.add_instruction(registration, {qubits: None}, name=alias)
+    target.add_instruction(Measure(), {(qubit,): None for qubit in qubits})
+    if in_loop:
+        target.add_instruction(ForLoopOp, name="for_loop")
+    noise = NoiseModel(basis_gates=[gate_name])
+    noise.add_quantum_error(
+        pauli_error([("X" + "I" * (pulse.num_qubits - 1), 1.0)]), alias, qubits
+    )
+    backend = aer.AerSimulator(target=target, noise_model=noise, max_parallel_threads=1)
+    circuit = QuantumCircuit(target.num_qubits, pulse.num_qubits)
+    named = make_target_alias_gate(alias, pulse)
+    if in_loop:
+        with circuit.for_loop(range(3)):
+            circuit.append(named, qubits)
+    else:
+        circuit.append(named, qubits)
+    circuit.measure(qubits, range(pulse.num_qubits))
+
+    folded = fold_global_for_backend(circuit, backend, 3)
+
+    expected = {"1" + "0" * (pulse.num_qubits - 1): 8}
+    assert run_counts(backend, circuit, shots=8, seed_simulator=2) == expected
+    assert run_counts(backend, folded, shots=8, seed_simulator=2) == expected
+    operations = [entry.operation for entry in folded.data[:3]]
+    if in_loop:
+        operations = [entry.blocks[0].data[0].operation for entry in operations]
+    assert [entry.name for entry in operations] == [alias] * 3
+    if gate_name == "rz":
+        assert [entry.params[0] for entry in operations] == [0.23, -0.23, 0.23]
+
+
 def test_zne_preserves_the_noise_label_of_a_fixed_rx_alias_inverse():
     from math import pi
 

@@ -1196,8 +1196,9 @@ def test_dataset_output_guards_preserve_nested_qasm_include_from_another_split(
 
 
 @pytest.mark.parametrize("alias", [False, True])
+@pytest.mark.parametrize("quote", ['"', "'"], ids=["double-quoted", "single-quoted"])
 def test_run_matrix_rejects_output_that_would_shadow_a_qasm_include(
-    tmp_path, monkeypatch, alias
+    tmp_path, monkeypatch, alias, quote
 ):
     from qbalance.benchmarking import run_matrix
     from qbalance.strategies import StrategySpec
@@ -1218,7 +1219,9 @@ def test_run_matrix_rejects_output_that_would_shadow_a_qasm_include(
         "qreg q[1]; custom q[0];",
         encoding="ascii",
     )
-    (root / "gates.inc").write_text('include "definitions.json";', encoding="ascii")
+    (root / "gates.inc").write_text(
+        f"include {quote}definitions.json{quote};", encoding="ascii"
+    )
     definitions = "gate custom a { x a; }"
     (root / "definitions.json").write_text(definitions, encoding="ascii")
     (root / DATASET_INDEX).write_text(
@@ -1247,6 +1250,134 @@ def test_run_matrix_rejects_output_that_would_shadow_a_qasm_include(
     assert result["circuit"] == "sample"
     assert (root / "definitions.json").read_text(encoding="ascii") == definitions
     assert load_dataset(root).load_circuits() == original
+
+
+def test_run_matrix_protects_qasm_includes_after_directory_links_move(
+    tmp_path, monkeypatch
+):
+    from qbalance.benchmarking import matrix
+    from qbalance.strategies import StrategySpec
+
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "source"
+    unrelated = tmp_path / "output"
+    replacement = tmp_path / "replacement"
+    for directory in (root, unrelated, replacement):
+        directory.mkdir()
+    program = 'OPENQASM 2.0; include "qelib1.inc"; qreg q[1]; x q[0];'
+    (root / "sample.qasm").write_text(
+        'OPENQASM 2.0; include "qelib1.inc"; include "definitions.json"; '
+        "qreg q[1]; custom q[0];",
+        encoding="ascii",
+    )
+    (replacement / "sample.qasm").write_text(program, encoding="ascii")
+    (root / "definitions.json").write_text("gate custom a { x a; }", encoding="ascii")
+    index = {
+        "records": [{"name": "sample", "artifact": "sample.qasm", "format": "qasm"}]
+    }
+    for directory in (root, replacement):
+        (directory / DATASET_INDEX).write_text(json.dumps(index), encoding="ascii")
+    source = tmp_path / "linked-source"
+    output = tmp_path / "linked-output"
+    try:
+        source.symlink_to(root, target_is_directory=True)
+        output.symlink_to(unrelated, target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip("directory symlinks are not available")
+    original = load_dataset(source).load_circuits()
+    resolve_backend = matrix.resolve_backend
+
+    def resolve_after_alias_changes(spec):
+        source.unlink()
+        source.symlink_to(replacement, target_is_directory=True)
+        output.unlink()
+        output.symlink_to(tmp_path, target_is_directory=True)
+        return resolve_backend(spec)
+
+    monkeypatch.setattr(matrix, "resolve_backend", resolve_after_alias_changes)
+    with pytest.raises(ValueError, match="shadow a QASM include"):
+        matrix.run_matrix(
+            source, ["fake:generic:2"], [StrategySpec()], output / "definitions.json"
+        )
+
+    assert not (tmp_path / "definitions.json").exists()
+    assert load_dataset(root).load_circuits() == original
+
+
+@pytest.mark.parametrize(
+    "output_kind",
+    ["matrix", "workload-directory", "workload-archive"],
+)
+def test_publication_does_not_resolve_an_include_that_became_missing(
+    tmp_path, monkeypatch, output_kind
+):
+    from qbalance.benchmarking import matrix
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow import BalancedWorkload
+
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / "trial.qasm").write_text(
+        'OPENQASM 2.0; include "qelib1.inc"; include "outer.inc"; '
+        "qreg q[1]; custom q[0];",
+        encoding="ascii",
+    )
+    (root / "outer.inc").write_text('include "definitions.inc";', encoding="ascii")
+    definition = root / "definitions.inc"
+    contents = b"gate custom q { x q; }"
+    definition.write_bytes(contents)
+    (root / DATASET_INDEX).write_text(
+        '{"records":[{"name":"trial","artifact":"trial.qasm","format":"qasm"}]}',
+        encoding="ascii",
+    )
+    dataset = load_dataset(root)
+    assert dataset.load_circuits()[0].count_ops() == {"custom": 1}
+
+    output = tmp_path / f"{output_kind}.out"
+    prior = tmp_path / "moved.inc"
+    target = output / "results.json" if output_kind == "workload-directory" else output
+
+    def move_definition():
+        definition.rename(prior)
+        try:
+            definition.symlink_to(target)
+        except (NotImplementedError, OSError):
+            pytest.skip("file symlinks are unavailable")
+
+    if output_kind == "matrix":
+        resolve_backend = matrix.resolve_backend
+
+        def resolve_then_move(spec):
+            move_definition()
+            return resolve_backend(spec)
+
+        monkeypatch.setattr(matrix, "resolve_backend", resolve_then_move)
+        with pytest.raises(ValueError, match="shadow a QASM include"):
+            matrix.run_matrix(root, ["fake:generic:2"], [StrategySpec()], output)
+    else:
+        workload = BalancedWorkload(
+            dataset, "fake:generic:2", {"trial": Strategy(StrategySpec(), {})}
+        )
+        original_write = workload._write_to
+
+        def write_then_move(path):
+            published = original_write(path)
+            move_definition()
+            return published
+
+        monkeypatch.setattr(workload, "_write_to", write_then_move)
+        publish = (
+            workload.save
+            if output_kind == "workload-directory"
+            else workload.to_download
+        )
+        with pytest.raises(ValueError, match="shadow a QASM include"):
+            publish(output)
+
+    assert not output.exists()
+    assert definition.is_symlink() and not definition.exists()
+    assert prior.read_bytes() == contents
 
 
 @pytest.mark.parametrize(
@@ -1334,6 +1465,103 @@ def test_workload_exports_preserve_qasm_include_precedence(
         if removes_link:
             assert not (destination / "alias").is_symlink()
 
+    assert dataset.load_circuits() == original
+
+
+def test_workload_save_protects_original_qasm_includes_if_source_link_moves(
+    tmp_path, monkeypatch
+):
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow import BalancedWorkload
+
+    source = tmp_path / "source"
+    replacement = tmp_path / "replacement"
+    for root, program in (
+        (source, 'include "balanced/results.json"; qreg q[1]; custom q[0];'),
+        (replacement, "qreg q[1]; x q[0];"),
+    ):
+        root.mkdir()
+        (root / DATASET_INDEX).write_text(
+            '{"records":[{"name":"sample","artifact":"sample.qasm","format":"qasm"}]}',
+            encoding="ascii",
+        )
+        (root / "sample.qasm").write_text(
+            f'OPENQASM 2.0; include "qelib1.inc"; {program}', encoding="ascii"
+        )
+    include = source / "balanced/results.json"
+    include.parent.mkdir()
+    include.write_text("gate custom a { x a; }", encoding="ascii")
+    alias = tmp_path / "source-alias"
+    try:
+        alias.symlink_to(source, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks are unavailable")
+
+    monkeypatch.chdir(tmp_path)
+    dataset = load_dataset(alias)
+    original = dataset.load_circuits()
+    balanced = BalancedWorkload(
+        dataset, "fake:generic:2", {"sample": Strategy(StrategySpec(), {})}
+    )
+    write_to = balanced._write_to
+
+    def write_to_then_redirect(path):
+        published = write_to(path)
+        alias.unlink()
+        alias.symlink_to(replacement, target_is_directory=True)
+        return published
+
+    monkeypatch.setattr(balanced, "_write_to", write_to_then_redirect)
+    destination = tmp_path / "balanced"
+    with pytest.raises(ValueError, match="shadow a QASM include"):
+        balanced.save(destination)
+
+    assert not destination.exists()
+    assert load_dataset(source).load_circuits() == original
+
+
+def test_workload_publication_protects_original_qasm_include_cwd(tmp_path, monkeypatch):
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow import BalancedWorkload
+
+    source = tmp_path / "source"
+    caller = tmp_path / "caller"
+    other_cwd = tmp_path / "other-cwd"
+    for directory in (source, caller, other_cwd):
+        directory.mkdir()
+    include = source / "balanced/results.json"
+    include.parent.mkdir()
+    include.write_text("gate custom a { x a; }", encoding="ascii")
+    (source / "sample.qasm").write_text(
+        'OPENQASM 2.0; include "qelib1.inc"; include "balanced/results.json"; '
+        "qreg q[1]; custom q[0];",
+        encoding="ascii",
+    )
+    (source / DATASET_INDEX).write_text(
+        '{"records":[{"name":"sample","artifact":"sample.qasm","format":"qasm"}]}',
+        encoding="ascii",
+    )
+
+    monkeypatch.chdir(caller)
+    dataset = load_dataset(source)
+    original = dataset.load_circuits()
+    balanced = BalancedWorkload(
+        dataset, "fake:generic:2", {"sample": Strategy(StrategySpec(), {})}
+    )
+    write_to = balanced._write_to
+
+    def write_to_then_chdir(path):
+        published = write_to(path)
+        monkeypatch.chdir(other_cwd)
+        return published
+
+    monkeypatch.setattr(balanced, "_write_to", write_to_then_chdir)
+    destination = caller / "balanced"
+    with pytest.raises(ValueError, match="shadow a QASM include"):
+        balanced.save(destination)
+
+    assert not destination.exists()
+    monkeypatch.chdir(caller)
     assert dataset.load_circuits() == original
 
 

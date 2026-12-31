@@ -144,6 +144,79 @@ def test_renamed_scheduling_directives_preserve_terminal_measurements(directive)
     assert is_terminal_measurement(list(map(instruction_parts, circuit.data)), 0)
 
 
+@pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
+@pytest.mark.parametrize("guarded", [False, True], ids=["direct", "constant-branch"])
+@pytest.mark.parametrize("live_use", [False, True], ids=["unreachable-use", "live-use"])
+def test_measurement_twirling_respects_reachable_loop_uses(jump, guarded, live_use):
+    from qbalance.transpile.suppression import apply_measurement_twirling
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    with circuit.for_loop(range(3)):
+        if live_use:
+            circuit.store(circuit.clbits[1], circuit.clbits[0])
+        circuit.x(1)
+        if guarded:
+            with circuit.if_test(expr.lift(True)):
+                getattr(circuit, jump)()
+        else:
+            getattr(circuit, jump)()
+        circuit.x(0)
+        circuit.store(circuit.clbits[0], False)
+    circuit.measure(1, 1)
+
+    parts = list(map(instruction_parts, circuit.data))
+    assert is_terminal_measurement(parts, 1) is not live_use
+    twirled, flips = apply_measurement_twirling(circuit, seed=0)
+    assert flips == ({1: 1} if live_use else {0: 1, 1: 1})
+    assert len(twirled.data) == len(circuit.data) + len(flips)
+
+
+def test_nested_measurements_can_share_a_terminal_readout_group():
+    circuit = QuantumCircuit(1, 1)
+    circuit.measure(0, 0)
+    with circuit.for_loop(range(1)):
+        circuit.measure(0, 0)
+
+    parts = list(map(instruction_parts, circuit.data))
+    assert not is_terminal_measurement(parts, 0)
+    assert is_terminal_measurement(parts, 0, within_readout_group=True)
+
+
+@pytest.mark.parametrize(
+    ("native", "seed", "flip"),
+    [
+        pytest.param(True, 0, True, id="renamed-flipped"),
+        pytest.param(True, 1, False, id="renamed-unflipped"),
+        pytest.param(False, 0, False, id="name-collision"),
+    ],
+)
+def test_measurement_twirling_recognizes_operation_type(native, seed, flip):
+    from qiskit.circuit import Instruction, Measure
+
+    from qbalance.transpile.suppression import apply_measurement_twirling
+
+    operation = Measure().to_mutable() if native else Instruction("measure", 1, 1, [])
+    if native:
+        operation.name = "backend_readout"
+    circuit = QuantumCircuit(1, 1)
+    circuit.append(operation, [0], [0], copy=False)
+    circuit._op_start_times = [0]
+    circuit._duration, circuit._unit = 20, "dt"
+    assert circuit.data[0].operation.name == operation.name
+
+    twirled, flips = apply_measurement_twirling(circuit, seed=seed)
+
+    assert flips == ({0: 1} if flip else {})
+    assert [entry.operation.name for entry in twirled.data] == (
+        ["x", operation.name] if flip else [operation.name]
+    )
+    assert twirled._op_start_times == (None if flip else [0])
+    assert twirled._duration == (None if flip else 20)
+    assert circuit.data[0].operation.name == operation.name
+
+
 @pytest.mark.parametrize(
     "name", ["for_loop", "break_loop", "continue_loop", "switch_case"]
 )

@@ -9,6 +9,7 @@ from __future__ import annotations
 import errno
 import json
 import sys
+from copy import copy
 from os.path import realpath
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, Iterable, List, Optional
@@ -319,23 +320,32 @@ def adjust_cmd(
     out = Path(out).absolute()
     replaces_existing = _check_output_dir(out, overwrite, source=dataset_dir)
     cache_root = _path_option_or_none(cache_root)
+    if cache_root is not None:
+        cache_root = cache_root.absolute()
     cache_paths: list[Path] = []
-    try:
-        compile_cache = cache_dir(cache_root).absolute()
-        cache_paths.extend((compile_cache, Path(realpath(compile_cache))))
-        cache_paths.extend(linked_path_targets(compile_cache, set()))
-    except (OSError, RuntimeError):
-        # The workload can compile when the platform cache is unavailable.
-        pass
-    output_path = Path(realpath(out))
-    if _cache_path_overlaps_output(
-        cache_paths, output_path, replaces_existing=replaces_existing
-    ):
-        raise typer.BadParameter(
-            "The compile cache would be inside --out or reached through a link "
-            "inside it. Choose a --cache-root outside the output directory.",
-            param_hint="--cache-root",
-        )
+
+    def check_cache(destination: Path) -> None:
+        # Keep both the original and current cache locations. A backend or
+        # another process can redirect either path during adjustment or staging.
+        try:
+            compile_cache = cache_dir(cache_root).absolute()
+            cache_paths.extend((compile_cache, Path(realpath(compile_cache))))
+            cache_paths.extend(linked_path_targets(compile_cache, set()))
+        except (OSError, RuntimeError):
+            # The workload can compile when the platform cache is unavailable.
+            pass
+        if _cache_path_overlaps_output(
+            cache_paths,
+            Path(realpath(destination)),
+            replaces_existing=destination.is_dir(),
+        ):
+            raise typer.BadParameter(
+                "The compile cache would be inside --out or reached through a link "
+                "inside it. Choose a --cache-root outside the output directory.",
+                param_hint="--cache-root",
+            )
+
+    check_cache(out)
     strategy_path = _path_option_or_none(strategies_json)
     objective_path = _path_option_or_none(objective_json)
     # Forward --warmup only when given, so adjust() keeps owning the default.
@@ -361,7 +371,7 @@ def adjust_cmd(
         max_evaluations=_int_option_or_none(max_evaluations),
         **search_options,
     )
-    bw.save(out, overwrite=overwrite)
+    bw.save(out, overwrite=overwrite, _check_destination=check_cache)
     console.print("[green]Done[/green]")
     console.print(bw.summary(), markup=False)
 
@@ -565,6 +575,7 @@ def compile_cmd(
         ds._qasm_include_cwd = Path.cwd()
     if replaces_existing:
         _check_dataset_overwrite(ds, out)
+    source_root = Path(realpath(ds.root))
     circuits = ds.load_circuits()
     b = resolve_backend(backend)
     meta: Dict[str, Any] = {
@@ -580,9 +591,15 @@ def compile_cmd(
 
     def check_publication(destination: Path) -> None:
         artifacts = [Path(name) for name in meta["artifacts"].values()]
-        _check_dataset_overwrite(
-            ds, destination, published_files=[Path("meta.json"), *artifacts]
-        )
+        published_files = [Path("meta.json"), *artifacts]
+        _check_dataset_overwrite(ds, destination, published_files=published_files)
+        if source_root != ds.root:
+            # A backend can move the source alias after its circuits are loaded.
+            evaluated = copy(ds)
+            evaluated.root = source_root
+            _check_dataset_overwrite(
+                evaluated, destination, published_files=published_files
+            )
 
     # Written beside --out and swapped in at the end, so a circuit that fails
     # to compile leaves a previous output intact rather than deleted.

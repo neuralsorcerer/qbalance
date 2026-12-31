@@ -13,6 +13,7 @@ import numpy as np
 from qiskit import QuantumCircuit
 from qiskit.circuit import (
     AnnotatedOperation,
+    Barrier,
     ControlFlowOp,
     ControlledGate,
     EquivalenceLibrary,
@@ -395,6 +396,8 @@ class ExpandConflictingDefinitions(TransformationPass):
         )
 
     def _conflicts(self, operation: Any, *, annotated: bool) -> bool:
+        if isinstance(operation, Barrier):
+            return False
         name = operation.name
         registered = self._operations.get(name)
         if annotated and isinstance(operation, Gate):

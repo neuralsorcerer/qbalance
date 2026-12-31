@@ -6,7 +6,7 @@
 
 from typing import Any
 
-from qiskit.circuit import Barrier, ControlFlowOp, Gate, ParameterExpression, Store
+from qiskit.circuit import Barrier, ControlFlowOp, Gate, Store
 from qiskit.circuit.library import CXGate, RXGate, SwapGate, XGate
 from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.transpiler import AnalysisPass, TransformationPass
@@ -69,14 +69,18 @@ class SelectTimedNativeGates(TransformationPass):
         }
         self._durations = durations
 
-    def _has_duration(self, name: str, qubits: tuple[int, ...], unit: str) -> bool:
+    def _has_duration(
+        self, gate: Gate, name: str, qubits: tuple[int, ...], unit: str
+    ) -> bool:
+        from qbalance.transpile._dd_padding import _calibrated_duration
+
         try:
-            duration = self._durations.get(name, list(qubits), unit=unit)
+            duration = _calibrated_duration(
+                gate, list(qubits), self._durations, unit, lookup=name
+            )
         except TranspilerError:
             return False
-        return duration is not None and not (
-            isinstance(duration, ParameterExpression) and duration.parameters
-        )
+        return duration is not None
 
     def _source_gate(self, gate: Gate) -> Gate | None:
         if isinstance(gate, _TargetNamedGate):
@@ -97,7 +101,7 @@ class SelectTimedNativeGates(TransformationPass):
             and _gate_registration_supported(
                 self._target, original.name, original, qubits
             )
-            and self._has_duration(original.name, qubits, unit)
+            and self._has_duration(original, original.name, qubits, unit)
         ):
             return original
         for name in self._aliases.get(original.name, ()):
@@ -105,20 +109,27 @@ class SelectTimedNativeGates(TransformationPass):
                 name not in (gate.name, original.name)
                 and target_alias_name_is_safe(name, original)
                 and _gate_registration_supported(self._target, name, original, qubits)
-                and self._has_duration(name, qubits, unit)
+                and self._has_duration(original, name, qubits, unit)
             ):
                 return make_target_alias_gate(name, original)
         return gate
 
     def run(self, dag: Any) -> Any:
-        unit = "s" if self._durations.dt is None else "dt"
+        from qbalance.transpile._dd_padding import _duration_units
+
+        unit = (
+            "dt"
+            if self._durations.dt is not None
+            or _duration_units(self._durations) == {"dt"}
+            else "s"
+        )
         for node in dag.gate_nodes():
             gate = node.op
             original = self._source_gate(gate)
             if original is None:
                 continue
             qubits = tuple(dag.find_bit(bit).index for bit in node.qargs)
-            if not self._has_duration(gate.name, qubits, unit):
+            if not self._has_duration(gate, gate.name, qubits, unit):
                 replacement = self._timed_replacement(gate, original, qubits, unit)
                 if replacement is not gate:
                     dag.substitute_node(node, replacement, inplace=True)

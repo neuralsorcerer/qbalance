@@ -339,6 +339,11 @@ class _KeyLayout:
         return _with_separators("".join(chars), self.template)
 
 
+def _validated_measured_qubits(qubits: Sequence[int]) -> List[int]:
+    """Validate physical addresses without removing repeated measurements."""
+    return [validate_integral("measured qubit", q, non_negative=True) for q in qubits]
+
+
 def _project_readout_counts(
     counts: Mapping[str, int], clbits: Optional[Sequence[int]], measured_width: int
 ) -> tuple[_KeyLayout, Dict[str, int]]:
@@ -389,7 +394,7 @@ def apply_mthree_mitigation(
             callers; mthree derives the shot count from ``raw_counts`` and takes
             its calibration budget from ``calibration_shots``, so this value is
             not used here.
-        calibration_shots (default: 10000): Shot budget for mthree's calibration.
+        calibration_shots (default: 10000): Positive integer shot budget for calibration.
         clbits (default: None): Classical bit each entry of ``measured_qubits``
             writes (see :func:`qbalance.utils.measured_clbits`).  Needed when
             the counts carry classical bits no measurement writes; ``None``
@@ -407,7 +412,8 @@ def apply_mthree_mitigation(
             no observed shots, or observed keys are nonbinary or differ in
             width. Also raised when ``clbits`` names a bit outside the count
             keys, repeats a bit, or leaves out a bit whose value varies, or
-            when ``measured_qubits`` does not match the projected width.
+            when ``measured_qubits`` includes an invalid physical index or
+            does not match the projected width, or the calibration budget is invalid.
         Exception: Whatever mthree raises when it cannot calibrate the
             backend (``GenericBackendV2`` without qiskit-aer, for one).
     """
@@ -418,6 +424,10 @@ def apply_mthree_mitigation(
             "mthree is required (install qbalance[mitigation])"
         ) from e
 
+    calibration_shots = validate_integral(
+        "calibration_shots", calibration_shots, positive=True
+    )
+    measured_qubits = _validated_measured_qubits(measured_qubits)
     complete_counts = _validated_readout_counts(raw_counts)
     if not complete_counts:
         raise ValueError("raw_counts must contain at least one shot")
@@ -470,7 +480,7 @@ def mitigate_twirled_counts(
         flip_maps: Measurement-twirl flip map per instance.
         measured_qubits: Physical qubit feeding each classical bit, ordered by
             classical bit index (shared by all instances).
-        calibration_shots (default: 10000): Shot budget for M3's calibration.
+        calibration_shots (default: 10000): Positive integer shot budget for calibration.
         seed (default: None): Simulator seed of the calibration on a local
             simulator -- the one qbalance creates for ``GenericBackendV2``, or
             the backend itself (Aer, ``fake:ibm`` snapshots) -- which makes
@@ -488,7 +498,8 @@ def mitigate_twirled_counts(
         ValueError: If ``raw_counts`` and ``flip_maps`` differ in length, a count
             is not a non-negative integer, there are no shots, or observed
             keys are nonbinary or differ in width across sampled instances.
-            Also raised when a sampled instance has an incompatible readout map.
+            Also raised when a sampled instance has an incompatible readout map,
+            a physical qubit index is invalid, or the calibration budget is invalid.
     """
     try:
         import mthree
@@ -501,6 +512,10 @@ def mitigate_twirled_counts(
 
     if len(raw_counts) != len(flip_maps):
         raise ValueError("raw_counts and flip_maps must have the same length")
+    calibration_shots = validate_integral(
+        "calibration_shots", calibration_shots, positive=True
+    )
+    measured_qubits = _validated_measured_qubits(measured_qubits)
     # Validate every correction basis before calibration can submit a job.
     corrections = []
     total = 0

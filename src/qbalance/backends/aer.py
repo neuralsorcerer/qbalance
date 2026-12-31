@@ -53,6 +53,17 @@ def _ignore_unconfigured_generic_relaxation(backend: Any) -> Iterator[None]:
 
 def _aer_from_backend(backend: Any, simulator_cls: Any) -> Any:
     """Copy a backend into Aer with scoped compatibility warning filters."""
+    if type(backend) is simulator_cls:
+        # A simulator already has an effective noise model and may have no
+        # coupling map. Aer's device factory assumes a map and reconstructs
+        # noise from calibration properties instead of using runtime options.
+        return simulator_cls(
+            configuration=backend.configuration(),
+            properties=backend.properties(),
+            target=backend.target,
+            **backend.options,
+        )
+
     # Older Runtime snapshots warn when Aer reads max_circuits to make a
     # simulator configuration. Keep the original factory and calibration.
     with (

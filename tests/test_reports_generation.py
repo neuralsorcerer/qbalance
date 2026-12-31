@@ -284,6 +284,7 @@ def test_aggregate_preserves_large_integer_counts_until_float_conversion():
     "kind",
     [
         "fraction",
+        "decimal",
         pytest.param(
             "longdouble",
             marks=pytest.mark.skipif(
@@ -294,11 +295,25 @@ def test_aggregate_preserves_large_integer_counts_until_float_conversion():
     ],
 )
 def test_aggregate_includes_finite_metrics_outside_the_float_range(kind):
-    large = Fraction(10**400, 3) if kind == "fraction" else np.longdouble("1e400")
+    if kind == "fraction":
+        large = Fraction(10**400, 3)
+    elif kind == "decimal":
+        large = decimal.Decimal("1e400")
+    else:
+        large = np.longdouble("1e400")
     rows = [{"metrics": {"depth": value}} for value in (large, -large, 3)]
 
     assert report_common.aggregate(rows)["depth"] == 1.0
     assert report_common.aggregate(rows[:1])["depth"] == math.inf
+
+
+def test_aggregate_rounds_after_summing_tiny_decimal_metrics():
+    rows = [
+        {"metrics": {"estimated_error": decimal.Decimal("2e-324")}},
+        {"metrics": {"estimated_error": np.array(decimal.Decimal("4e-324"))}},
+        {"metrics": {"estimated_error": decimal.Decimal("sNaN")}},
+    ]
+    assert report_common.aggregate(rows)["estimated_error"] == math.ulp(0.0)
 
 
 @pytest.fixture(params=[report_md.render_markdown, report_html.render_html])
@@ -517,6 +532,40 @@ def test_report_preserves_a_loaded_matrix_moved_to_its_destination(
     assert matrix.read_bytes() == replacement
     if pair:
         assert (out / "report.md").read_bytes() == b"previous Markdown"
+
+
+@pytest.mark.parametrize("linked_input", [False, True], ids=["direct", "symlink"])
+def test_report_cannot_publish_to_the_moved_input_path(
+    tmp_path, monkeypatch, render_report, linked_input
+):
+    module = report_html if render_report is report_html.render_html else report_md
+    filename = "report.html" if module is report_html else "report.md"
+    destination = tmp_path / filename
+    original = b'{"results": []}'
+    destination.write_bytes(original)
+    matrix = destination
+    if linked_input:
+        matrix = tmp_path / "matrix.json"
+        try:
+            matrix.symlink_to(destination.name)
+        except OSError:
+            pytest.skip("creating symbolic links is unavailable")
+    relocated = tmp_path / "relocated.json"
+    load_matrix = module._load_matrix_snapshot
+
+    def load_and_move(path):
+        snapshot = load_matrix(path)
+        destination.replace(relocated)
+        return snapshot
+
+    monkeypatch.setattr(module, "_load_matrix_snapshot", load_and_move)
+
+    with pytest.raises(ValueError, match="overwrite the input matrix"):
+        render_report(matrix, tmp_path)
+
+    assert relocated.read_bytes() == original
+    assert not destination.exists()
+    assert matrix.is_symlink() == linked_input
 
 
 def test_report_pair_keeps_its_destination_when_staging_changes_directory(
@@ -820,6 +869,42 @@ def test_reports_keep_long_integer_text_counts(
 
     assert report.index("opt1") < report.index("opt3")
     assert "1e+4500" in report
+
+
+@pytest.mark.parametrize("pure_decimal", [False, True])
+def test_reports_preserve_long_json_integer_counts(
+    tmp_path, render_report, pure_decimal, monkeypatch
+):
+    if pure_decimal:
+        from _pydecimal import Decimal
+
+        monkeypatch.setattr(_decimal_values, "Decimal", Decimal)
+        monkeypatch.setattr(report_common, "Decimal", Decimal)
+    counts = ("1" + "0" * 4499 + "1", "1" + "0" * 4500)
+    matrix = tmp_path / "matrix.json"
+    out_dir = tmp_path / "report"
+
+    def render(*, quoted: bool) -> str:
+        rows = []
+        for level, count in zip((3, 1), counts, strict=True):
+            token = json.dumps(count) if quoted else count
+            rows.append(
+                f'{{"backend":"sim","strategy":{{"optimization_level":{level}}},'
+                f'"metrics":{{"depth":{token}}}}}'
+            )
+        matrix.write_text('{"results":[' + ",".join(rows) + "]}", encoding="utf-8")
+        return render_report(matrix, out_dir).read_text(encoding="utf-8")
+
+    previous_limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(4300)
+        numeric_report = render(quoted=False)
+        assert numeric_report == render(quoted=True)
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
+
+    assert numeric_report.index("opt1") < numeric_report.index("opt3")
+    assert "1e+4500" in numeric_report
 
 
 def test_reports_keep_tie_order_and_sort_missing_means_last(tmp_path, render_report):
@@ -1316,6 +1401,78 @@ def test_report_pair_rollback_restores_symlink(tmp_path, monkeypatch):
     assert markdown.readlink().name == original.name
     assert markdown.read_text(encoding="utf-8") == "old Markdown"
     assert not html.exists()
+
+
+@pytest.mark.parametrize(
+    ("exchange", "failure"),
+    [(False, "HTML"), (True, "HTML"), (False, "Markdown"), (False, None)],
+    ids=["rename-rollback", "exchange-rollback", "markdown-rollback", "success"],
+)
+def test_report_pair_replaces_hardlinked_markdown_without_creating_hardlinks(
+    tmp_path, monkeypatch, exchange, failure
+):
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text('{"results": []}', encoding="utf-8")
+    markdown = tmp_path / "report.md"
+    previous_markdown = b"old Markdown"
+    markdown.write_bytes(previous_markdown)
+    linked = tmp_path / "linked.md"
+    try:
+        linked.hardlink_to(markdown)
+    except OSError:
+        pytest.skip("creating hard links is unavailable")
+    html = tmp_path / "report.html"
+    previous_html = b"old HTML"
+    html.write_bytes(previous_html)
+    replace = report_common._replace_with_retry
+    if exchange:
+        probe = tmp_path / "probe"
+        other = tmp_path / "other"
+        probe.touch()
+        other.touch()
+        if not report_common._try_posix_rename_exchange(probe, other):
+            pytest.skip("atomic exchange is unavailable")
+        probe.unlink()
+        other.unlink()
+    else:
+        monkeypatch.setattr(
+            report_common, "_try_posix_rename_exchange", lambda *args: False
+        )
+
+    def reject_hardlink(*args, **kwargs):
+        raise OSError(errno.EOPNOTSUPP, "creating new hard links is unavailable")
+
+    def publish(source, destination):
+        if (
+            failure == "Markdown"
+            and destination == markdown
+            and source.parent != tmp_path
+        ):
+            assert not markdown.exists()
+            raise OSError(errno.EIO, "Markdown publication failed")
+        if failure == "HTML" and destination == html:
+            assert markdown.read_bytes() == b"new Markdown"
+            raise OSError(errno.EIO, "HTML publication failed")
+        replace(source, destination)
+
+    monkeypatch.setattr(report_common.os, "link", reject_hardlink)
+    monkeypatch.setattr(report_common, "_replace_with_retry", publish)
+
+    if failure is None:
+        report_common.write_report_pair(matrix, tmp_path, "new Markdown", "new HTML")
+        assert not markdown.samefile(linked)
+        assert markdown.read_bytes() == b"new Markdown"
+        assert html.read_bytes() == b"new HTML"
+    else:
+        with pytest.raises(OSError, match=f"{failure} publication failed"):
+            report_common.write_report_pair(
+                matrix, tmp_path, "new Markdown", "new HTML"
+            )
+        assert markdown.samefile(linked)
+        assert markdown.read_bytes() == previous_markdown
+        assert html.read_bytes() == previous_html
+    assert linked.read_bytes() == previous_markdown
+    assert set(tmp_path.iterdir()) == {matrix, markdown, linked, html}
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX report permissions")

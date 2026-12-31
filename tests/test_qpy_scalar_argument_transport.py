@@ -4,6 +4,8 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
+import sys
+
 import numpy as np
 import pytest
 from qiskit import QuantumCircuit, qpy
@@ -386,6 +388,164 @@ def test_dataset_preserves_extended_numpy_infinities(
     assert Operator(restored).equiv(Operator(XGate()))
 
 
+@pytest.mark.parametrize(
+    "placement", ["gate", "real", "nested-real", "complex", "nested-complex"]
+)
+def test_dataset_preserves_signed_extended_numpy_nans(tmp_path, placement):
+    complex_value = placement.endswith("complex")
+    scalar = np.clongdouble if complex_value else np.longdouble
+    native = np.complex128 if complex_value else np.float64
+    if scalar is native:
+        pytest.skip("NumPy uses the standard scalar type for this precision")
+
+    def program(real):
+        if complex_value:
+            parts = np.empty((), dtype=scalar)
+            parts.real[...] = real
+            parts.imag[...] = np.nextafter(np.longdouble(1), np.longdouble(2))
+            value = scalar(parts[()])
+        else:
+            value = scalar(real)
+        args = [(value,)] if placement.startswith("nested-") else [value]
+        gate = (
+            Gate("nan_payload", 1, args)
+            if placement == "gate"
+            else Instruction("nan_payload", 1, 0, args)
+        )
+        definition = QuantumCircuit(1, name="implementation")
+        definition.x(0)
+        gate.definition = definition
+        circuit = QuantumCircuit(1, name="extended_nan")
+        circuit.append(gate, [0])
+        return circuit
+
+    def argument(circuit):
+        (value,) = circuit.data[0].operation.params
+        return value[0] if placement.startswith("nested-") else value
+
+    negative_nan = np.longdouble(np.copysign(np.longdouble("nan"), -1))
+    positive_nan = np.longdouble(np.copysign(np.longdouble("nan"), 1))
+    source = program(negative_nan)
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+    actual = argument(restored)
+    assert type(actual) is scalar
+    assert np.isnan(actual.real) and np.signbit(actual.real)
+    assert actual.imag == argument(source).imag
+    fingerprint = fingerprint_circuit(source)
+    assert fingerprint == fingerprint_circuit(restored)
+    assert fingerprint != fingerprint_circuit(program(positive_nan))
+
+    with (dataset.root / dataset.records[0].artifact).open("rb") as stream:
+        (plain,) = qpy.load(stream)
+    carrier = argument(plain)
+    if placement == "gate":
+        assert type(carrier) is float and np.isnan(carrier)
+    else:
+        assert type(carrier) is str
+    assert Operator(plain).equiv(Operator(XGate()))
+
+
+@pytest.mark.skipif(
+    sys.byteorder != "little" or np.finfo(np.longdouble).nmant != 63,
+    reason="requires an x87 extended-precision float",
+)
+@pytest.mark.parametrize("quiet", [True, False], ids=["quiet", "signaling"])
+@pytest.mark.parametrize("numeric_gate", [False, True], ids=["instruction", "gate"])
+def test_qpy_preserves_extended_nan_payload_bits(tmp_path, quiet, numeric_gate):
+    def program(payload):
+        # x87 stores the integer bit explicitly above the 63 fraction bits.
+        bits = (1 << 79) | (0x7FFF << 64) | (1 << 63) | (int(quiet) << 62) | payload
+        encoded = bits.to_bytes(10, "little")
+        raw = encoded.ljust(np.dtype(np.longdouble).itemsize, b"\0")
+        value = np.frombuffer(raw, dtype=np.longdouble)[0]
+        circuit = QuantumCircuit(1, name="extended_nan_bits")
+        operation = (
+            Gate("nan_payload", 1, [value])
+            if numeric_gate
+            else Instruction("nan_payload", 1, 0, [(value,)])
+        )
+        circuit.append(operation, [0])
+        return circuit, encoded
+
+    source, expected = program(0x12345)
+    with np.errstate(invalid="raise"):
+        dataset = save_dataset(tmp_path / "dataset", [source])
+        (restored,) = dataset.load_circuits()
+        (actual,) = restored.data[0].operation.params
+        if not numeric_gate:
+            (actual,) = actual
+        assert type(actual) is np.longdouble
+        assert actual.tobytes()[:10] == expected
+        assert fingerprint_circuit(source) == fingerprint_circuit(restored)
+        assert fingerprint_circuit(source) != fingerprint_circuit(program(0x12346)[0])
+
+
+def test_qpy_rejects_nan_payload_unavailable_on_this_platform():
+    payload = 1 << (np.finfo(np.longdouble).nmant - 1)
+    with pytest.raises(ValueError, match="cannot .*exactly on this platform"):
+        decode_scalar_argument(f"qnan:{payload:x}", ["numpy_longdouble"])
+
+
+@pytest.mark.skipif(
+    sys.byteorder != "little"
+    or np.finfo(np.longdouble).nmant != 63
+    or np.dtype(np.longdouble).itemsize <= 10,
+    reason="requires padded x87 array storage",
+)
+@pytest.mark.parametrize(
+    "scalar", [np.longdouble, np.clongdouble], ids=["real", "complex"]
+)
+@pytest.mark.parametrize("byte_order", ["<", ">"], ids=["little", "big"])
+@pytest.mark.parametrize(
+    "shape,order", [((), "C"), ((2, 3), "F")], ids=["scalar", "fortran"]
+)
+def test_qpy_fingerprint_ignores_extended_array_padding(
+    tmp_path, scalar, byte_order, shape, order
+):
+    dtype = np.dtype(scalar).newbyteorder(byte_order)
+    real_width = np.dtype(np.longdouble).itemsize
+    values = (
+        np.arange(np.prod(shape, dtype=int)).astype(dtype).reshape(shape, order=order)
+    )
+    padding = slice(10, None) if byte_order == "<" else slice(0, real_width - 10)
+
+    def padded(fill):
+        raw = bytearray(values.tobytes(order=order))
+        fields = np.frombuffer(raw, dtype=np.uint8).reshape(-1, real_width)
+        fields[:, padding] = fill
+        return np.frombuffer(raw, dtype=dtype).reshape(shape, order=order)
+
+    def program(argument):
+        body = QuantumCircuit(1, name="implementation")
+        body.x(0)
+        operation = Instruction("array_payload", 1, 0, [argument])
+        operation.definition = body
+        circuit = QuantumCircuit(1, name="extended_array")
+        circuit.append(operation, [0])
+        return circuit
+
+    first, second = padded(0x5A), padded(0xA5)
+    assert np.array_equal(first, second)
+    original_bytes = first.tobytes(order=order)
+    assert original_bytes != second.tobytes(order=order)
+    source = program(first)
+    fingerprint = fingerprint_circuit(source)
+    assert fingerprint == fingerprint_circuit(program(second))
+    assert first.tobytes(order=order) == original_bytes
+
+    different = first.copy(order=order)
+    different.flat[-1] += 1
+    assert fingerprint != fingerprint_circuit(program(different))
+
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+    (restored_array,) = restored.data[0].operation.params
+    assert restored_array.shape == shape and restored_array.dtype == dtype
+    assert np.array_equal(restored_array, first)
+    assert fingerprint_circuit(restored) == fingerprint
+
+
 @pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
 @pytest.mark.parametrize(
     ("shape", "dtype", "number"),
@@ -459,6 +619,67 @@ def test_qpy_fingerprint_distinguishes_exact_integer_arguments(kind):
     assert fingerprint_circuit(source) != fingerprint_circuit(
         circuit_argument(integer - 1)
     )
+
+
+@pytest.mark.parametrize("annotated", [False, True], ids=["direct", "annotated"])
+@pytest.mark.parametrize(
+    ("value", "adjacent", "stock_value"),
+    [
+        ((1 << 70) + 1, 1 << 70, float(1 << 70)),
+        (-(1 << 15000), -(1 << 15000) - 1, -float("inf")),
+        (
+            np.nextafter(np.longdouble(1), np.longdouble(2)),
+            np.longdouble(1),
+            float(np.nextafter(np.longdouble(1), np.longdouble(2))),
+        ),
+        (np.longdouble("-0"), np.longdouble("0"), -0.0),
+        (np.longdouble("inf"), np.longdouble("-inf"), float("inf")),
+    ],
+    ids=["integer", "unbounded", "extended", "signed-zero", "infinity"],
+)
+def test_dataset_preserves_custom_gate_numeric_parameters(
+    tmp_path, annotated, value, adjacent, stock_value
+):
+    if isinstance(value, np.floating):
+        if np.longdouble is np.float64:
+            pytest.skip("no distinct longdouble scalar")
+        value, adjacent = np.longdouble(value), np.longdouble(adjacent)
+
+    def program(argument):
+        definition = QuantumCircuit(1, name="implementation")
+        definition.x(0)
+        gate = Gate("numeric_gate", 1, [argument])
+        gate.definition = definition
+        operation = AnnotatedOperation(gate, []) if annotated else gate
+        circuit = QuantumCircuit(1, name="numeric_gate_parameter")
+        circuit.append(operation, [0])
+        return circuit
+
+    def parameter(circuit):
+        operation = circuit.data[0].operation
+        gate = operation.base_op if annotated else operation
+        assert type(gate) is Gate
+        (argument,) = gate.params
+        return argument
+
+    source = program(value)
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+    actual = parameter(restored)
+    assert type(actual) is type(value)
+    assert actual == value
+    if isinstance(value, np.floating):
+        assert np.signbit(actual) == np.signbit(value)
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(program(adjacent)) != fingerprint_circuit(source)
+
+    with (dataset.root / dataset.records[0].artifact).open("rb") as stream:
+        (plain,) = qpy.load(stream)
+    stock_parameter = parameter(plain)
+    assert type(stock_parameter) is float
+    assert stock_parameter.hex() == stock_value.hex()
+    assert Operator(plain).equiv(Operator(XGate()))
+    assert Operator(restored).equiv(Operator(XGate()))
 
 
 @pytest.mark.parametrize("placement", ["direct", "tuple", "annotated"])

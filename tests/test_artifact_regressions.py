@@ -2615,6 +2615,55 @@ def test_artifact_tracks_classical_controls_used_by_a_schedule(
     )
 
 
+@pytest.mark.parametrize("kind", ["loop-indices", "switch-label", "store-operand"])
+@pytest.mark.parametrize("edit", [False, True], ids=["metadata-only", "timing-input"])
+def test_artifact_tracks_control_flow_and_store_schedule_inputs(
+    circuit_round_trip, kind, edit
+):
+    from qiskit.circuit import ForLoopOp, Store, SwitchCaseOp
+    from qiskit.circuit.classical import expr
+
+    def instruction(circuit, changed):
+        if kind == "store-operand":
+            return Store(
+                expr.lift(circuit.clbits[0]), expr.lift(circuit.clbits[changed])
+            )
+        if kind == "loop-indices":
+            body = QuantumCircuit(1, name="body")
+            body.delay(4, 0)
+            return ForLoopOp(range(3 if changed else 1), None, body)
+        body = QuantumCircuit(1, 1, name="body")
+        body.x(0)
+        return SwitchCaseOp(circuit.clbits[0], [(int(changed), body)])
+
+    circuit = QuantumCircuit(2, 2)
+    operation = instruction(circuit, False)
+    circuit.append(
+        operation,
+        circuit.qubits[: operation.num_qubits],
+        circuit.clbits[: operation.num_clbits],
+    )
+    circuit.h(1)
+    starts = [0, 2]
+    circuit._op_start_times = starts
+    circuit._duration = 8
+    circuit._unit = "dt"
+    restored = circuit_round_trip(circuit)
+    assert restored.op_start_times == starts
+
+    if edit:
+        entry = restored.data[0]
+        restored.data[0] = entry.replace(operation=instruction(restored, True))
+    else:
+        restored.metadata["description"] = "edited"
+
+    replayed = circuit_round_trip(restored)
+
+    assert replayed.data == restored.data
+    assert replayed.metadata == restored.metadata
+    assert getattr(replayed, "op_start_times", None) == (None if edit else starts)
+
+
 def test_export_rejects_explicit_delay_overlap_in_compatible_si_units():
     from qbalance.utils import _circuit_schedule
 
@@ -2762,6 +2811,77 @@ def test_export_drops_restored_timing_after_changing_a_named_alias_parameter(
     assert exported.data == edited.data
     assert getattr(exported, "op_start_times", None) is None
     assert circuit_round_trip(restored).op_start_times == restored.op_start_times
+
+
+@pytest.mark.parametrize("edited_wire", [0, 1], ids=["calibrated-wire", "other-wire"])
+def test_artifact_schedule_tracks_provider_parameter_rows(
+    circuit_round_trip, edited_wire, monkeypatch
+):
+    from qiskit.circuit import Delay, Measure, Parameter
+    from qiskit.circuit.library import RXGate
+    from qiskit.transpiler import InstructionDurations, InstructionProperties, Target
+
+    from qbalance.strategies import StrategySpec
+    from qbalance.transpile import compile_one
+    from tests.test_transpile_backend_regressions import (
+        _AlapScheduledBackend,
+        _install_backend_duration_scheduler,
+    )
+
+    durations = InstructionDurations(
+        [
+            ("rx", (0,), 4, "dt"),
+            ("rx", (1,), 4, "dt"),
+            ("rx", (0,), 8, (0.5,), "dt"),
+            ("measure", (0,), 32, "dt"),
+            ("measure", (1,), 32, "dt"),
+        ],
+        dt=1e-9,
+    )
+
+    class ProviderBackend(_AlapScheduledBackend):
+        @property
+        def instruction_durations(self):
+            return durations
+
+    target = Target(num_qubits=2, dt=1e-9)
+    target.add_instruction(
+        RXGate(Parameter("angle")),
+        {(wire,): InstructionProperties(duration=4e-9) for wire in range(2)},
+    )
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None, (1,): None})
+    target.add_instruction(
+        Measure(), {(wire,): InstructionProperties(duration=32e-9) for wire in range(2)}
+    )
+    circuit = QuantumCircuit(2, 2)
+    circuit.rx(1.0, 0)
+    circuit.rx(1.0, 1)
+    circuit.measure([0, 1], [0, 1])
+    _install_backend_duration_scheduler(monkeypatch, use_override=True)
+    compiled, _ = compile_one(
+        circuit,
+        ProviderBackend(target),
+        StrategySpec(optimization_level=0, layout_method="trivial"),
+    )
+    restored = circuit_round_trip(compiled)
+    starts = compiled.op_start_times
+    assert starts is not None and restored.op_start_times == starts
+    edited = restored.copy()
+    for index, entry in enumerate(edited.data):
+        if isinstance(entry.operation, RXGate) and entry.qubits == (
+            edited.qubits[edited_wire],
+        ):
+            edited.data[index] = entry.replace(operation=RXGate(0.5))
+            break
+    else:
+        pytest.fail("expected an RX gate on the edited wire")
+
+    exported = circuit_round_trip(edited)
+
+    assert exported.data == edited.data
+    assert getattr(exported, "op_start_times", None) == (
+        None if edited_wire == 0 else starts
+    )
 
 
 def test_loaded_dataset_validates_parameter_sensitive_schedule_slots(tmp_path):
@@ -4335,7 +4455,8 @@ def test_workload_preserves_qasm_with_legacy_comment_bytes(tmp_path, comment):
 
 
 @pytest.mark.parametrize("archive", [False, True], ids=["directory", "zip"])
-def test_workload_exports_qasm_with_nested_includes(tmp_path, archive):
+@pytest.mark.parametrize("quote", ['"', "'"], ids=["double-quoted", "single-quoted"])
+def test_workload_exports_qasm_with_nested_includes(tmp_path, archive, quote):
     from qbalance.dataset import CircuitRecord
     from qbalance.strategies import Strategy, StrategySpec
     from qbalance.workflow.workload import BalancedWorkload, load_balanced_workload
@@ -4344,7 +4465,7 @@ def test_workload_exports_qasm_with_nested_includes(tmp_path, archive):
     source.mkdir()
     (source / "circuit.qasm").write_text(
         'OPENQASM 2.0; include "qelib1.inc"; include // local definitions\n'
-        '"outer.inc"; qreg q[1]; custom q[0];',
+        f"{quote}outer.inc{quote}; qreg q[1]; custom q[0];",
         encoding="ascii",
     )
     outer = source / "outer.inc"

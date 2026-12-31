@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from copy import copy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, Sequence
@@ -227,6 +228,11 @@ def run_matrix(
         # The source may have acquired an artifact at the output path during
         # the run. Hold its publication lock when writing into that directory.
         check_dataset_output_file(ds, destination)
+        if source_root != dataset_path:
+            # A redirected dataset alias may hide an include used by the run.
+            evaluated = copy(ds)
+            evaluated.root = source_root
+            check_dataset_output_file(evaluated, destination)
         if in_source and source_identity is not None:
             _verify_directory_identity(
                 dataset_path, DATASET_INDEX, source_identity, "Dataset"

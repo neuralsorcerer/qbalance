@@ -168,6 +168,39 @@ def test_cache_roundtrip_and_helpers(tmp_path, monkeypatch):
     assert meta == {"m": 1, "measurement_flip_map": {0: 1}}
 
 
+def test_cache_keeps_ensemble_timing_with_the_serialized_circuits(
+    tmp_path, monkeypatch
+):
+    from qiskit import QuantumCircuit
+
+    def scheduled(name, start):
+        circuit = QuantumCircuit(1, name=name)
+        circuit.x(0)
+        circuit._op_start_times = [start]
+        circuit._duration = 20
+        circuit._unit = "dt"
+        return circuit
+
+    circuits = [scheduled("first", 0), scheduled("second", 2)]
+    replacement = scheduled("replacement", 7)
+    dump_qpy = cache.dump_qpy
+
+    def dump_and_replace(qpy, entries, handle):
+        dump_qpy(qpy, entries, handle)
+        circuits[1] = replacement
+
+    monkeypatch.setattr(cache, "dump_qpy", dump_and_replace)
+    entry = cache.get_entry("ensemble", tmp_path)
+    cache.save_compiled(entry, circuits, {})
+
+    assert circuits[1] is replacement
+    restored, _ = cache.load_compiled_ensemble(entry)
+    assert [(item.name, item.op_start_times) for item in restored] == [
+        ("first", [0]),
+        ("second", [2]),
+    ]
+
+
 def test_cache_optional_dependency_errors(tmp_path, monkeypatch):
 
     monkeypatch.setitem(sys.modules, "qiskit", types.ModuleType("qiskit"))
@@ -374,6 +407,38 @@ def test_aer_still_converts_a_simulator_owned_by_an_external_plugin(monkeypatch)
 
     monkeypatch.setattr(aer, "_aer_from_backend", convert)
     assert aer.resolve("aer:from_backend:aer:simulator") is replacement
+
+
+@pytest.mark.parametrize("coupled", [False, True])
+def test_aer_keeps_runtime_noise_on_a_simulator_from_a_plugin(monkeypatch, coupled):
+    qiskit_aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.transpiler import CouplingMap
+    from qiskit_aer.noise import NoiseModel, ReadoutError
+
+    from qbalance.execution import run_counts
+
+    noise = NoiseModel()
+    noise.add_all_qubit_readout_error(ReadoutError([[0, 1], [1, 0]]))
+    coupling_map = CouplingMap.from_line(2) if coupled else None
+    original = qiskit_aer.AerSimulator(
+        noise_model=noise,
+        coupling_map=coupling_map,
+        method="density_matrix",
+        max_parallel_threads=1,
+    )
+    monkeypatch.setattr(backend_resolver, "_PLUGINS", {"custom": lambda _: original})
+
+    backend = aer.resolve("aer:from_backend:custom")
+
+    assert backend is not original
+    assert backend.coupling_map == coupling_map
+    assert backend.options.method == "density_matrix"
+    circuit = QuantumCircuit(2, 1)
+    circuit.measure(0, 0)
+    assert run_counts(backend, circuit, shots=8, seed_simulator=3) == {"1": 8}
+    backend.set_options(noise_model=None)
+    assert run_counts(original, circuit, shots=8, seed_simulator=3) == {"1": 8}
 
 
 def test_aer_resolves_a_real_ibm_snapshot_with_its_calibration():

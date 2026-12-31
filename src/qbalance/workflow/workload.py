@@ -27,6 +27,7 @@ from statistics import mean
 from sys import float_info
 from typing import (
     Any,
+    Callable,
     Collection,
     Dict,
     Iterable,
@@ -431,7 +432,13 @@ class BalancedWorkload:
             out[k] = _distribution_distances(x1, x2)
         return out
 
-    def save(self, out_dir: Path, overwrite: bool = False) -> None:
+    def save(
+        self,
+        out_dir: Path,
+        overwrite: bool = False,
+        *,
+        _check_destination: Callable[[Path], None] | None = None,
+    ) -> None:
         """Save the workload to ``out_dir``.
 
         It writes ``dataset/`` (this workload's records, with an index for
@@ -442,6 +449,8 @@ class BalancedWorkload:
         Args:
             out_dir: Directory to write.
             overwrite (default: False): Whether to replace an existing directory.
+            _check_destination: Additional internal validation of the resolved
+                destination under its publication lock.
 
         Raises:
             FileExistsError: If ``out_dir`` exists and ``overwrite`` is false.
@@ -468,14 +477,19 @@ class BalancedWorkload:
                 )
             check_dataset_output_directory(self.dataset, out_dir)
 
+        sources = _dataset_publication_sources(self.dataset)
+
         # Written beside out_dir and swapped in at the end, so a save that
         # fails midway leaves an existing one intact rather than deleted.
         def check_destination(target: Path) -> None:
             if not overwrite and os.path.lexists(target):
                 raise FileExistsError(f"{target} exists (use overwrite=True)")
-            check_dataset_output_directory(
-                self.dataset, target, published_files=published_files
-            )
+            for source in sources:
+                check_dataset_output_directory(
+                    source, target, published_files=published_files
+                )
+            if _check_destination is not None:
+                _check_destination(target)
 
         with replacing_directory(
             out_dir,
@@ -556,6 +570,11 @@ class BalancedWorkload:
     def _write_to(self, out_dir: Path) -> tuple[Path, ...]:
         """Write the workload and return its relative file paths."""
         dataset = copy.copy(self.dataset)
+        # Custom scoring can change the directory before the files are copied.
+        dataset.root = Path(dataset.root).absolute()
+        if dataset._qasm_include_cwd is None:
+            with suppress(OSError):
+                dataset._qasm_include_cwd = Path.cwd()
         dataset._verify_root()
         dataset.records = copy.deepcopy(dataset.records)
         # Freeze the results before copying files. This also replaces non-finite
@@ -717,12 +736,14 @@ class BalancedWorkload:
         # Stage and publish in the same directory if a caller-facing link moves.
         zip_path = _resolve_output_directory(zip_path.parent) / zip_path.name
 
-        def check_destination() -> None:
+        def check_destination(*sources: CircuitDataset) -> None:
             if not overwrite and (zip_path.exists() or zip_path.is_symlink()):
                 raise FileExistsError(f"{zip_path} exists (use overwrite=True)")
-            check_dataset_output_file(self.dataset, zip_path)
+            for source in sources:
+                check_dataset_output_file(source, zip_path)
 
-        check_destination()
+        check_destination(self.dataset)
+        sources = _dataset_publication_sources(self.dataset)
         zip_path.parent.mkdir(parents=True, exist_ok=True)
         zip_path = _resolve_output_directory(zip_path.parent) / zip_path.name
         # Stage beside the archive under a short name so long destinations fit.
@@ -742,7 +763,7 @@ class BalancedWorkload:
                     _write_archive_member(z, path, content)
             # Moved into place only once complete, so a failed export leaves
             # an existing archive intact rather than truncated.
-            check_destination()
+            check_destination(*sources)
             if overwrite:
                 archive.replace(zip_path)
             elif os.name == "nt":
@@ -761,6 +782,21 @@ class BalancedWorkload:
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         return _published_output_path(requested, zip_path)
+
+
+def _dataset_publication_sources(dataset: CircuitDataset) -> tuple[CircuitDataset, ...]:
+    """Keep the dataset location and QASM include lookup anchored during staging."""
+    source = copy.copy(dataset)
+    source.root = Path(dataset.root).absolute()
+    if source._qasm_include_cwd is None:
+        with suppress(OSError):
+            source._qasm_include_cwd = Path.cwd()
+    resolved = source.root.resolve()
+    if resolved == source.root:
+        return (source,)
+    original = copy.copy(source)
+    original.root = resolved
+    return source, original
 
 
 def _export_qasm_with_includes(
@@ -1579,18 +1615,45 @@ def _warn_about_unused_objective_terms(
         )
 
 
+def _exact_custom_objective_score(
+    objective: Objective, metrics: Mapping[str, Any], reported: float
+) -> Fraction | None:
+    """Recover exact custom contributions when their sum determines the score."""
+    scorer = type(objective)
+    if (
+        scorer._terms is Objective._terms
+        or scorer.score is not Objective.score
+        or scorer._score_and_terms is not Objective._score_and_terms
+        or scorer._score_details is not Objective._score_details
+    ):
+        return None
+    measured = {
+        key: value
+        for key, value in metrics.items()
+        if key not in _OBJECTIVE_METADATA_KEYS
+    }
+    totals, all_finite = _custom_term_totals(objective._terms(measured))
+    if not all_finite:
+        return None
+    exact = sum(totals.values(), Fraction())
+    return exact if finite_float_or_none(exact) == reported else None
+
+
 def _bandit_score(metrics: Mapping[str, Any], objective: Objective) -> float | Fraction:
     """Keep the measured score exact for computing a relative observation."""
     reported = _objective_score(metrics, objective)
-    if type(objective) is not Objective or not math.isfinite(reported):
+    if not math.isfinite(reported):
         return reported
+    if type(objective) is not Objective:
+        custom_score = _exact_custom_objective_score(objective, metrics, reported)
+        return reported if custom_score is None else custom_score
     contributions = {
         key: product
         for key, product, _ in objective._term_products(metrics)
         if key not in _OBJECTIVE_METADATA_KEYS
     }
     measured = sum(contributions.values(), Fraction())
-    # Custom and explicit historical scores may disagree with the measurements.
+    # Explicit historical scores may disagree with the measurements.
     if finite_float_or_none(measured) != reported:
         return reported
     # Use the precision available to candidate tie-breaking when the exact
@@ -2216,7 +2279,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 
 # Bump when compilation output, cache keys, or artifact transport changes.
-_COMPILE_CACHE_VERSION = 114
+_COMPILE_CACHE_VERSION = 124
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:
@@ -2843,30 +2906,38 @@ def _order_by_objective(
     score_key = itemgetter(0)
     for score, group in groupby(sorted(entries, key=score_key), key=score_key):
         tied = list(group)
-        if math.isfinite(score) and len(tied) > 1 and type(objective) is Objective:
-            diagnostics = [
-                _diagnostic_objective_score(objective, metrics)
-                for _, metrics, _ in tied
-            ]
-            if all(
-                measured_score == score or (score == 0.0 and not measured)
-                for measured_score, _, measured in diagnostics
-            ):
-                # A float score can hide a real weighted difference. Only
-                # refine ties supported by the recorded measurements, so
-                # explicit saved scores keep their established order.
-                # Missing terms contribute zero to selection even when the
-                # diagnostic score is null because nothing was measured.
+        exact: list[Fraction | None] = []
+        if math.isfinite(score) and len(tied) > 1:
+            if type(objective) is Objective:
+                diagnostics = [
+                    _diagnostic_objective_score(objective, metrics)
+                    for _, metrics, _ in tied
+                ]
+                if all(
+                    measured_score == score or (score == 0.0 and not measured)
+                    for measured_score, _, measured in diagnostics
+                ):
+                    # Missing terms contribute zero to selection even when the
+                    # diagnostic score is null because nothing was measured.
+                    exact = [
+                        _shared_term_delta(
+                            objective, dict.fromkeys(measured, 0.0), metrics, measured
+                        )
+                        for (_, metrics, _), (_, _, measured) in zip(tied, diagnostics)
+                    ]
+            else:
                 exact = [
-                    _shared_term_delta(
-                        objective, dict.fromkeys(measured, 0.0), metrics, measured
-                    )
-                    for (_, metrics, _), (_, _, measured) in zip(tied, diagnostics)
+                    _exact_custom_objective_score(objective, metrics, score)
+                    for _, metrics, _ in tied
                 ]
-                tied = [
-                    candidate
-                    for _, candidate in sorted(zip(exact, tied), key=itemgetter(0))
-                ]
+        # Refine only ties supported by the measured terms of every candidate.
+        if exact and None not in exact:
+            tied = [
+                candidate
+                for _, candidate in sorted(
+                    zip(exact, tied, strict=True), key=itemgetter(0)
+                )
+            ]
         ranked.extend(item for _, _, item in tied)
     return ranked
 

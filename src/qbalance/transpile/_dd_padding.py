@@ -4,12 +4,13 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from functools import wraps
 from math import ceil, isclose, isfinite, ulp
 from typing import Any
 
 from qiskit.circuit import (
+    Barrier,
     ClassicalRegister,
     Delay,
     Gate,
@@ -26,6 +27,7 @@ from qiskit.transpiler.passes import (
     ASAPScheduleAnalysis,
     PadDelay,
     PadDynamicalDecoupling,
+    TimeUnitConversion,
 )
 
 from qbalance.transpile._target_aliases import (
@@ -42,6 +44,17 @@ def target_overrides_durations(target: Any) -> bool:
     return (
         isinstance(target, Target)
         and getattr(target.durations, "__func__", None) is not Target.durations
+    )
+
+
+def has_conflicting_delay_registration(target: Any) -> bool:
+    """Check whether the delay name denotes an operation other than idling."""
+    if not isinstance(target, Target) or "delay" not in target.operation_names:
+        return False
+    operation = target.operation_from_name("delay")
+    return not (
+        isinstance(operation, Delay)
+        or (isinstance(operation, type) and issubclass(operation, Delay))
     )
 
 
@@ -81,6 +94,7 @@ def _recorded_scheduler_run(
     task: Any,
     scheduler: type[ALAPScheduleAnalysis] | type[ASAPScheduleAnalysis],
     calibration: TargetGateNames | None,
+    dt: float | None,
 ) -> Callable[[DAGCircuit], Any]:
     run = task.run
     # Provider subclasses can inherit both methods or supply their own
@@ -91,6 +105,12 @@ def _recorded_scheduler_run(
         and getattr(task._get_node_duration, "__func__", None)
         is scheduler._get_node_duration
     )
+    if uses_standard_timing:
+        task.durations = with_target_tick_clock(task.durations, dt)
+        for prerequisite in task.requires:
+            if type(prerequisite) is TimeUnitConversion:
+                _prepare_time_unit_conversion(prerequisite, dt)
+        schedule_typed_operations(task)
     if (
         uses_standard_timing
         and calibration is not None
@@ -122,7 +142,9 @@ def _recorded_scheduler_run(
     return record
 
 
-def record_preset_scheduling_durations(manager: Any) -> None:
+def record_preset_scheduling_durations(
+    manager: Any, *, dt: float | None = None
+) -> None:
     """Record the duration table from the preset scheduler that executes."""
     tasks = []
     schedulers = []
@@ -136,6 +158,8 @@ def record_preset_scheduling_durations(manager: Any) -> None:
         task = tasks.pop()
         if isinstance(task, BaseController):
             tasks.extend(getattr(task, "tasks", ()))
+        elif type(task) is TimeUnitConversion:
+            _prepare_time_unit_conversion(task, dt)
         elif type(task) is TargetGateNames and task._calibrate:
             calibration = task
         elif isinstance(
@@ -148,7 +172,7 @@ def record_preset_scheduling_durations(manager: Any) -> None:
             if isinstance(task, ALAPScheduleAnalysis)
             else ASAPScheduleAnalysis
         )
-        task.run = _recorded_scheduler_run(task, scheduler, calibration)
+        task.run = _recorded_scheduler_run(task, scheduler, calibration, dt)
         task._qbalance_records_durations = True
 
 
@@ -199,18 +223,73 @@ class _SuppressionDurations(InstructionDurations):
 class BoundScheduleDurations(InstructionDurations):
     """Resolve bound expressions returned by the effective duration table."""
 
-    def __init__(self, durations: InstructionDurations) -> None:
-        super().__init__(durations, dt=durations.dt)
+    def __init__(
+        self, durations: InstructionDurations, *, dt: float | None = None
+    ) -> None:
+        super().__init__(durations, dt=durations.dt if dt is None else dt)
         self._source = durations
 
     def get(
         self, inst: Any, qubits: Any, unit: str = "dt", parameters: Any = None
     ) -> Any:
         options = {} if parameters is None else {"parameters": parameters}
-        duration = self._source.get(inst, qubits, unit=unit, **options)
+        try:
+            duration = self._source.get(inst, qubits, unit=unit, **options)
+        except TranspilerError:
+            if (
+                self._source.dt is not None
+                or self.dt is None
+                or unit not in {"s", "dt"}
+            ):
+                raise
+            source_unit = "s" if unit == "dt" else "dt"
+            duration = self._source.get(inst, qubits, unit=source_unit, **options)
+            duration = self._convert_unit(duration, source_unit, unit)
         if isinstance(duration, ParameterExpression) and not duration.parameters:
             return duration.numeric()
         return duration
+
+
+def with_target_tick_clock(durations: Any, dt: float | None) -> Any:
+    """Supply the hardware clock when the effective table uses device ticks."""
+    if (
+        dt is not None
+        and isfinite(dt)
+        and dt > 0
+        and isinstance(durations, InstructionDurations)
+        and durations.dt is None
+        and "dt" in _duration_units(durations)
+    ):
+        return BoundScheduleDurations(durations, dt=dt)
+    return durations
+
+
+def _parameter_duration_units(durations: InstructionDurations) -> set[str]:
+    return {unit for _, unit in durations.duration_by_name_qubits_params.values()}
+
+
+def _duration_units(durations: InstructionDurations) -> set[str]:
+    units: set[str] = durations.units_used()
+    return units | _parameter_duration_units(durations)
+
+
+def _prepare_time_unit_conversion(task: Any, dt: float | None = None) -> None:
+    task.inst_durations = with_target_tick_clock(task.inst_durations, dt)
+    if (
+        task.inst_durations.dt is not None
+        or not _parameter_duration_units(task.inst_durations)
+        or getattr(task, "_qbalance_includes_parameter_units", False)
+    ):
+        return
+    unify: Callable[[set[str]], str] = task._unified
+
+    def unify_duration_units(units: set[str]) -> str:
+        # Stock TimeUnitConversion copies the input table and then inspects
+        # its units_used(), which omits parameter-specific rows.
+        return unify(units | _parameter_duration_units(task.inst_durations))
+
+    task._unified = unify_duration_units
+    task._qbalance_includes_parameter_units = True
 
 
 def suppression_durations(
@@ -252,13 +331,39 @@ def pad_with_durations(padding: Any, durations: InstructionDurations) -> None:
 
     def get_duration(node: Any, dag: DAGCircuit) -> Any:
         qubits = [dag.find_bit(bit).index for bit in node.qargs]
-        return durations.get(
-            _scheduler_duration_key(node.op),
+        return _calibrated_duration(
+            node.op,
             qubits,
-            unit=padding.property_set["time_unit"],
+            durations,
+            padding.property_set["time_unit"],
+            lookup=_scheduler_duration_key(node.op),
         )
 
     padding.get_duration = get_duration
+
+
+def dd_pulse_duration(
+    durations: InstructionDurations, pulse: Gate, wire: int, unit: str
+) -> Any:
+    """Look up an inserted pulse using the scheduler's calibration precedence."""
+    if not isinstance(durations, InstructionDurations):
+        return durations.get(pulse.name, wire, unit=unit)
+    return _calibrated_duration(pulse, wire, durations, unit, lookup=pulse.name)
+
+
+def dd_pulse_calibration_wires(
+    durations: InstructionDurations, names: Collection[str]
+) -> set[int]:
+    """Find wires with local timing rows for any pulse in the sequence."""
+    return {
+        key[1][0]
+        for rows in (
+            durations.duration_by_name_qubits,
+            durations.duration_by_name_qubits_params,
+        )
+        for key in rows
+        if key[0] in names and len(key[1]) == 1
+    }
 
 
 def dd_pulse_durations(
@@ -267,25 +372,31 @@ def dd_pulse_durations(
     qubits: Sequence[int] | None,
 ) -> InstructionDurations:
     """Snapshot the pulse lengths stock DD reads from its copied duration table."""
-    if not isinstance(durations, InstructionDurations) or qubits is None:
+    if not isinstance(durations, InstructionDurations):
         return durations
     # The stock padder copies stored rows, which can differ from get() for a
     # provider table or contain bound expressions. Keep the original table for
     # scheduling existing operations.
-    names = dict.fromkeys(gate.name for gate in pulses)
-    return InstructionDurations(
-        [
-            (
-                name,
-                (wire,),
-                _numeric_duration(durations.get(name, wire, unit="dt")),
-                "dt",
-            )
-            for wire in qubits
-            for name in names
-        ],
-        dt=durations.dt,
-    )
+    gates = {gate.name: gate for gate in pulses}
+    if qubits is None:
+        # An unknown legacy width can still use global timing on unlisted wires.
+        wires: Sequence[int | None] = [
+            None,
+            *sorted(dd_pulse_calibration_wires(durations, gates)),
+        ]
+    else:
+        wires = qubits
+    rows = [
+        (
+            name,
+            None if wire is None else (wire,),
+            dd_pulse_duration(durations, gate, -1 if wire is None else wire, "dt"),
+            "dt",
+        )
+        for wire in wires
+        for name, gate in gates.items()
+    ]
+    return InstructionDurations(rows, dt=durations.dt)
 
 
 def _alignment(operation: Any, pulse: int, acquisition: int) -> int | None:
@@ -313,16 +424,117 @@ def _numeric_duration(duration: Any) -> Any:
     return duration.numeric() if isinstance(duration, ParameterExpression) else duration
 
 
+def _calibrated_duration(
+    operation: Any,
+    qubits: int | list[int],
+    durations: InstructionDurations,
+    unit: str,
+    *,
+    lookup: Any = None,
+) -> Any:
+    if isinstance(operation, Barrier):
+        return 0
+    lookup = operation if lookup is None else lookup
+    name = getattr(lookup, "name", lookup)
+    wires = (qubits,) if isinstance(qubits, int) else tuple(qubits)
+    rows = durations.duration_by_name_qubits_params
+    row = None
+    parameters = ()
+    if rows:
+        parameters = tuple(
+            (
+                parameter.numeric()
+                if isinstance(parameter, ParameterExpression)
+                and not parameter.parameters
+                else parameter
+            )
+            for parameter in getattr(operation, "params", ())
+        )
+        try:
+            row = rows.get((name, wires, parameters))
+        except TypeError:
+            # Some gates carry arrays which cannot key a calibrated row.
+            pass
+    if name == "barrier":
+        # Qiskit's lookup returns zero for this name before inspecting any row.
+        if row is None:
+            row = durations.duration_by_name_qubits.get(
+                (name, wires), durations.duration_by_name.get(name)
+            )
+        if row is None:
+            raise TranspilerError(
+                f"Duration of {name} on qubits {qubits} is not found."
+            )
+        value, from_unit = row
+        duration = durations._convert_unit(value, from_unit, unit)
+    elif row is not None:
+        duration = durations.get(lookup, qubits, unit=unit, parameters=parameters)
+    else:
+        duration = durations.get(lookup, qubits, unit=unit)
+    if isinstance(duration, ParameterExpression) and duration.parameters:
+        raise TranspilerError(
+            f"Parameterized duration ({duration}) of {name} on qubits {qubits} is not bounded."
+        )
+    return _numeric_duration(duration)
+
+
+def schedule_typed_operations(scheduler: Any) -> None:
+    """Use operation types and the unit selected by time conversion."""
+    original_duration = getattr(scheduler, "_get_node_duration", None)
+    if not callable(original_duration):
+        return
+    for prerequisite in scheduler.requires:
+        if type(prerequisite) is TimeUnitConversion:
+            _prepare_time_unit_conversion(prerequisite)
+
+    def get_duration(node: Any, dag: DAGCircuit) -> Any:
+        operation = node.op
+        unit = scheduler.property_set["time_unit"]
+        # TimeUnitConversion can select ticks even without a tick-to-seconds
+        # factor. Stock scheduling would ask for seconds in that case.
+        ticks_without_clock = unit == "dt" and scheduler.durations.dt is None
+        if not isinstance(operation, Delay) and (
+            ticks_without_clock
+            or isinstance(operation, Barrier)
+            or node.name in {"barrier", "delay"}
+            or scheduler.durations.duration_by_name_qubits_params
+        ):
+            qubits = [dag.find_bit(bit).index for bit in node.qargs]
+            duration = _calibrated_duration(
+                operation,
+                qubits,
+                scheduler.durations,
+                unit,
+                lookup=_scheduler_duration_key(operation),
+            )
+            if duration is None:
+                raise TranspilerError(
+                    f"Duration of {node.name} on qubits {qubits} is not found."
+                )
+            return duration
+        return original_duration(node, dag)
+
+    scheduler._get_node_duration = get_duration
+
+
 def _operation_duration(
-    operation: Any, qubits: list[int], durations: Any, unit: str = "dt"
+    operation: Any,
+    qubits: list[int],
+    durations: Any,
+    unit: str = "dt",
+    *,
+    lookup: Any = None,
 ) -> int | float:
-    duration = _numeric_duration(durations.get(operation, qubits, unit=unit))
+    duration = _calibrated_duration(operation, qubits, durations, unit, lookup=lookup)
     return int(duration) if unit == "dt" else float(duration)
 
 
 def _scheduler_duration_key(operation: Any) -> Any:
-    # Stock scheduling queries by emitted name. Delays carry their own length.
-    return operation if isinstance(operation, Delay) else operation.name
+    # Ordinary gates use the emitted name. Directives need their type to
+    # distinguish them from calibrated gates with the same name.
+    if isinstance(operation, (Barrier, Delay)) or operation.name == "barrier":
+        return operation
+    return operation.name
 
 
 def _earliest_start(
@@ -388,7 +600,7 @@ def schedule_requires_repair(
             timed_operation = _scheduler_duration_key(operation)
         try:
             end = start + _operation_duration(
-                timed_operation, list(qubits), durations, unit
+                operation, list(qubits), durations, unit, lookup=timed_operation
             )
         except TranspilerError:
             # A backend scheduling plugin may know durations absent from its Target.
@@ -436,7 +648,11 @@ class RepairScheduledOverlaps(AnalysisPass):
 
             qubits = [dag.find_bit(bit).index for bit in node.qargs]
             end = start + _operation_duration(
-                _scheduler_duration_key(operation), qubits, self._durations, unit
+                operation,
+                qubits,
+                self._durations,
+                unit,
+                lookup=_scheduler_duration_key(operation),
             )
             for bit in node.qargs + node.cargs:
                 available[bit] = end
@@ -541,13 +757,31 @@ def _pad_scheduled_durations(
 ) -> None:
     """Pad stock schedules with the known scheduler timings and global rows."""
     original_duration = padding.get_duration
-    pad_delay = type(padding) is PadDelay
 
     def get_duration(node: Any, dag: DAGCircuit) -> Any:
-        if node.name in ("barrier", "delay"):
+        operation = node.op
+        if isinstance(operation, Barrier):
+            return 0
+        if isinstance(operation, Delay):
             return original_duration(node, dag)
         scheduled = padding.property_set[SCHEDULING_DURATIONS]
-        use_scheduler = pad_delay and scheduled is not None
+        if node.name in {"barrier", "delay"}:
+            durations = scheduled
+            if durations is None:
+                durations = (
+                    padding.durations
+                    if padding.target is None
+                    else padding.target.durations()
+                )
+            indices = [dag.find_bit(bit).index for bit in node.qargs]
+            return _calibrated_duration(
+                operation,
+                indices,
+                durations,
+                padding.property_set["time_unit"],
+                lookup=_scheduler_duration_key(operation),
+            )
+        use_scheduler = scheduled is not None
         use_global = (
             global_durations is not None
             and node.name in global_durations.duration_by_name
@@ -564,10 +798,13 @@ def _pad_scheduled_durations(
         # Stock analysis uses the emitted name and the selected schedule unit.
         table = global_durations if scheduled is None else scheduled
         assert table is not None
-        duration = table.get(
-            node.name, list(qubits), unit=padding.property_set["time_unit"]
+        return _calibrated_duration(
+            operation,
+            list(qubits),
+            table,
+            padding.property_set["time_unit"],
+            lookup=node.name,
         )
-        return _numeric_duration(duration)
 
     padding.get_duration = get_duration
 
@@ -588,7 +825,10 @@ def prepare_stock_padding(stage: Any) -> None:
             PadAlignedDynamicalDecoupling,
         ) and ("run" not in vars(task)):
             task.run = _padding_preserving_clbits(task.run)
-            if task.target is not None and "get_duration" not in vars(task):
+            if has_conflicting_delay_registration(task.target):
+                # Stock padding checks the name alone. Keep the schedule's
+                # idle gaps without emitting a different operation on them.
+                task._pad = lambda *args, **kwargs: None
+            if "get_duration" not in vars(task):
                 durations = prepare_global_target_durations(task.target)
-                if type(task) is PadDelay or durations is not None:
-                    _pad_scheduled_durations(task, durations)
+                _pad_scheduled_durations(task, durations)

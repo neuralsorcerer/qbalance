@@ -14,7 +14,7 @@ from fractions import Fraction
 from math import isfinite, lcm
 from numbers import Rational
 from pathlib import Path
-from stat import S_ISDIR
+from stat import S_ISDIR, S_ISREG
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, Iterator, List, Mapping, cast
 
@@ -51,6 +51,15 @@ def _read_matrix_decimal(token: str) -> Decimal | float:
     )
 
 
+def _read_matrix_integer(token: str) -> int:
+    """Read an exact count even when its digits exceed int's conversion limit."""
+    try:
+        return int(token)
+    except ValueError:
+        # The JSON decoder has already validated the token's integer syntax.
+        return _decimal_integer(token)
+
+
 def load_matrix(path: Path, *, preserve_decimal: bool = False) -> Dict[str, Any]:
     """Read a matrix results file.
 
@@ -81,7 +90,9 @@ def _load_matrix_snapshot(
             payload = stream.read()
             source_stat = os.fstat(stream.fileno())
         data = _decode_json(
-            payload, parse_float=_read_matrix_decimal if preserve_decimal else None
+            payload,
+            parse_float=_read_matrix_decimal if preserve_decimal else None,
+            parse_int=_read_matrix_integer,
         )
     except (ValueError, InvalidOperation) as exc:
         raise ValueError(f"Invalid matrix JSON in {source}: {exc}") from exc
@@ -100,15 +111,20 @@ def check_report_output(
     try:
         destination_stat = destination.stat()
     except FileNotFoundError:
-        return
-    if S_ISDIR(destination_stat.st_mode):
-        raise IsADirectoryError(f"Report output {destination} is a directory")
-    is_matrix = source_stat is not None and os.path.samestat(
-        destination_stat, source_stat
-    )
-    if not is_matrix:
-        with suppress(FileNotFoundError):
-            is_matrix = os.path.samestat(destination_stat, matrix_json.stat())
+        # The matrix may have moved after it was read. Its original access
+        # path must still be reserved, including a now-dangling symlink.
+        is_matrix = os.path.normcase(os.path.realpath(destination)) == os.path.normcase(
+            os.path.realpath(matrix_json)
+        )
+    else:
+        if S_ISDIR(destination_stat.st_mode):
+            raise IsADirectoryError(f"Report output {destination} is a directory")
+        is_matrix = source_stat is not None and os.path.samestat(
+            destination_stat, source_stat
+        )
+        if not is_matrix:
+            with suppress(FileNotFoundError):
+                is_matrix = os.path.samestat(destination_stat, matrix_json.stat())
     if is_matrix:
         raise ValueError(
             f"Report output {destination} would overwrite the input matrix"
@@ -138,15 +154,15 @@ def write_report(
     return _published_output_path(requested, destination)
 
 
-def _backup_report(source: Path, backup: Path) -> None:
+def _backup_report(source: Path, backup: Path, *, preserve_links: bool) -> None:
     """Preserve a report for rollback while keeping it available to readers."""
     if not source.is_symlink():
         try:
             os.link(source, backup)
             return
         except OSError:
-            # Some filesystems do not support hard links.
-            pass
+            if preserve_links:
+                raise
     shutil.copy2(source, backup, follow_symlinks=False)
 
 
@@ -155,34 +171,47 @@ def _publish_report_pair(staging: Path, markdown: Path, html: Path) -> None:
     # The staging directory is removed on exit, so keep this recovery copy
     # beside it in case the filesystem also refuses to restore the old file.
     backup = staging.with_name(f"{staging.name}.backup")
-    had_markdown = os.path.lexists(markdown)
-    markdown_published = False
+    staged_markdown = staging / markdown.name
+    previous = None
+    with suppress(FileNotFoundError):
+        previous = markdown.lstat()
+    preserve_links = (
+        previous is not None and S_ISREG(previous.st_mode) and previous.st_nlink > 1
+    )
+    exchanged = False
+    restore_markdown = False
     preserve_backup = False
     try:
-        if had_markdown:
+        if previous is not None:
             try:
-                _backup_report(markdown, backup)
-            except PermissionError:
-                # An exchange can retain an unreadable original for rollback
-                # on a filesystem without hard links. Keep it outside staging.
-                _replace_with_retry(staging / markdown.name, backup)
-                if not _try_posix_rename_exchange(backup, markdown):
+                _backup_report(markdown, backup, preserve_links=preserve_links)
+            except OSError as error:
+                if not preserve_links and not isinstance(error, PermissionError):
                     raise
-                markdown_published = True
-        if not markdown_published:
-            _replace_with_retry(staging / markdown.name, markdown)
-            markdown_published = True
+                # Exchanging with the staged report keeps the original inode
+                # available for rollback even when it cannot be linked or read.
+                _replace_with_retry(staged_markdown, backup)
+                exchanged = _try_posix_rename_exchange(backup, markdown)
+                if not exchanged:
+                    if not preserve_links:
+                        raise
+                    _replace_with_retry(backup, staged_markdown)
+                    _replace_with_retry(markdown, backup)
+                restore_markdown = True
+        if not exchanged:
+            _replace_with_retry(staged_markdown, markdown)
+            restore_markdown = True
         _replace_with_retry(staging / html.name, html)
     except BaseException as error:
-        if markdown_published:
+        if restore_markdown:
             try:
-                if had_markdown:
+                if previous is not None:
                     _replace_with_retry(backup, markdown)
                 else:
                     markdown.unlink(missing_ok=True)
             except OSError as restore_error:
                 detail = f"Restoring {markdown} failed ({restore_error})."
-                if had_markdown:
+                if previous is not None:
                     preserve_backup = True
                     detail += f" The previous Markdown report remains at {backup}."
                 error.add_note(detail)
@@ -499,6 +528,12 @@ def _metric_ratio(raw: Any) -> tuple[int, int] | None:
         if not np.isfinite(scalar):
             return None
         return cast(tuple[int, int], scalar.as_integer_ratio())
+    if isinstance(scalar, Decimal):
+        if not scalar.is_finite():
+            return None
+        # Native Decimal metrics can contribute even if an individual value
+        # would overflow or underflow in binary64.
+        return (0, 1) if scalar.is_zero() else _decimal_ratio(scalar)
     if isinstance(scalar, str):
         with suppress(ValueError):
             return int(scalar), 1
@@ -511,14 +546,11 @@ def _metric_ratio(raw: Any) -> tuple[int, int] | None:
     number = finite_float_or_none(raw)
     if number is None:
         return None
-    if isinstance(scalar, (str, Decimal)) and number != 0.0:
+    if isinstance(scalar, str) and number != 0.0:
         # Checking the magnitude first avoids expanding arbitrary decimal
         # exponents for text outside the supported floating-point range.
         with suppress(InvalidOperation):
-            decimal_value = (
-                _parse_finite_decimal(scalar) if isinstance(scalar, str) else scalar
-            )
-            return _decimal_ratio(decimal_value)
+            return _decimal_ratio(_parse_finite_decimal(scalar))
     return number.as_integer_ratio()
 
 

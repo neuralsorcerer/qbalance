@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from qiskit import QuantumCircuit
+from qiskit.quantum_info import Operator
 
 from qbalance import _decimal_values
 from qbalance.dataset import CircuitDataset, CircuitRecord, save_dataset
@@ -172,6 +173,64 @@ def test_adjust_ranks_exact_custom_integer_contributions(
     restored = workload.load_balanced_workload(output)
     assert restored.selections["trial"].spec == second
     assert restored.candidate_rankings() == rankings
+
+
+@pytest.mark.parametrize(
+    ("search", "explicit_score"),
+    [("grid", False), ("bandit", False), ("grid", True)],
+    ids=["grid", "bandit", "explicit-score"],
+)
+def test_adjust_refines_custom_objective_ties_before_rounding(
+    tmp_path, monkeypatch, search, explicit_score
+):
+    class ExactCost(Objective):
+        def _terms(self, metrics):
+            yield "compile_cost", 2**56 + metrics["depth"]
+
+    class ExplicitCost(ExactCost):
+        def score(self, metrics):
+            return float(2**56)
+
+    circuit = QuantumCircuit(1, 1, name="trial")
+    circuit.x(0)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    source = workload.Workload.from_dataset(dataset).set_target("fake:generic:2")
+    deeper = StrategySpec(optimization_level=0)
+    shallower = StrategySpec(optimization_level=3)
+    objective = ExplicitCost({}) if explicit_score else ExactCost({})
+    observations = {}
+    observe = workload.BanditSearcher.observe
+
+    def record_observation(searcher, spec, target):
+        observations[spec] = target
+        return observe(searcher, spec, target)
+
+    monkeypatch.setattr(workload.BanditSearcher, "observe", record_observation)
+    result = source.adjust(
+        objective=objective,
+        strategies=[deeper, shallower],
+        search=search,
+        cache_root=tmp_path / "cache",
+    )
+    trials = result.evaluation_history["trial"]
+    assert {trial.spec: trial.metrics["depth"] for trial in trials} == {
+        deeper: 3,
+        shallower: 1,
+    }
+    winner = deeper if explicit_score else shallower
+    assert result.selections["trial"].spec == winner
+    rankings = result.candidate_rankings()
+    assert [row["objective_score"] for row in rankings["trial"]] == [float(2**56)] * 2
+    assert rankings["trial"][0]["spec"] == winner.model_dump()
+    assert rankings["trial"][0]["selected"]
+    if search == "bandit":
+        assert observations == {deeper: 2 / (2**56 + 1), shallower: 0.0}
+
+    output = tmp_path / "results"
+    result.save(output)
+    assert workload.load_balanced_workload(output).candidate_rankings() == rankings
 
 
 def test_custom_objective_reports_replay_after_export(tmp_path, monkeypatch):
@@ -587,6 +646,64 @@ def test_adjust_resolves_relative_dataset_before_strategy_iteration(
     output = tmp_path / "balanced"
     adjusted.save(output)
     assert workload.load_balanced_workload(output).dataset.load_circuits() == [authored]
+
+
+@pytest.mark.parametrize("artifact_format", ["qpy", "qasm"])
+def test_save_anchors_dataset_before_custom_scoring(
+    tmp_path, monkeypatch, artifact_format
+):
+    original = tmp_path / "original"
+    alternate = tmp_path / "alternate"
+    original.mkdir()
+    alternate.mkdir()
+    if artifact_format == "qpy":
+        authored = QuantumCircuit(1, name="trial")
+        authored.x(0)
+        other = QuantumCircuit(1, name="trial")
+        other.z(0)
+        source = save_dataset(original / "dataset", [authored])
+        save_dataset(alternate / "dataset", [other])
+        dataset = CircuitDataset(
+            Path("dataset"), [CircuitRecord("trial", source.records[0].artifact, "qpy")]
+        )
+    else:
+        source_dir = tmp_path / "dataset"
+        source_dir.mkdir()
+        (source_dir / "trial.qasm").write_text(
+            'OPENQASM 2.0; include "qelib1.inc"; include "rotation.inc"; '
+            "qreg q[1]; rotate q[0];",
+            encoding="utf-8",
+        )
+        (original / "rotation.inc").write_text(
+            "gate rotate a { x a; }", encoding="utf-8"
+        )
+        (alternate / "rotation.inc").write_text(
+            "gate rotate a { z a; }", encoding="utf-8"
+        )
+        dataset = CircuitDataset(
+            source_dir, [CircuitRecord("trial", "trial.qasm", "qasm")]
+        )
+
+    class MovingObjective(Objective):
+        def _terms(self, metrics):
+            monkeypatch.chdir(alternate)
+            yield from super()._terms(metrics)
+
+    monkeypatch.chdir(original)
+    [expected] = dataset.load_circuits()
+    balanced = workload.BalancedWorkload(
+        dataset,
+        "fake:generic:2",
+        {"trial": Strategy(StrategySpec(), {"depth": 1})},
+        baseline_metrics={"trial": {"depth": 1}},
+        objective=MovingObjective({"depth": 1}),
+    )
+    output = tmp_path / "balanced"
+    balanced.save(output)
+
+    assert Path.cwd() == alternate
+    [restored] = workload.load_balanced_workload(output).dataset.load_circuits()
+    assert Operator(restored).equiv(Operator(expected))
 
 
 def test_adjust_preserves_the_callers_qasm_include_directory(tmp_path, monkeypatch):

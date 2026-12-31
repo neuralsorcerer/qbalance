@@ -6,6 +6,7 @@
 
 from copy import deepcopy
 from dataclasses import replace
+from fractions import Fraction
 from math import pi, sqrt
 from types import SimpleNamespace
 
@@ -510,6 +511,81 @@ def test_cut_sampler_validates_compiled_readouts_before_submission(
 
     with pytest.raises(ValueError, match=message):
         run_cutting_experiment(experiment, compiled, NoSubmissionBackend(), shots=8)
+
+
+@pytest.mark.parametrize("inside_branch", [False, True])
+@pytest.mark.parametrize("change", ["wrap_readout", "write_qpd_flag"])
+def test_cut_sampler_validates_readouts_inside_instruction_definitions(
+    change, inside_branch
+):
+    pytest.importorskip("qiskit_addon_cutting")
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit.circuit import IfElseOp, Instruction, Measure
+    from qiskit.circuit.classical import expr
+
+    class MacroSimulator(aer.AerSimulator):
+        def run(self, circuits, **options):
+            expanded = []
+            for part in circuits:
+                flat = part.copy_empty_like()
+                for entry in part.data:
+                    if isinstance(entry.operation, IfElseOp):
+                        # Each test branch has a literal true condition.
+                        flat.compose(
+                            entry.operation.blocks[0],
+                            entry.qubits,
+                            entry.clbits,
+                            inplace=True,
+                        )
+                    else:
+                        flat.append(entry)
+                expanded.append(flat.decompose(gates_to_decompose="readout_macro"))
+            return super().run(expanded, **options)
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.h(1)
+    circuit.h(1)
+    circuit.measure([0, 1], [0, 1])
+    experiment = prepare_cutting_experiment(circuit, 1)
+    compiled = {
+        label: list(parts) for label, parts in experiment.subexperiments.items()
+    }
+    label = next(iter(compiled))
+    original = compiled[label][0]
+    replacement = original.copy_empty_like()
+
+    def append_macro(body, qubits, clbits):
+        macro = Instruction("readout_macro", body.num_qubits, body.num_clbits, [])
+        macro.definition = body
+        if inside_branch:
+            with replacement.if_test(expr.lift(True)):
+                replacement.append(macro, qubits, clbits)
+        else:
+            replacement.append(macro, qubits, clbits)
+
+    for entry in original.data:
+        if change == "wrap_readout" and isinstance(entry.operation, Measure):
+            body = QuantumCircuit(1, 1)
+            body.measure(0, 0)
+            append_macro(body, entry.qubits, entry.clbits)
+        else:
+            replacement.append(entry)
+    if change == "write_qpd_flag":
+        qpd = next(reg for reg in original.cregs if reg.name == "qpd_measurements")
+        body = QuantumCircuit(qpd)
+        body.store(qpd[0], True)
+        append_macro(body, [], [qpd[0]])
+    compiled[label][0] = replacement
+    backend = MacroSimulator(max_parallel_threads=1)
+
+    if change == "write_qpd_flag":
+        with pytest.raises(ValueError, match="changed a reconstruction readout"):
+            run_cutting_experiment(experiment, compiled, backend, shots=8, seed=0)
+    else:
+        assert run_cutting_experiment(
+            experiment, compiled, backend, shots=8, seed=0
+        ) == pytest.approx(-1.0)
 
 
 @pytest.mark.parametrize("clear_flag", [False, True])
@@ -1524,6 +1600,62 @@ def test_cutting_keeps_the_fixed_map_of_an_explicit_gate_cut(basis_id, expected)
     )
 
 
+@pytest.mark.parametrize("dtype", [np.float16, np.float64])
+def test_cutting_accepts_array_backed_qpd_coefficients(dtype):
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit.circuit.library import XGate
+    from qiskit_addon_cutting.qpd import QPDBasis, TwoQubitQPDGate, WeightType
+
+    # Both maps have even parity, so the decomposition preserves the input parity.
+    coefficients = np.array([0.75, 0.25], dtype=dtype)
+    basis = QPDBasis([((), ()), ((XGate(),), (XGate(),))], coefficients)
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(0)
+    circuit.append(TwoQubitQPDGate(basis), [0, 1])
+    circuit.measure([0, 1], [0, 1])
+
+    experiment = prepare_cutting_experiment(circuit, 1)
+
+    assert experiment.coefficients == [
+        (0.75, WeightType.EXACT),
+        (0.25, WeightType.EXACT),
+    ]
+    assert experiment.metadata["num_subexperiments"] == 4
+    assert (
+        run_cutting_experiment(
+            experiment, experiment.subexperiments, BasicSimulator(), shots=8, seed=0
+        )
+        == -1.0
+    )
+    assert circuit.data[1].operation.basis.coeffs is coefficients
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_cutting_rounds_sampling_overhead_after_combining_exact_weights(count):
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit_addon_cutting.qpd import QPDBasis, TwoQubitQPDGate
+
+    small = 2.0**-53
+    basis = QPDBasis([((), ())] * 3, [1.0, small, -small])
+    circuit = QuantumCircuit(2)
+    circuit.x(0)
+    for _ in range(count):
+        circuit.append(TwoQubitQPDGate(basis), [0, 1])
+    _, planned = find_cuts_best_effort(circuit, 1)
+    circuit.measure_all()
+    experiment = prepare_cutting_experiment(circuit, 1)
+
+    overhead = float((1 + Fraction(1, 1 << 52)) ** (2 * count))
+    assert planned["sampling_overhead"] == overhead
+    assert experiment.metadata["sampling_overhead"] == overhead
+    assert (
+        run_cutting_experiment(
+            experiment, experiment.subexperiments, BasicSimulator(), shots=8, seed=0
+        )
+        == -1.0
+    )
+
+
 @pytest.mark.parametrize(
     "name", ["reset", "qpd_measure", "QpD_Measure", "barrier", "delay", "measure", "rz"]
 )
@@ -2223,6 +2355,49 @@ def test_cutting_ignores_independent_stores_and_barriers_in_static_loops(
         shots=8,
         seed=5,
     ) == pytest.approx(-1.0)
+    assert circuit == authored
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("jump", ["break_loop", "continue_loop"])
+def test_cutting_preserves_static_loop_jumps_when_dropping_classical_stores(
+    jump, nested
+):
+    pytest.importorskip("qiskit_addon_cutting")
+    aer = pytest.importorskip("qiskit_aer")
+
+    from qbalance.execution import run_counts
+    from qbalance.mitigation.zne import parity_expectation_value
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.x(1)
+
+    def append_loop():
+        with circuit.for_loop(range(2)):
+            circuit.x(0)
+            circuit.store(circuit.clbits[1], True)
+            getattr(circuit, jump)()
+
+    if nested:
+        with circuit.for_loop(range(3)):
+            append_loop()
+    else:
+        append_loop()
+    circuit.measure(0, 0)
+    authored = circuit.copy()
+    backend = aer.AerSimulator(max_parallel_threads=1)
+    counts = run_counts(backend, circuit, shots=8, seed_simulator=5)
+    expected = -1.0 if jump == "break_loop" else 1.0
+    assert parity_expectation_value(counts, clbits=[0]) == expected
+
+    experiment = prepare_cutting_experiment(circuit, 1)
+
+    assert experiment.measured_qubits == [0]
+    assert experiment.metadata["cut_count"] == 0
+    assert experiment.metadata["subcircuit_widths"] == [1, 1]
+    assert run_cutting_experiment(
+        experiment, experiment.subexperiments, backend, shots=8, seed=5
+    ) == pytest.approx(expected)
     assert circuit == authored
 
 

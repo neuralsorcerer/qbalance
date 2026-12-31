@@ -58,16 +58,18 @@ from qbalance.utils import (
 log = get_logger(__name__)
 
 _SCHEDULED_INDEX_VERSION = 2
-# Qiskit's QASM 2 line comments run through LF, including any bare CRs.
+# Qiskit's QASM 2 parser accepts both quote styles. Line comments run through
+# LF, including any bare CRs.
 _QASM_INCLUDE = re.compile(
-    rb'//[^\n]*|"[^"\r\n]*"|\binclude\b(?:\s|//[^\n]*)*"([^"\r\n]*)"'
+    rb"""//[^\n]*|"[^"\r\n]*"|'[^'\r\n]*'|\binclude\b(?:\s|//[^\n]*)*"""
+    rb"""(?:"([^"\r\n]*)"|'([^'\r\n]*)')"""
 )
 
 
 def _qasm_include_names(payload: bytes) -> Iterator[bytes]:
     """Yield file-backed QASM includes, omitting Qiskit's built-in library."""
     for match in _QASM_INCLUDE.finditer(payload):
-        name = match[1]
+        name = match[1] if match[1] is not None else match[2]
         if name is not None and name != b"qelib1.inc":
             yield name
 
@@ -961,7 +963,7 @@ def _load_dataset(
 def _qasm_dependencies(
     path: Path, *, include_cwd: Path | None = None
 ) -> Iterator[tuple[Path, list[Path]]]:
-    """Yield each resolved include and its earlier search locations."""
+    """Yield the selected includes and search paths that publication could change."""
     pending = [path.absolute()]
     seen = set(pending)
     include_path = None
@@ -987,13 +989,18 @@ def _qasm_dependencies(
                         pending.append(candidate)
                     break
                 earlier.append(candidate)
+            else:
+                # A previously loaded include can disappear during staging.
+                # Publishing at any of its search paths would rebind it.
+                yield current, earlier
 
 
 def _dataset_files(dataset: CircuitDataset) -> Iterable[tuple[Path, list[Path]]]:
     """Yield source paths and any locations where a QASM include could be shadowed."""
     root = dataset.root
     index = root / DATASET_INDEX
-    yield index, []
+    if dataset._root_identity is not None or index.exists() or index.is_symlink():
+        yield index, []
     artifacts = {record.artifact: record.format for record in dataset.records}
 
     # A split retains the same root as its sibling. An export must also
@@ -1021,10 +1028,10 @@ def _dataset_files(dataset: CircuitDataset) -> Iterable[tuple[Path, list[Path]]]
             yield from _qasm_dependencies(source, include_cwd=dataset._qasm_include_cwd)
 
 
-def _shadows_qasm_include(
-    earlier: Iterable[Path], replacement: Path, files: set[Path], directories: set[Path]
+def _reaches_published_file(
+    paths: Iterable[Path], replacement: Path, files: set[Path], directories: set[Path]
 ) -> bool:
-    """Resolve earlier include locations using the prospective published files."""
+    """Resolve dataset access paths using the prospective published files."""
 
     def resolve(path: Path, followed: set[Path]) -> Path | None:
         current = Path(path.anchor)
@@ -1053,9 +1060,9 @@ def _shadows_qasm_include(
             current = resolved
         return current
 
-    for shadow in earlier:
+    for path in paths:
         with suppress(OSError, RuntimeError):
-            if resolve(shadow.absolute(), set()) in files:
+            if resolve(path.absolute(), set()) in files:
                 return True
     return False
 
@@ -1066,20 +1073,29 @@ def check_dataset_output_file(dataset: CircuitDataset, path: Path) -> None:
         raise IsADirectoryError(f"Output path {path} is a directory")
     exists = path.exists()
     replacement = None
+    files: set[Path] = set()
+    directories: set[Path] = set()
     # File identity also handles alternate spellings on case-insensitive
     # filesystems and links. An in-memory dataset need not have an index.
     for source, earlier in _dataset_files(dataset):
-        if exists and source.is_file() and source.samefile(path):
+        source_is_file = source.is_file()
+        if exists and source_is_file and source.samefile(path):
             raise ValueError(
                 f"Cannot overwrite {path}: it belongs to the source dataset."
             )
-        if not earlier:
+        if not earlier and source_is_file:
             continue
         if replacement is None:
             replacement = path.parent.resolve() / path.name
-        if _shadows_qasm_include(
-            earlier, replacement, {replacement}, set(replacement.parents)
+            files = {replacement}
+            directories = set(replacement.parents)
+        if not source_is_file and _reaches_published_file(
+            (source,), replacement, files, directories
         ):
+            raise ValueError(
+                f"Cannot write {path}: it would change a file of the source dataset."
+            )
+        if _reaches_published_file(earlier, replacement, files, directories):
             raise ValueError(
                 f"Cannot write {path}: it would shadow a QASM include used "
                 "by the source dataset."
@@ -1102,14 +1118,25 @@ def check_dataset_output_directory(
     source_directories = {root, resolved_root, *root.parents, *resolved_root.parents}
     inspected: set[Path] = set()
     for source, earlier in _dataset_files(dataset):
-        if published and _shadows_qasm_include(
+        source_is_file = source.is_file()
+        if (
+            published
+            and not source_is_file
+            and _reaches_published_file(
+                (source,), published_root, published, directories
+            )
+        ):
+            raise ValueError(
+                f"Cannot write {path}: it would change a file of the source dataset."
+            )
+        if published and _reaches_published_file(
             earlier, published_root, published, directories
         ):
             raise ValueError(
                 f"Cannot write {path}: it would shadow a QASM include used "
                 "by the source dataset."
             )
-        if exists and source.is_file():
+        if exists and source_is_file:
             source = source.absolute()
             source_directories.update(source.resolve().parents)
             source_directories.update(source.parents)

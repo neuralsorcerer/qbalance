@@ -23,6 +23,8 @@ from pathlib import Path
 from types import FunctionType, SimpleNamespace
 from typing import Any, BinaryIO
 
+import numpy as np
+
 from qbalance._qpy_annotations import (
     annotated_power_scope,
     decode_annotated_controls,
@@ -327,6 +329,15 @@ def _duration_expression(magnitude: float, unit: str) -> Any:
     return expr.mul(expr.mul(Duration.ns(1), magnitude), _NANOSECONDS_PER_UNIT[unit])
 
 
+def _box_float_carrier(value: float, unit: str) -> tuple[Any, str]:
+    if unit != "dt":
+        return value, unit
+    from qiskit.circuit import Duration
+    from qiskit.circuit.classical import expr
+
+    return expr.mul(Duration.dt(1), value), "expr"
+
+
 def _fractional_tick_duration(value: Any) -> Any:
     if (
         type(value) is float
@@ -334,10 +345,7 @@ def _fractional_tick_duration(value: Any) -> Any:
         and value > 0
         and not value.is_integer()
     ):
-        from qiskit.circuit import Duration
-        from qiskit.circuit.classical import expr
-
-        return expr.mul(Duration.dt(1), value)
+        return _box_float_carrier(value, "dt")[0]
     return None
 
 
@@ -424,6 +432,7 @@ def _encode_operations(
     box_durations: dict[str, int] = {}
     box_signed_ticks: dict[str, dict[str, int]] = {}
     box_fractional_ticks: dict[str, float | dict[str, Any]] = {}
+    box_float_durations: dict[str, dict[str, Any]] = {}
     classical_signed_ticks: dict[str, dict[str, int]] = {}
     wide_conditions: dict[str, int] = {}
     legacy_register_references: dict[str, int | None] = {}
@@ -520,6 +529,8 @@ def _encode_operations(
             wide_integers=generic_instruction,
             legacy_registers=legacy_registers and generic_instruction,
             direct_argument=generic_instruction and path == argument_path,
+            numeric_gate=not generic_instruction,
+            fingerprint=fingerprint,
         )
         if record is not None:
             scalar_arguments[path] = record
@@ -764,6 +775,21 @@ def _encode_operations(
                 operation = copy(operation)
                 operation.duration, operation.unit = duration, "expr"
                 return operation
+        if type(operation) is BoxOp and isinstance(operation.duration, np.floating):
+            value, scalar = encode_scalar_argument(
+                operation.duration, rust_writer=True, numeric_gate=True
+            )
+            if type(value) is float and math.isfinite(value) and scalar is not None:
+                box_float_durations[index] = {
+                    "unit": operation.unit,
+                    "value": value,
+                    "scalar": scalar,
+                }
+                operation = copy(operation)
+                operation.duration, operation.unit = _box_float_carrier(
+                    value, operation.unit
+                )
+                return operation
         if (
             native_loops
             and type(operation) is BoxOp
@@ -808,11 +834,21 @@ def _encode_operations(
         ):
             # Store symbolic durations and wrapped physical units as primitive
             # instruction parameters to preserve their values and identities.
-            records[index] = {"unit": unit, "label": label}
+            record = records[index] = {"unit": unit, "label": label}
+            if isinstance(magnitude, Integral):
+                carrier, scalar = encode_scalar_argument(
+                    int(magnitude), rust_writer=False, numeric_gate=True
+                )
+                if scalar is not None:
+                    # Keep the exact value outside QPY's signed integer field.
+                    record["scalar"] = scalar
+                    magnitude = carrier
+                    if fingerprint:
+                        operation = copy(operation)
+                        operation.duration = carrier
             if fingerprint:
                 # QPY assigns fresh names to generic instructions on each dump.
-                # Keep the native parameter bytes here and hash the unit record
-                # too. This QPY stream is only hashed and is never loaded.
+                # Keep the native delay and include its metadata in the hash.
                 return operation
             return Instruction(_SYMBOLIC_NAME, 1, 0, [magnitude, unit], label=label)
         if unit in _NANOSECONDS_PER_UNIT:
@@ -852,6 +888,8 @@ def _encode_operations(
         details["box_signed_ticks"] = box_signed_ticks
     if box_fractional_ticks:
         details["box_fractional_ticks"] = box_fractional_ticks
+    if box_float_durations:
+        details["box_float_durations"] = box_float_durations
     if classical_signed_ticks:
         details["classical_signed_ticks"] = classical_signed_ticks
     if wide_conditions:
@@ -981,6 +1019,7 @@ def _decode_operations(
     box_durations = encoding.get("box_durations", {})
     box_signed_ticks = encoding.get("box_signed_ticks", {})
     box_fractional_ticks = encoding.get("box_fractional_ticks", {})
+    box_float_durations = encoding.get("box_float_durations", {})
     classical_signed_ticks = encoding.get("classical_signed_ticks", {})
     wide_conditions = encoding.get("wide_conditions", {})
     legacy_register_references = encoding.get("legacy_register_references", {})
@@ -1009,9 +1048,12 @@ def _decode_operations(
         not isinstance(box_durations, dict)
         or not isinstance(box_signed_ticks, dict)
         or not isinstance(box_fractional_ticks, dict)
+        or not isinstance(box_float_durations, dict)
         or box_durations.keys() & box_signed_ticks.keys()
         or box_fractional_ticks.keys()
         & (box_durations.keys() | box_signed_ticks.keys())
+        or box_float_durations.keys()
+        & (box_durations.keys() | box_signed_ticks.keys() | box_fractional_ticks.keys())
     ):
         raise ValueError("Invalid QBalance QPY box durations")
     if (
@@ -1075,7 +1117,10 @@ def _decode_operations(
     }
     unrestored = set(records)
     unrestored_boxes = (
-        set(box_durations) | set(box_signed_ticks) | set(box_fractional_ticks)
+        set(box_durations)
+        | set(box_signed_ticks)
+        | set(box_fractional_ticks)
+        | set(box_float_durations)
     )
     unrestored_registers = set(wide_conditions) | set(legacy_register_references)
     unrestored_classical_ticks = set(classical_signed_ticks)
@@ -1295,6 +1340,28 @@ def _decode_operations(
                     magnitude, record.get("scalar"), numpy_float_only=True
                 )
             operation.duration, operation.unit = magnitude, "dt"
+        elif index in box_float_durations:
+            record = box_float_durations[index]
+            value = record.get("value") if isinstance(record, dict) else None
+            unit = record.get("unit") if isinstance(record, dict) else None
+            if (
+                type(operation) is not BoxOp
+                or type(value) is not float
+                or not math.isfinite(value)
+                or not isinstance(unit, str)
+                or (unit != "dt" and unit not in _NANOSECONDS_PER_UNIT)
+                or (operation.duration, operation.unit)
+                != _box_float_carrier(value, unit)
+            ):
+                raise ValueError(
+                    "QBalance QPY floating duration does not match its box"
+                )
+            unrestored_boxes.remove(index)
+            operation = copy(operation)
+            operation.duration = decode_scalar_argument(
+                value, record.get("scalar"), numpy_float_only=True
+            )
+            operation.unit = unit
         elif index in box_durations:
             ticks = box_durations[index]
             if (
@@ -1321,7 +1388,10 @@ def _decode_operations(
             and len(operation.params) == 2
             and operation.params[1] == unit
         ):
-            delay = Delay(operation.params[0], unit)
+            magnitude = operation.params[0]
+            if "scalar" in record:
+                magnitude = decode_scalar_argument(magnitude, record["scalar"])
+            delay = Delay(magnitude, unit)
         elif (
             type(operation) is Instruction and operation.name == _EXPRESSION_DELAY_NAME
         ):

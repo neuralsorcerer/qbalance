@@ -4,7 +4,7 @@
 # This source code is licensed under the MIT license found in the root directory of this source tree.
 
 import pytest
-from qiskit import QuantumCircuit
+from qiskit import QuantumCircuit, qpy
 from qiskit.circuit import (
     AncillaQubit,
     AncillaRegister,
@@ -22,6 +22,42 @@ from qiskit.transpiler import PassManager
 from qiskit.transpiler.passes import UnrollForLoops
 
 from qbalance import load_dataset, load_qpy_circuits, save_dataset
+from qbalance.cache import fingerprint_circuit
+
+
+@pytest.mark.parametrize("duration", [2**63 + 1, 2**65 + 1])
+def test_qpy_preserves_wide_physical_delays_behind_annotations(tmp_path, duration):
+    def program(value):
+        circuit = QuantumCircuit(1, name="timed")
+        delay = Delay(value, "ns")
+        delay.label = "wrapped delay"
+        circuit.append(AnnotatedOperation(delay, []), [0], copy=False)
+        return circuit
+
+    source = program(duration)
+    authored = source.data[0].operation.base_op
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    path = dataset.root / dataset.records[0].artifact
+    (restored,) = load_qpy_circuits(path)
+
+    delay = restored.data[0].operation.base_op
+    assert type(delay) is Delay
+    assert type(delay.duration) is type(authored.duration)
+    assert (delay.duration, delay.unit, delay.label) == (
+        authored.duration,
+        "ns",
+        "wrapped delay",
+    )
+    assert fingerprint_circuit(source) == fingerprint_circuit(restored)
+
+    adjacent = program(duration + 1)
+    assert (fingerprint_circuit(source) != fingerprint_circuit(adjacent)) == (
+        authored.duration != adjacent.data[0].operation.base_op.duration
+    )
+
+    with path.open("rb") as stream:
+        (plain,) = qpy.load(stream)
+    assert plain.data[0].operation.base_op.params == [float(authored.duration), "ns"]
 
 
 def test_dataset_restores_vector_loop_in_annotated_instruction(tmp_path):

@@ -734,6 +734,29 @@ def test_aer_skips_unreachable_operations_after_a_renamed_loop_jump(jump, expect
     assert circuit.data[0].operation.blocks[0].data[1].operation.name == "renamed_jump"
 
 
+def test_aer_anchors_a_renamed_classical_only_while_loop():
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(1, 2)
+    selector, output = circuit.clbits
+    circuit.x(0)
+    circuit.measure(0, selector)
+    with circuit.while_loop((selector, 1)):
+        circuit.store(output, True)
+        circuit.store(selector, False)
+    loop = circuit.data[-1]
+    circuit.data[-1] = loop.replace(operation=loop.operation.copy("authored_loop"))
+
+    backend = aer.AerSimulator(max_parallel_threads=1)
+    (prepared,) = runner._prepare_aer_circuits(backend, [circuit])
+    # An unanchored loop can hang Aer's execution.
+    assert prepared.data[-1].operation.num_qubits == 1
+    assert runner.run_counts(backend, circuit, shots=8, seed_simulator=13) == {"10": 8}
+    assert circuit.data[-1].operation.name == "authored_loop"
+    assert circuit.data[-1].operation.num_qubits == 0
+
+
 def test_run_counts_recovers_loose_classical_slots():
     from qiskit import QuantumCircuit
     from qiskit.circuit import Clbit
@@ -909,6 +932,53 @@ def test_run_counts_keeps_qiskit_dit_validation():
 
     with pytest.raises(QiskitError, match="dit strings"):
         runner.run_counts(backend, circuit, shots=3)
+
+
+@pytest.mark.parametrize("renamed", ["measure", "store"])
+@pytest.mark.parametrize("in_branch", [False, True], ids=["direct", "branch"])
+def test_affected_aer_executes_renamed_native_readouts(renamed, in_branch):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import IfElseOp, Measure, Store
+    from qiskit.circuit.classical import expr
+
+    circuit = QuantumCircuit(2, 3)
+    measurement = Measure().to_mutable()
+    store = Store(expr.lift(circuit.clbits[1]), expr.lift(True))
+    operation = measurement if renamed == "measure" else store
+    operation.name = f"provider_{renamed}"
+
+    def readout(block):
+        block.x(0)
+        if renamed == "measure":
+            block.append(measurement, [0], [0], copy=False)
+            block.measure(0, 1)
+        else:
+            block.measure(0, 0)
+            block.append(store, copy=False)
+
+    if in_branch:
+        circuit.x(1)
+        circuit.measure(1, 2)
+        body = QuantumCircuit(circuit.qubits[:1], circuit.clbits[:2])
+        readout(body)
+        branch = IfElseOp((circuit.clbits[2], True), body)
+        circuit.append(branch, [0], [0, 1], copy=False)
+        authored = circuit.data[-1].operation.blocks[0]
+    else:
+        readout(circuit)
+        authored = circuit
+    authored_names = [entry.operation.name for entry in authored.data]
+    assert f"provider_{renamed}" in authored_names
+    original = circuit.copy()
+
+    counts = runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=8, seed_simulator=13
+    )
+
+    assert counts == {("111" if in_branch else "011"): 8}
+    assert circuit == original
+    assert [entry.operation.name for entry in authored.data] == authored_names
 
 
 @pytest.mark.parametrize(
@@ -1836,7 +1906,9 @@ def test_aer_wide_unsigned_register_order_uses_the_high_bits(
     assert circuit == original
 
 
-@pytest.mark.parametrize("operand", ["store-target", "store-value", "condition"])
+@pytest.mark.parametrize(
+    "operand", ["store-target", "store-value", "renamed-store", "condition"]
+)
 def test_affected_aer_rejects_remapped_classical_block_operands(monkeypatch, operand):
     aer = pytest.importorskip("qiskit_aer")
     from qiskit import QuantumCircuit
@@ -1847,8 +1919,13 @@ def test_affected_aer_rejects_remapped_classical_block_operands(monkeypatch, ope
     measured = QuantumCircuit(1, 3)
     measured.measure(0, 1)
     alternate = QuantumCircuit(1, 3)
-    if operand == "store-target":
+    if operand in {"store-target", "renamed-store"}:
         alternate.store(alternate.clbits[0], True)
+        if operand == "renamed-store":
+            entry = alternate.data[0]
+            alternate.data[0] = entry.replace(
+                operation=entry.operation.copy("provider_store")
+            )
     elif operand == "store-value":
         alternate.store(alternate.clbits[2], alternate.clbits[0])
     else:
@@ -2392,6 +2469,45 @@ def test_aer_reads_a_register_bit_at_runtime(control, index):
     assert circuit == original
 
 
+@pytest.mark.parametrize("control", ["if", "store", "switch"])
+@pytest.mark.parametrize("width", [4, 70])
+@pytest.mark.parametrize("selected", [0, 1])
+def test_aer_reads_a_computed_unsigned_bit_at_runtime(control, width, selected):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr, types
+
+    data = ClassicalRegister(width, "data")
+    selector = ClassicalRegister(1, "selector")
+    output = ClassicalRegister(1, "out")
+    circuit = QuantumCircuit(QuantumRegister(2), data, selector, output)
+    prefix = width - 2
+    value = 1 << prefix
+    circuit.store(data, value)
+    if selected:
+        circuit.x(0)
+    circuit.measure(0, selector[0])
+    address = expr.bit_or(expr.cast(selector, types.Uint(prefix.bit_length())), prefix)
+    read = expr.index(expr.bit_not(data), address)
+    if control == "store":
+        circuit.store(output[0], read)
+    else:
+        if control == "if":
+            with circuit.if_test(read):
+                circuit.x(1)
+        else:
+            with circuit.switch(read) as case:
+                with case(True):
+                    circuit.x(1)
+        circuit.measure(1, output[0])
+    original = circuit.copy()
+
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
+    ) == {f"{selected} {selected} {value:0{width}b}": 4}
+    assert circuit == original
+
+
 def test_aer_reads_a_register_bit_with_a_wide_masked_selector():
     aer = pytest.importorskip("qiskit_aer")
     from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
@@ -2493,6 +2609,41 @@ def test_aer_register_index_lowering_preserves_the_store_destination():
 
     assert store.lvalue == target
     assert not isinstance(store.rvalue, expr.Index)
+
+
+@pytest.mark.parametrize("selected", [0, 1])
+@pytest.mark.parametrize("write", [False, True])
+def test_aer_register_index_uses_correlated_selector_bits(selected, write):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr, types
+
+    data = ClassicalRegister(3, "data")
+    selector = ClassicalRegister(1, "selector")
+    output = ClassicalRegister(1, "out")
+    circuit = QuantumCircuit(QuantumRegister(1), data, selector, output)
+    initial = 0b100
+    circuit.store(data, initial)
+    if selected:
+        circuit.x(0)
+    circuit.measure(0, selector[0])
+    low = expr.cast(expr.logic_not(selector[0]), types.Uint(2))
+    high = expr.shift_left(expr.cast(selector[0], types.Uint(2)), 1)
+    # The two address bits are mutually exclusive. Three is unreachable.
+    address = expr.bit_or(low, high)
+    indexed = expr.index(data, address)
+    if write:
+        circuit.store(indexed, expr.logic_not(indexed))
+        expected = f"0 {selected} {initial ^ (1 << (selected + 1)):03b}"
+    else:
+        circuit.store(output[0], indexed)
+        expected = f"{selected} {selected} {initial:03b}"
+    original = circuit.copy()
+
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=8, seed_simulator=7
+    ) == {expected: 8}
+    assert circuit == original
 
 
 @pytest.mark.parametrize("index", [0, 1, 2, 3])

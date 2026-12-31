@@ -362,7 +362,10 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
         Exception: Whatever QPY raises for a circuit it cannot serialize;
             nothing is written then.
     """
-    circuits = circuit if isinstance(circuit, (list, tuple)) else (circuit,)
+    if isinstance(circuit, (list, tuple)):
+        # Keep validation, QPY data, and timing tied to the same ensemble.
+        circuit = tuple(circuit)
+    circuits = circuit if isinstance(circuit, tuple) else (circuit,)
     if not circuits:
         raise ValueError("Cache entries must contain one or more circuits")
     if not isinstance(meta, dict):

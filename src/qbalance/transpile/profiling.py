@@ -47,14 +47,14 @@ def make_callback(report: ProfileReport):
     """Return a pass-manager callback that records every pass into ``report``.
 
     Pass it as ``callback=`` to ``PassManager.run`` (or ``transpile``);
-    each call appends the pass's class name, run time and running index.
+    each call appends the pass's class name, run time and index in the report.
     """
 
     def _cb(**kwargs):
         """Append the pass Qiskit reports to ``report``."""
         pass_ = kwargs.get("pass_")
         t = float(kwargs.get("time", 0.0))
-        idx = int(kwargs.get("count", -1))
+        idx = len(report.passes)
         name = (
             getattr(pass_, "__class__", type(pass_)).__name__
             if pass_ is not None

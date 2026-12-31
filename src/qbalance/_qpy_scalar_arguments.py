@@ -8,7 +8,8 @@
 
 from __future__ import annotations
 
-from math import isnan
+import sys
+from math import inf, isnan
 from typing import Any
 
 import numpy as np
@@ -46,7 +47,86 @@ _NUMPY_SCALARS = {
 }
 
 
+def _without_array_padding(value: np.ndarray) -> np.ndarray:
+    """Zero unused x87 storage bytes before serializing a fingerprint."""
+    if (
+        not value.size
+        or value.dtype.type not in (np.longdouble, np.clongdouble)
+        or sys.byteorder != "little"
+        or np.finfo(np.longdouble).nmant != 63
+    ):
+        return value
+    real_width = np.dtype(np.longdouble).itemsize
+    if real_width not in (12, 16):
+        return value
+    order = "F" if value.flags.f_contiguous and not value.flags.c_contiguous else "C"
+    payload = bytearray(value.tobytes(order=order))
+    components = np.frombuffer(payload, dtype=np.uint8).reshape(-1, real_width)
+    # Byte swapping reverses the storage of each real or imaginary component.
+    padding = slice(10, None) if value.dtype.isnative else slice(0, real_width - 10)
+    components[:, padding] = 0
+    return np.frombuffer(payload, dtype=value.dtype).reshape(value.shape, order=order)
+
+
+def _longdouble_nan_masks() -> tuple[int, int, int, int]:
+    """Get the encoded byte count, sign, quiet NaN, and infinity bits."""
+    limits = np.finfo(np.longdouble)
+    fraction_bits = int(limits.nmant)
+    layout = {52: (11, 8), 63: (15, 10), 112: (15, 16)}.get(fraction_bits)
+    if layout is None:
+        raise ValueError(_LONGDOUBLE_PRECISION)
+    exponent_bits, width = layout
+    itemsize = np.dtype(np.longdouble).itemsize
+    padded_x87 = (
+        fraction_bits == 63 and sys.byteorder == "little" and itemsize in (12, 16)
+    )
+    if limits.maxexp != 1 << (exponent_bits - 1) or (
+        itemsize != width and not padded_x87
+    ):
+        raise ValueError(_LONGDOUBLE_PRECISION)
+    # The x87 format stores its integer bit explicitly, even for NaNs.
+    integer_bit = int(fraction_bits == 63)
+    exponent = ((1 << exponent_bits) - 1) << (fraction_bits + integer_bit)
+    infinity_bits = exponent | (integer_bit << fraction_bits)
+    return width, 1 << (8 * width - 1), 1 << (fraction_bits - 1), infinity_bits
+
+
+def _encode_longdouble_nan(value: np.longdouble) -> str:
+    width, sign, quiet, infinity = _longdouble_nan_masks()
+    bits = int.from_bytes(value.tobytes()[:width], sys.byteorder)
+    fraction = (quiet << 1) - 1
+    if bits & ~(sign | fraction) != infinity:
+        raise ValueError(_LONGDOUBLE_PRECISION)
+    marker = "qnan" if bits & quiet else "snan"
+    prefix = "-" if bits & sign else ""
+    return f"{prefix}{marker}:{bits & (quiet - 1):x}"
+
+
+def _decode_longdouble_nan(marker: str, text: str) -> np.longdouble:
+    if marker not in ("qnan", "-qnan", "snan", "-snan"):
+        raise ValueError(_INVALID)
+    signaling = marker.endswith("snan")
+    try:
+        payload = int(text, 16)
+    except ValueError as error:
+        raise ValueError(_INVALID) from error
+    if payload < 0 or f"{payload:x}" != text or (signaling and not payload):
+        raise ValueError(_INVALID)
+    width, sign, quiet, infinity = _longdouble_nan_masks()
+    if payload >= quiet:
+        raise ValueError(_LONGDOUBLE_PRECISION)
+    bits = infinity | payload | (0 if signaling else quiet)
+    if marker.startswith("-"):
+        bits |= sign
+    raw = bits.to_bytes(width, sys.byteorder).ljust(
+        np.dtype(np.longdouble).itemsize, b"\0"
+    )
+    return np.frombuffer(raw, dtype=np.longdouble)[0]
+
+
 def _encode_longdouble(value: np.longdouble) -> str:
+    if np.isnan(value):
+        return _encode_longdouble_nan(value)
     if np.isinf(value):
         return "-inf" if np.signbit(value) else "inf"
     numerator, denominator = value.as_integer_ratio()
@@ -60,6 +140,9 @@ def _encode_longdouble(value: np.longdouble) -> str:
 
 
 def _decode_longdouble(payload: str) -> np.longdouble:
+    marker, separator, bits = payload.partition(":")
+    if separator:
+        return _decode_longdouble_nan(marker, bits)
     if payload in ("inf", "-inf"):
         return np.longdouble(payload)
     try:
@@ -86,6 +169,26 @@ def _decode_longdouble(payload: str) -> np.longdouble:
     return result
 
 
+def _gate_integer_carrier(value: int) -> float:
+    """Keep a numeric gate argument when QPY's integer field is too small."""
+    try:
+        return float(value)
+    except OverflowError:
+        return inf if value > 0 else -inf
+
+
+def _gate_longdouble_carrier(value: np.longdouble) -> float:
+    # Avoid narrowing a signaling NaN when the sidecar holds its exact bits.
+    return float("nan") if np.isnan(value) else float(value)
+
+
+def _decode_wide_integer(text: str) -> int:
+    result = int(text, 16)
+    if hex(result) != text or -_SIGNED_LIMIT <= result < _SIGNED_LIMIT:
+        raise ValueError(_INVALID)
+    return result
+
+
 def encode_scalar_argument(
     value: Any,
     *,
@@ -93,7 +196,11 @@ def encode_scalar_argument(
     wide_integers: bool = False,
     legacy_registers: bool = False,
     direct_argument: bool = False,
+    numeric_gate: bool = False,
+    fingerprint: bool = False,
 ) -> tuple[Any, list[Any] | None]:
+    if fingerprint and wide_integers and type(value) is np.ndarray:
+        value = _without_array_padding(value)
     if (
         rust_writer
         and direct_argument
@@ -107,6 +214,8 @@ def encode_scalar_argument(
     if type(value) is bool:
         return value, ["bool", value]
     if type(value) is int:
+        if numeric_gate and not -_SIGNED_LIMIT <= value < _SIGNED_LIMIT:
+            return _gate_integer_carrier(value), ["gate_wide_int", hex(value)]
         if wide_integers:
             if not -_SIGNED_LIMIT <= value < _SIGNED_LIMIT:
                 # QPY integers have a signed 64-bit field. Hexadecimal strings
@@ -140,18 +249,19 @@ def encode_scalar_argument(
             ["numpy_integer_alias", name],
         )
     if (
-        wide_integers
+        (wide_integers or numeric_gate)
         and type(value) is np.longdouble
         and type(value) is not np.float64
-        and not np.isnan(value)
     ):
         # Native longdouble bytes can include ABI-specific padding.
-        return _encode_longdouble(value), ["numpy_longdouble"]
+        payload = _encode_longdouble(value)
+        if numeric_gate:
+            return _gate_longdouble_carrier(value), ["gate_longdouble", payload]
+        return payload, ["numpy_longdouble"]
     if (
         wide_integers
         and type(value) is np.clongdouble
         and type(value) is not np.complex128
-        and not np.isnan(value)
     ):
         real = _encode_longdouble(value.real)
         imaginary = _encode_longdouble(value.imag)
@@ -211,11 +321,19 @@ def decode_scalar_argument(
     if (
         not isinstance(record, list)
         or not record
-        or (numpy_float_only and record[0] != "numpy")
+        or (numpy_float_only and record[0] not in ("numpy", "gate_longdouble"))
     ):
         raise ValueError(_INVALID)
     if record == ["numpy_longdouble"] and type(value) is str:
         return _decode_longdouble(value)
+    if len(record) == 2 and record[0] == "gate_longdouble":
+        payload = record[1]
+        if type(value) is not float or type(payload) is not str:
+            raise ValueError(_INVALID)
+        real = _decode_longdouble(payload)
+        if value.hex() != _gate_longdouble_carrier(real).hex():
+            raise ValueError(_INVALID)
+        return real
     if record == ["numpy_clongdouble"] and type(value) is str:
         real, separator, imaginary = value.partition(",")
         if not separator:
@@ -244,8 +362,10 @@ def decode_scalar_argument(
                     raise ValueError(_INVALID)
                 return result
             case ["wide_int"] if type(value) is str:
-                result = int(value, 16)
-                if hex(result) != value or -_SIGNED_LIMIT <= result < _SIGNED_LIMIT:
+                return _decode_wide_integer(value)
+            case ["gate_wide_int", str() as digits] if type(value) is float:
+                result = _decode_wide_integer(digits)
+                if value.hex() != _gate_integer_carrier(result).hex():
                     raise ValueError(_INVALID)
                 return result
             case ["numpy", str() as dtype_name, str() as encoded]:

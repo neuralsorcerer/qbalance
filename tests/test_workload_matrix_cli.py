@@ -224,7 +224,7 @@ def test_cutting_and_workload_and_matrix_and_cli(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "load_dataset", lambda d: ds)
 
     class DummyBW:
-        def save(self, out, overwrite=False):
+        def save(self, out, overwrite=False, *, _check_destination=None):
 
             _ = (out, overwrite)
 
@@ -350,7 +350,7 @@ def test_cli_full_commands(monkeypatch, tmp_path):
     monkeypatch.setattr(ds, "load_circuits", lambda: [_Circ()])
 
     class BW:
-        def save(self, out, overwrite=False):
+        def save(self, out, overwrite=False, *, _check_destination=None):
 
             _ = (out, overwrite)
 
@@ -1403,7 +1403,7 @@ def test_cli_seed_and_cache_options_forwarded(monkeypatch, tmp_path):
     adjust_kwargs = {}
 
     class BW:
-        def save(self, out, overwrite=False):
+        def save(self, out, overwrite=False, *, _check_destination=None):
             _ = (out, overwrite)
 
         def summary(self):

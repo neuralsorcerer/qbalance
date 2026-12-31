@@ -123,6 +123,7 @@ def test_remaining_branch_coverage(monkeypatch, tmp_path):
             SCHEDULING_DURATIONS="qbalance_scheduling_durations",
             preserve_padding_clbits=lambda pm: None,
             record_preset_scheduling_durations=lambda pm: None,
+            schedule_typed_operations=lambda scheduler: None,
         ),
     )
     assert suppression.build_dd_pass_manager(BNoTarget())
@@ -565,14 +566,15 @@ def test_compile_overwrite_refuses_to_delete_the_source_dataset(tmp_path):
 
 
 @pytest.mark.parametrize("overwrite", [False, True])
-@pytest.mark.parametrize("change_cwd", [False, True], ids=["same-cwd", "changed-cwd"])
+@pytest.mark.parametrize("backend_change", [None, "cwd", "source"])
 def test_compile_preserves_qasm_includes_that_its_output_would_shadow(
-    tmp_path, monkeypatch, overwrite, change_cwd
+    tmp_path, monkeypatch, overwrite, backend_change
 ):
+    from qiskit import QuantumCircuit
     from typer.testing import CliRunner
 
     from qbalance import backends
-    from qbalance.dataset import DATASET_INDEX, load_dataset
+    from qbalance.dataset import DATASET_INDEX, load_dataset, save_dataset
 
     monkeypatch.chdir(tmp_path)
     source = tmp_path / "source"
@@ -591,22 +593,42 @@ def test_compile_preserves_qasm_includes_that_its_output_would_shadow(
         encoding="ascii",
     )
     original = load_dataset(source).load_circuits()
+    requested_source = source
+    alternate_source = tmp_path / "replacement"
+    if backend_change == "source":
+        requested_source = tmp_path / "linked-source"
+        try:
+            requested_source.symlink_to(source, target_is_directory=True)
+        except (NotImplementedError, OSError):
+            pytest.skip("directory symlinks are not available")
+        save_dataset(alternate_source, [QuantumCircuit(1)])
     destination = tmp_path / "generated"
-    arguments = ["compile", str(source), "-b", "fake:generic:2", "-o", "generated"]
+    arguments = [
+        "compile",
+        str(requested_source),
+        "-b",
+        "fake:generic:2",
+        "-o",
+        "generated",
+    ]
     if overwrite:
         destination.mkdir()
         (destination / "prior.txt").write_text("previous output", encoding="ascii")
         arguments.append("--overwrite")
-    if change_cwd:
+    if backend_change is not None:
         alternate = tmp_path / "backend-working-directory"
         alternate.mkdir()
         resolve_backend = backends.resolve_backend
 
-        def resolve_from_another_directory(spec):
-            monkeypatch.chdir(alternate)
+        def resolve_after_change(spec):
+            if backend_change == "cwd":
+                monkeypatch.chdir(alternate)
+            else:
+                requested_source.unlink()
+                requested_source.symlink_to(alternate_source, target_is_directory=True)
             return resolve_backend(spec)
 
-        monkeypatch.setattr(backends, "resolve_backend", resolve_from_another_directory)
+        monkeypatch.setattr(backends, "resolve_backend", resolve_after_change)
 
     result = CliRunner().invoke(cli.app, arguments, env={"COLUMNS": "220"})
 
@@ -1863,6 +1885,86 @@ def test_adjust_refuses_output_that_would_remove_cache_path(
     assert "Choose a --cache-root outside the output directory" in _plain(result.output)
     assert cache_root.samefile(external)
     assert prior.read_text(encoding="utf-8") == "{}"
+
+
+@pytest.mark.parametrize("redirected", ["output-parent", "compile-cache", "staging"])
+def test_adjust_preserves_compile_cache_after_directory_links_move(
+    tmp_path, monkeypatch, redirected
+):
+    from qiskit import QuantumCircuit
+    from typer.testing import CliRunner
+
+    from qbalance import utils
+    from qbalance.dataset import save_dataset
+
+    source = QuantumCircuit(1, name="trial")
+    source.x(0)
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    output = tmp_path / "at-risk" / "balanced"
+    cache_root = output / "compile-cache"
+    cache_dir = cache_root / "cache"
+    cache_dir.mkdir(parents=True)
+    previous = cache_dir / "previous"
+    previous.write_bytes(b"previous cache data")
+    original_dir = tmp_path / "original"
+    original_dir.mkdir()
+    alias = tmp_path / "alias"
+    new_target = output.parent if redirected == "output-parent" else cache_root
+    try:
+        alias.symlink_to(original_dir, target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip("directory symlinks are not available")
+
+    def redirect_link():
+        alias.unlink()
+        alias.symlink_to(new_target, target_is_directory=True)
+
+    if redirected == "staging":
+        create_staging = utils._create_temporary_directory
+
+        def create_and_redirect(parent, **kwargs):
+            stage = create_staging(parent, **kwargs)
+            if parent == output.parent:
+                redirect_link()
+            return stage
+
+        monkeypatch.setattr(utils, "_create_temporary_directory", create_and_redirect)
+    else:
+        resolve_backend = wl.resolve_backend
+
+        def resolve_and_redirect(spec):
+            redirect_link()
+            return resolve_backend(spec)
+
+        monkeypatch.setattr(wl, "resolve_backend", resolve_and_redirect)
+
+    requested_output = alias / output.name if redirected == "output-parent" else output
+    requested_cache = cache_root if redirected == "output-parent" else alias
+    response = CliRunner().invoke(
+        cli.app,
+        [
+            "adjust",
+            str(dataset.root),
+            "-b",
+            "fake:generic:2",
+            "-o",
+            str(requested_output),
+            "--cache-root",
+            str(requested_cache),
+            "--max-candidates",
+            "1",
+            "--overwrite",
+        ],
+        env={"COLUMNS": "220"},
+    )
+
+    assert previous.read_bytes() == b"previous cache data"
+    assert not (output / "results.json").exists()
+    assert response.exit_code == 2, response.exception
+    assert "Choose a --cache-root outside the output directory" in _plain(
+        response.output
+    )
+    assert list(output.parent.iterdir()) == [output]
 
 
 @pytest.mark.parametrize("error", [OSError, RuntimeError])

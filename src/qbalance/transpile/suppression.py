@@ -17,11 +17,13 @@ from qbalance.errors import OptionalDependencyError, QBalanceError
 from qbalance.logging import get_logger
 from qbalance.transpile.noise_aware_layout import (
     _gate_registration_supported,
+    _physical_qubit_count,
     _registered_gate_names,
     _target_gate_alias,
 )
 from qbalance.utils import (
     QISKIT_MAX_SEED,
+    _is_measurement,
     _replace_control_flow_blocks,
     bit_index,
     finite_float_or_none,
@@ -329,7 +331,11 @@ def build_twirl_translator(basis: list[str], target: Any = None) -> Any:
 
 
 def _translate_nested_paulis(
-    circuit: Any, target: Any, aliases: Mapping[str, list[str]], translator: Any
+    circuit: Any,
+    target: Any,
+    aliases: Mapping[str, list[str]],
+    translator: Any,
+    **run_options: Any,
 ) -> Any | None:
     """Translate Pauli leaves separately when Qiskit misreads block wire indices."""
     from qiskit import QuantumCircuit
@@ -354,7 +360,9 @@ def _translate_nested_paulis(
         physical.append(operation, [wire])
         replacement = None
         if _first_unsupported_gate(physical, target, aliases) is not None:
-            translated = _realize_target_x(translator.run(physical), target, aliases)
+            translated = _realize_target_x(
+                translator.run(physical, **run_options), target, aliases
+            )
             if _first_unsupported_gate(translated, target, aliases) is None and all(
                 entry.qubits == (translated.qubits[wire],) and not entry.clbits
                 for entry in translated.data
@@ -417,13 +425,18 @@ def _translate_nested_paulis(
 
 
 def translate_twirled_instances(
-    instances: list[Any], target: Any, *, transform: str
+    instances: list[Any],
+    target: Any,
+    *,
+    transform: str,
+    callback: Callable[..., None] | None = None,
 ) -> list[Any]:
     """Synthesize and verify off-target gates in the given physical circuits."""
     if not callable(getattr(target, "instruction_supported", None)):
         return instances
 
     aliases = _registered_gate_names(target)
+    run_options = {} if callback is None else {"callback": callback}
     translator = None
     for index, instance in enumerate(instances):
         if _first_unsupported_gate(instance, target, aliases) is None:
@@ -437,10 +450,12 @@ def translate_twirled_instances(
         if translator is None:
             translator = build_twirl_translator(sorted(target.operation_names), target)
         try:
-            translated = translator.run(instance)
+            translated = translator.run(instance, **run_options)
         except Exception as exc:
             recovered = (
-                _translate_nested_paulis(instance, target, aliases, translator)
+                _translate_nested_paulis(
+                    instance, target, aliases, translator, **run_options
+                )
                 if transform == "Pauli twirl"
                 else None
             )
@@ -456,7 +471,9 @@ def translate_twirled_instances(
                 unsupported = _first_unsupported_gate(translated, target, aliases)
         if unsupported is not None:
             recovered = (
-                _translate_nested_paulis(instance, target, aliases, translator)
+                _translate_nested_paulis(
+                    instance, target, aliases, translator, **run_options
+                )
                 if transform == "Pauli twirl"
                 else None
             )
@@ -471,7 +488,12 @@ def translate_twirled_instances(
 
 
 def apply_pauli_twirling(
-    circuit: Any, num_twirls: int = 1, seed: Optional[int] = None, target: Any = None
+    circuit: Any,
+    num_twirls: int = 1,
+    seed: Optional[int] = None,
+    target: Any = None,
+    *,
+    callback: Callable[..., None] | None = None,
 ) -> List[Any]:
     """Return ``num_twirls`` Pauli-twirled copies of ``circuit``.
 
@@ -486,6 +508,7 @@ def apply_pauli_twirling(
         seed (default: None): Unsigned 64-bit integer seed of the Pauli draws.
         target (default: None): Target whose native gates the inserted
             Paulis are synthesized into.
+        callback (default: None): Pass manager callback for any basis translation.
 
     Returns:
         The twirled circuits, as a list even for one copy.
@@ -524,7 +547,9 @@ def apply_pauli_twirling(
     else:
         out = pauli_twirl_2q_gates(circuit, **options)
     instances = out if isinstance(out, list) else [out]
-    instances = translate_twirled_instances(instances, target, transform="Pauli twirl")
+    instances = translate_twirled_instances(
+        instances, target, transform="Pauli twirl", callback=callback
+    )
     starts = getattr(circuit, "op_start_times", None)
     scheduled = starts is not None and len(starts) == len(circuit.data)
     for index, instance in enumerate(instances):
@@ -645,17 +670,24 @@ def _target_dd_qubits(
 
     from qiskit.transpiler.exceptions import TranspilerError
 
-    if durations is None:
-        from qbalance.transpile._dd_padding import prepare_global_target_durations
+    from qbalance.transpile._dd_padding import (
+        dd_pulse_duration,
+        has_conflicting_delay_registration,
+        prepare_global_target_durations,
+    )
 
+    if has_conflicting_delay_registration(target):
+        return []
+    if durations is None:
         prepare_global_target_durations(target)
         durations = get_durations()
-    dt = durations.dt
+    unit = "dt" if durations.dt is None else "s"
+    tick = 1.0 if durations.dt is None else durations.dt
     alignment = getattr(target, "pulse_alignment", 1)
-    if dt is None or not isfinite(dt) or dt <= 0 or alignment <= 0:
+    if not isfinite(tick) or tick <= 0 or alignment <= 0:
         return []
 
-    pulse_names = {_gate_name(gate) for gate in pulses}
+    timed_pulses = {_gate_name(gate): gate for gate in pulses}.values()
     eligible = []
     for q in range(num_qubits):
         if not supports(operation_name="delay", qargs=(q,)):
@@ -669,12 +701,59 @@ def _target_dd_qubits(
         ):
             continue
         try:
-            lengths = [durations.get(name, q, unit="s") for name in pulse_names]
+            lengths = [
+                dd_pulse_duration(durations, gate, q, unit) for gate in timed_pulses
+            ]
         except TranspilerError:
             continue
-        if all(_aligned_pulse_duration(length, dt, alignment) for length in lengths):
+        if all(_aligned_pulse_duration(length, tick, alignment) for length in lengths):
             eligible.append(q)
     return eligible
+
+
+def _legacy_dd_qubits(
+    durations: Any, pulses: List[Any], num_qubits: int | None
+) -> list[int] | None:
+    """Find the wires with usable DD timings when there is no Target."""
+    if durations is None:
+        return None
+
+    from qiskit.transpiler import InstructionDurations
+    from qiskit.transpiler.exceptions import TranspilerError
+
+    from qbalance.transpile._dd_padding import (
+        dd_pulse_calibration_wires,
+        dd_pulse_duration,
+    )
+
+    if not isinstance(durations, InstructionDurations):
+        return None
+    unit = "dt" if durations.dt is None else "s"
+    tick = 1.0 if durations.dt is None else durations.dt
+    if not isfinite(tick) or tick <= 0:
+        return []
+
+    timed_pulses = {_gate_name(gate): gate for gate in pulses}
+
+    def timed(wire: int) -> bool:
+        try:
+            return all(
+                _aligned_pulse_duration(
+                    dd_pulse_duration(durations, gate, wire, unit), tick, 1
+                )
+                for gate in timed_pulses.values()
+            )
+        except TranspilerError:
+            return False
+
+    if num_qubits is not None:
+        return [wire for wire in range(num_qubits) if timed(wire)]
+
+    local_wires = dd_pulse_calibration_wires(durations, timed_pulses)
+    # The lookup of a nonphysical wire only succeeds for a global row.
+    if timed(-1) and all(map(timed, local_wires)):
+        return None
+    return [wire for wire in sorted(local_wires) if timed(wire)]
 
 
 def _compatible_dd_sequence(
@@ -682,19 +761,23 @@ def _compatible_dd_sequence(
     supported_ops: set[str],
     target: Any = None,
     durations: Any = None,
+    *,
+    num_qubits: int | None = None,
 ) -> List[Any]:
     """Return a DD sequence that can be represented by the target basis."""
-    if not supported_ops:
-        return dd_seq
-
     instruction_supported = getattr(target, "instruction_supported", None)
-    num_qubits = getattr(target, "num_qubits", None)
+    if target is not None:
+        num_qubits = getattr(target, "num_qubits", None)
 
     def supported(gates: List[Any]) -> bool:
         names = {_gate_name(gate) for gate in gates}
-        if not names <= supported_ops:
+        if supported_ops and not names <= supported_ops:
             return False
-        timed_qubits = _target_dd_qubits(target, gates, durations)
+        timed_qubits = (
+            _legacy_dd_qubits(durations, gates, num_qubits)
+            if target is None
+            else _target_dd_qubits(target, gates, durations)
+        )
         if timed_qubits is not None:
             return bool(timed_qubits)
         if not callable(instruction_supported) or num_qubits is None:
@@ -749,6 +832,7 @@ def _dd_clock_durations(target: Any, durations: Any) -> tuple[Any, bool]:
     from qbalance.transpile._dd_padding import (
         prepare_global_target_durations,
         target_overrides_durations,
+        with_target_tick_clock,
     )
 
     if durations is None:
@@ -758,6 +842,9 @@ def _dd_clock_durations(target: Any, durations: Any) -> tuple[Any, bool]:
         selected = durations
 
     dt = getattr(target, "dt", None)
+    clocked = with_target_tick_clock(selected, dt)
+    if clocked is not selected:
+        return clocked, True
     if (
         type(selected) is InstructionDurations
         and selected.dt is None
@@ -774,7 +861,11 @@ def _dd_clock_durations(target: Any, durations: Any) -> tuple[Any, bool]:
 
 
 def resolve_dd_sequence(
-    backend: Any, sequence: str = "XY4", *, durations: Any = None
+    backend: Any,
+    sequence: str = "XY4",
+    *,
+    durations: Any = None,
+    num_qubits: int | None = None,
 ) -> List[Any]:
     """Return the DD gates ``build_dd_pass_manager`` pads idle time with.
 
@@ -784,7 +875,16 @@ def resolve_dd_sequence(
     dd_seq = _dd_sequence(sequence)
     target = getattr(backend, "target", None)
     if target is None:
-        return _compatible_dd_sequence(dd_seq, _backend_basis_gates(backend))
+        if durations is None:
+            durations = _backend_instruction_durations(backend)
+        if durations is not None and num_qubits is None:
+            num_qubits = _physical_qubit_count(backend, target)
+        return _compatible_dd_sequence(
+            dd_seq,
+            _backend_basis_gates(backend),
+            durations=durations,
+            num_qubits=num_qubits,
+        )
     durations, _ = _dd_clock_durations(target, durations)
     return _compatible_dd_sequence(dd_seq, _operation_names(target), target, durations)
 
@@ -834,7 +934,9 @@ def build_timing_pass_manager(target: Any, *, durations: Any = None) -> Any:
         pad_with_durations,
         prepare_global_target_durations,
         prepare_stock_padding,
+        schedule_typed_operations,
         target_overrides_durations,
+        with_target_tick_clock,
     )
 
     prepare_global_target_durations(target)
@@ -846,12 +948,16 @@ def build_timing_pass_manager(target: Any, *, durations: Any = None) -> Any:
                 # PadDelay otherwise reads Target properties directly, which
                 # need not match the effective table used by the scheduler.
                 durations = target_durations
-    if isinstance(durations, InstructionDurations):
+    durations = with_target_tick_clock(durations, getattr(target, "dt", None))
+    if isinstance(durations, InstructionDurations) and not isinstance(
+        durations, BoundScheduleDurations
+    ):
         durations = BoundScheduleDurations(durations)
 
     scheduler = ALAPScheduleAnalysis(
         durations=durations, target=target if durations is None else None
     )
+    schedule_typed_operations(scheduler)
     aliases, restore = _target_alias_passes(
         target, scheduler_durations=scheduler.durations
     )
@@ -866,7 +972,11 @@ def build_timing_pass_manager(target: Any, *, durations: Any = None) -> Any:
 
 
 def build_dd_pass_manager(
-    backend: Any, sequence: str = "XY4", *, durations: Any = None
+    backend: Any,
+    sequence: str = "XY4",
+    *,
+    durations: Any = None,
+    num_qubits: int | None = None,
 ) -> Any:
     """Build the pass manager that pads a compiled circuit's idle time with DD.
 
@@ -880,6 +990,7 @@ def build_dd_pass_manager(
             durations and basis gates) the scheduling uses.
         sequence (default: 'XY4'): Requested DD sequence: ``XY4``, ``XX``
             or ``YY``.
+        num_qubits: Width of the physical circuit when there is no Target.
 
     Returns:
         The pass manager.
@@ -908,22 +1019,53 @@ def build_dd_pass_manager(
     # table and fails for BackendV2 implementations such as GenericBackendV2.
     target = getattr(backend, "target", None)
     durations, check_tick_conversion = _dd_clock_durations(target, durations)
-    dd_seq = resolve_dd_sequence(backend, sequence, durations=durations)
     if target is None:
         # Older backends may only expose a basis-gate list.  Keep translator
         # behavior when a basis is available; otherwise skip translation rather
         # than constructing a guaranteed-invalid empty-basis translator.
         basis = sorted(_backend_basis_gates(backend))
-        durations = _backend_instruction_durations(backend)
-        schedule_pass = _make_pass(ALAPScheduleAnalysis, durations, durations=durations)
+        if durations is None:
+            durations = _backend_instruction_durations(backend)
+        if durations is not None and num_qubits is None:
+            num_qubits = _physical_qubit_count(backend, target)
+        dd_seq = _compatible_dd_sequence(
+            _dd_sequence(sequence),
+            set(basis),
+            durations=durations,
+            num_qubits=num_qubits,
+        )
+        qubits = _legacy_dd_qubits(durations, dd_seq, num_qubits)
+        if qubits == []:
+            raise QBalanceError("No backend qubit can schedule the DD sequence")
+        schedule_durations = pulse_durations = durations
+        use_effective_durations = qubits is not None or bool(
+            getattr(durations, "duration_by_name_qubits_params", None)
+        )
+        if use_effective_durations:
+            from qbalance.transpile._dd_padding import (
+                BoundScheduleDurations,
+                dd_pulse_durations,
+                pad_with_durations,
+            )
+
+            schedule_durations = BoundScheduleDurations(durations)
+            pulse_durations = dd_pulse_durations(durations, dd_seq, qubits)
+        schedule_pass = _make_pass(
+            ALAPScheduleAnalysis, schedule_durations, durations=schedule_durations
+        )
+        padding_options = {} if qubits is None else {"qubits": qubits}
         dd_pass = _make_pass(
             PadDynamicalDecoupling,
-            durations,
+            pulse_durations,
             dd_seq,
-            durations=durations,
+            durations=pulse_durations,
             dd_sequence=dd_seq,
+            **padding_options,
         )
+        if use_effective_durations:
+            pad_with_durations(dd_pass, schedule_durations)
     else:
+        dd_seq = resolve_dd_sequence(backend, sequence, durations=durations)
         basis = sorted(_operation_names(target))
         qubits = _target_dd_qubits(target, dd_seq, durations)
         if qubits == []:
@@ -960,7 +1102,11 @@ def build_dd_pass_manager(
             )
             schedule_pass = ALAPScheduleAnalysis(durations=schedule_durations)
             dd_pass = pad(
-                durations=dd_pulse_durations(durations, dd_seq, qubits),
+                durations=(
+                    durations
+                    if qubits is None
+                    else dd_pulse_durations(durations, dd_seq, qubits)
+                ),
                 dd_sequence=dd_seq,
                 pulse_alignment=target.pulse_alignment,
                 **padding_options,
@@ -968,6 +1114,9 @@ def build_dd_pass_manager(
             dd_pass.target = target
             pad_with_durations(dd_pass, schedule_durations)
 
+    from qbalance.transpile._dd_padding import schedule_typed_operations
+
+    schedule_typed_operations(schedule_pass)
     aliases, restore = _target_alias_passes(target)
     pm = PassManager()
     if aliases:
@@ -1005,7 +1154,11 @@ def build_dd_pass_manager(
 
 
 def run_dd_pass_manager(
-    pass_manager: Any, circuit: Any, sequence: List[Any]
+    pass_manager: Any,
+    circuit: Any,
+    sequence: List[Any],
+    *,
+    callback: Callable[..., None] | None = None,
 ) -> Tuple[Any, bool]:
     """Schedule and pad one circuit, and report whether DD added any pulses."""
     pulse_names = {_gate_name(gate) for gate in sequence}
@@ -1014,6 +1167,8 @@ def run_dd_pass_manager(
 
     def observe_padding(**kwargs: Any) -> None:
         nonlocal before, applied
+        if callback is not None:
+            callback(**kwargs)
         pass_name = type(kwargs.get("pass_")).__name__
         if pass_name not in {
             "ALAPScheduleAnalysis",
@@ -1072,8 +1227,6 @@ def apply_measurement_twirling(
         # Appending an X after the measurement would not flip the result.
         return circuit.copy(), flip_map
 
-    from qiskit.circuit import Measure, Operation
-
     # Measurement twirling is only semantics-preserving for the terminal
     # measurement block when correction is represented as a final count-key
     # permutation. Mid-circuit measurements may feed classical control flow or
@@ -1084,8 +1237,7 @@ def apply_measurement_twirling(
     flipped = set()
     for index, (inst, qargs, cargs) in enumerate(data):
         should_twirl = (
-            getattr(inst, "name", "") == "measure"
-            and (isinstance(inst, Measure) or not isinstance(inst, Operation))
+            _is_measurement(inst)
             and len(qargs) == 1
             and len(cargs) == 1
             and is_terminal_measurement(data, index)
@@ -1096,7 +1248,14 @@ def apply_measurement_twirling(
 
     if not flipped:
         # Appending the same instructions to an empty copy clears its duration.
-        return circuit.copy(), flip_map
+        qc = circuit.copy()
+        for index, (inst, _, _) in enumerate(data):
+            if _is_measurement(inst) and inst.name != "measure":
+                # Qiskit's copy can repack a renamed native measurement.
+                entry = qc.data[index]
+                if entry.operation.name != inst.name:
+                    qc.data[index] = entry.replace(operation=inst.copy())
+        return qc, flip_map
 
     qc = copy_empty_like()
     for index, (inst, qargs, cargs) in enumerate(data):

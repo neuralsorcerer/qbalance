@@ -27,6 +27,7 @@ from qbalance.transpile.noise_aware_layout import (
 )
 from qbalance.transpile.profiling import ProfileReport, make_callback
 from qbalance.transpile.suppression import (
+    _backend_instruction_durations,
     _first_unsupported_gate,
     _restore_layout,
     _target_alias_passes,
@@ -576,7 +577,9 @@ def _run_compilation(
         from qbalance.transpile._dd_padding import record_preset_scheduling_durations
 
         def run(manager: Any) -> Any:
-            record_preset_scheduling_durations(manager)
+            dt = getattr(target, "dt", None)
+            clock = {} if dt is None else {"dt": dt}
+            record_preset_scheduling_durations(manager, **clock)
             return manager.run(circuit, **run_options)
 
         pm = _generate_pm(backend, spec, **options)
@@ -983,12 +986,12 @@ def _retry_ordered_layouts(
     return None
 
 
-def _translate_measurement_flips(circuit: Any, backend: Any) -> Any:
+def _translate_measurement_flips(circuit: Any, backend: Any, **run_options: Any) -> Any:
     """Synthesize inserted X gates when the physical qubits require another basis."""
     target = getattr(backend, "target", None)
     if callable(getattr(target, "instruction_supported", None)):
         return translate_twirled_instances(
-            [circuit], target, transform="measurement twirl"
+            [circuit], target, transform="measurement twirl", **run_options
         )[0]
 
     basis = _backend_basis_gates(backend, target)
@@ -996,7 +999,7 @@ def _translate_measurement_flips(circuit: Any, backend: Any) -> Any:
         return circuit
 
     translator = build_twirl_translator(basis, target)
-    return _restore_layout(translator.run(circuit), circuit)
+    return _restore_layout(translator.run(circuit, **run_options), circuit)
 
 
 def _needs_timing_rebuild(
@@ -1166,12 +1169,15 @@ def compile_ensemble(
                 num_twirls=count,
                 seed=spec.seed_suppression,
                 target=target,
+                **run_options,
             )
             if target is None:
                 # Without a Target the inserted Paulis are not synthesized to
                 # the backend basis; re-translate so every instance still runs.
                 retranslate = _generate_stage_pm(backend, spec)
-                twirled = [retranslate.run(instance) for instance in twirled]
+                twirled = [
+                    retranslate.run(instance, **run_options) for instance in twirled
+                ]
             instances = [_restore_layout(instance, compiled) for instance in twirled]
         except Exception as e:
             # Continuing untwirled would report -- and let selection pick -- a
@@ -1185,13 +1191,18 @@ def compile_ensemble(
     dd_pm = None
     timing_pm = None
     dd_sequence: List[Any] = []
+    dd_durations = scheduling_options.get("durations")
     if spec.dynamical_decoupling:
         try:
-            dd_sequence = resolve_dd_sequence(
-                backend, spec.dd_sequence, **scheduling_options
-            )
+            dd_options = dict(scheduling_options)
+            if target is None:
+                dd_options["num_qubits"] = getattr(compiled, "num_qubits", None)
+                dd_durations = _backend_instruction_durations(backend)
+                if dd_durations is not None:
+                    dd_options["durations"] = dd_durations
+            dd_sequence = resolve_dd_sequence(backend, spec.dd_sequence, **dd_options)
             dd_pm = _with_io_latency(
-                build_dd_pass_manager(backend, spec.dd_sequence, **scheduling_options),
+                build_dd_pass_manager(backend, spec.dd_sequence, **dd_options),
                 compiled,
                 clbit_write_latency,
             )
@@ -1213,17 +1224,20 @@ def compile_ensemble(
             except Exception as e:
                 log.warning("Measurement twirling failed (continuing): %s", e)
             if flip_map:
-                out = _translate_measurement_flips(out, backend)
+                out = _translate_measurement_flips(out, backend, **run_options)
 
         # DD schedules the circuit and pads its idle windows, so it runs last:
         # a gate inserted afterwards (a measurement-twirl X) would shift the
         # measurement it precedes past the schedule the padding was built for.
         dd_applied = False
         if dd_pm is not None:
+            profile_start = len(profile_report.passes)
             try:
-                padded, dd_applied = run_dd_pass_manager(dd_pm, out, dd_sequence)
+                padded, dd_applied = run_dd_pass_manager(
+                    dd_pm, out, dd_sequence, **run_options
+                )
                 out = _restore_layout(padded, instance)
-                schedule_durations = scheduling_options.get("durations")
+                schedule_durations = dd_durations
                 if (properties := getattr(dd_pm, "property_set", None)) is not None:
                     from qbalance.transpile._dd_padding import SCHEDULING_DURATIONS
 
@@ -1231,6 +1245,7 @@ def compile_ensemble(
                         SCHEDULING_DURATIONS, schedule_durations
                     )
             except Exception as e:
+                del profile_report.passes[profile_start:]
                 dd_applied = False
                 log.warning("DD insertion failed (continuing without DD): %s", e)
 
@@ -1247,9 +1262,10 @@ def compile_ensemble(
                     compiled,
                     clbit_write_latency,
                 )
-            out = _restore_layout(timing_pm.run(out), out)
+            out = _restore_layout(timing_pm.run(out, **run_options), out)
+            schedule_durations = scheduling_options.get("durations")
 
-        _remember_circuit_schedule(out, target=target)
+        _remember_circuit_schedule(out, target=target, durations=schedule_durations)
         finished.append(out)
         flip_maps.append(flip_map)
         dd_flags.append(dd_applied)

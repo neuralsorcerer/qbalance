@@ -358,18 +358,19 @@ def test_unknown_index_preserves_both_possible_original_readouts(value):
     [(1, False), (2, True), (4, False)],
     ids=["below-range", "reachable", "above-range"],
 )
+@pytest.mark.parametrize("selector_width", [3, 70])
 def test_ensemble_tracks_only_reachable_destinations_of_a_masked_index(
-    measured, overlaps
+    measured, overlaps, selector_width
 ):
     aer = pytest.importorskip("qiskit_aer")
     from qbalance.execution.ensemble import run_ensemble
     from qbalance.mitigation.zne import parity_expectation_value
 
-    selector = ClassicalRegister(3, "selector")
+    selector = ClassicalRegister(selector_width, "selector")
     output = ClassicalRegister(5, "output")
     circuit = QuantumCircuit(QuantumRegister(3, "q"), selector, output)
     circuit.h([0, 1])
-    circuit.measure([0, 1], [selector[0], selector[2]])
+    circuit.measure([0, 1], [selector[0], selector[-1]])
     circuit.x(2)
     circuit.measure(2, output[measured])
     index = expr.bit_or(expr.bit_and(selector, 1), 2)
@@ -382,7 +383,8 @@ def test_ensemble_tracks_only_reachable_destinations_of_a_masked_index(
     )
 
     expected_counts = {
-        f"{(1 << measured) | (1 << address):05b} 000" for address in (2, 3)
+        f"{(1 << measured) | (1 << address):05b} {'0' * selector_width}"
+        for address in (2, 3)
     }
     assert set(result.counts) == expected_counts
     assert sum(result.counts.values()) == shots
@@ -409,6 +411,44 @@ def test_known_index_overwrites_only_the_selected_readout():
     circuit.store(expr.index(output, index), True)
 
     assert measurement_parity_slots(circuit) == ((1,), ())
+
+
+@pytest.mark.parametrize("width", [3, 4])
+@pytest.mark.parametrize("measured", [0, 2], ids=["outside", "inside"])
+def test_ensemble_tracks_reachable_destinations_of_correlated_index(width, measured):
+    aer = pytest.importorskip("qiskit_aer")
+    from qbalance.execution.ensemble import run_ensemble
+    from qbalance.mitigation.zne import parity_expectation_value
+
+    output = ClassicalRegister(width, "output")
+    selector = ClassicalRegister(1, "selector")
+    circuit = QuantumCircuit(QuantumRegister(2), output, selector)
+    circuit.x(0)
+    circuit.measure(0, output[measured])
+    circuit.h(1)
+    circuit.measure(1, selector[0])
+    low = expr.cast(expr.logic_not(selector[0]), types.Uint(2))
+    high = expr.shift_left(expr.cast(selector[0], types.Uint(2)), 1)
+    circuit.store(expr.index(output, expr.bit_or(low, high)), True)
+    circuit.store(selector, 0)
+
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1), [circuit], {}, shots=64, seed=13
+    )
+
+    assert sum(result.counts.values()) == 64
+    assert set(result.counts) == {
+        f"0 {(1 << measured) | (1 << address):0{width}b}" for address in (1, 2)
+    }
+    slot = circuit.find_bit(output[measured]).index
+    if measured == 0:
+        assert result.parity_error is None
+        assert result.parity_clbits == (slot,)
+        assert parity_expectation_value(result.counts, clbits=(slot,)) == -1
+    else:
+        assert (
+            result.parity_error and f"classical slots [{slot}]" in result.parity_error
+        )
 
 
 def test_provably_skipped_measurement_has_empty_parity_projection():
@@ -438,6 +478,44 @@ def test_provenance_survives_continue_then_break(alternate):
     circuit.store(selector, False)
 
     assert measurement_parity_slots(circuit) == ((0,), (0,) if alternate else ())
+
+
+@pytest.mark.parametrize(
+    "measure_last", [False, True], ids=["store-last", "measure-last"]
+)
+def test_ensemble_tracks_the_final_iteration_of_a_deterministic_while_loop(
+    measure_last,
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qbalance.execution.ensemble import run_ensemble
+    from qbalance.mitigation.zne import parity_expectation_value
+
+    output = ClassicalRegister(1, "output")
+    counter = ClassicalRegister(2, "counter")
+    circuit = QuantumCircuit(QuantumRegister(1), output, counter)
+    circuit.x(0)
+    with circuit.while_loop(expr.not_equal(counter, 3)):
+        with circuit.switch(counter) as case:
+            for index in range(3):
+                with case(index):
+                    if measure_last == (index == 2):
+                        circuit.measure(0, output[0])
+                    else:
+                        circuit.store(output[0], True)
+                    circuit.store(counter, index + 1)
+    circuit.store(counter, 0)
+
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1), [circuit], {}, shots=8, seed=13
+    )
+
+    expected_slots = (0,) if measure_last else ()
+    assert result.counts == {"00 1": 8}
+    assert result.parity_error is None
+    assert result.parity_clbits == expected_slots
+    assert parity_expectation_value(result.counts, clbits=expected_slots) == (
+        -1.0 if measure_last else 1.0
+    )
 
 
 @pytest.mark.parametrize("periods", [2, 5000])

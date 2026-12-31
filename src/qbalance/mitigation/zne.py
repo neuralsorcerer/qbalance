@@ -459,21 +459,38 @@ def zne_sampling_overhead(factors: Sequence[float], degree: int = 1) -> float:
         raise ValueError("ZNE sampling overhead exceeds the numerical range") from exc
 
 
-def _target_inverse_source(operation: Any, qubits: tuple[int, ...], target: Any) -> Any:
-    """Unwrap an exact target alias when inverting its native operation."""
+def _inverse_target_alias(operation: Any, qubits: tuple[int, ...], target: Any) -> Any:
+    """Invert a target alias under the same registration when it supports the inverse."""
     name = operation.name
     if name not in target.operation_names:
-        return operation
+        return None
 
-    from qbalance.transpile._target_operations import target_alias_source
+    from qiskit.circuit import Gate
+
+    from qbalance.transpile._target_operations import (
+        make_target_alias_gate,
+        target_alias_name_is_safe,
+        target_alias_source,
+    )
     from qbalance.transpile.noise_aware_layout import _gate_registration_supported
 
     source = target_alias_source(operation, name, target.operation_from_name(name))
-    if source is not None and _gate_registration_supported(
-        target, name, source, qubits
+    if source is None or not _gate_registration_supported(target, name, source, qubits):
+        return None
+    inverse = source.inverse()
+    if not isinstance(inverse, Gate):
+        return inverse
+    label = operation.label if operation.label is not None else source.label
+    if label is not None:
+        inverse = inverse.to_mutable()
+        inverse.label = label
+    # Prefer the same physical pulse when it can implement U†. A canonical
+    # gate with the same matrix can have different timing or bound noise.
+    if target_alias_name_is_safe(name, inverse) and _gate_registration_supported(
+        target, name, inverse, qubits
     ):
-        return source
-    return operation
+        return make_target_alias_gate(name, inverse)
+    return inverse
 
 
 def _inverse_fold_segment(
@@ -485,11 +502,10 @@ def _inverse_fold_segment(
         return circuit.inverse()
 
     from qiskit.circuit import ForLoopOp, Gate, IfElseOp, SwitchCaseOp
-    from qiskit.circuit.library import CXGate, SwapGate, XGate
 
     data = [instruction_parts(entry) for entry in circuit.data]
     control_flow = (ForLoopOp, IfElseOp, SwitchCaseOp)
-    named_sources: dict[int, Gate] = {}
+    named_inverses: dict[int, Any] = {}
     if target is not None:
         if physical is None:
             physical = tuple(range(circuit.num_qubits))
@@ -497,16 +513,18 @@ def _inverse_fold_segment(
             if type(operation) is not Gate:
                 continue
             physical_qubits = tuple(physical[bit_index(circuit, bit)] for bit in qubits)
-            native = _target_inverse_source(operation, physical_qubits, target)
-            if native is not operation:
-                named_sources[index] = native
+            inverse_operation = _inverse_target_alias(
+                operation, physical_qubits, target
+            )
+            if inverse_operation is not None:
+                named_inverses[index] = inverse_operation
     # Copy the existing scope when Qiskit's inverse would discard captures,
     # declarations, or metadata from the block.
     if not (
         getattr(circuit, "metadata", None)
         or getattr(circuit, "num_vars", 0)
         or getattr(circuit, "num_stretches", 0)
-        or named_sources
+        or named_inverses
         or any(
             isinstance(operation, control_flow)
             or (isinstance(operation, Gate) and operation.label is not None)
@@ -554,16 +572,8 @@ def _inverse_fold_segment(
                     )
         elif _is_identity_store(operation):
             inverse_operation = operation
-        elif (native := named_sources.get(index)) is not None:
-            if native.base_class in (XGate, SwapGate, CXGate):
-                # These gates are self-inverse, so reuse the target's named operation.
-                inverse_operation = operation
-            else:
-                inverse_operation = native.inverse()
-                label = operation.label if operation.label is not None else native.label
-                if label is not None and isinstance(inverse_operation, Gate):
-                    inverse_operation = inverse_operation.to_mutable()
-                    inverse_operation.label = label
+        elif index in named_inverses:
+            inverse_operation = named_inverses[index]
         else:
             inverse_operation = operation.inverse()
             if (

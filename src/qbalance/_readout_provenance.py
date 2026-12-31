@@ -139,6 +139,67 @@ def _register_value_bits(value: Any) -> tuple[Clbit, ...] | None:
     return None
 
 
+def _literal_uint_shift_amount(operand: Any) -> int | None:
+    """Read an unsigned literal shift count from a supported expression."""
+    if not isinstance(operand, expr.Binary) or operand.op not in (
+        expr.Binary.Op.SHIFT_LEFT,
+        expr.Binary.Op.SHIFT_RIGHT,
+    ):
+        return None
+    amount = operand.right
+    if isinstance(amount, expr.Value) and isinstance(amount.type, types.Uint):
+        value = amount.value
+        if (
+            isinstance(value, int)
+            and value >= 0
+            and value.bit_length() <= amount.type.width
+        ):
+            return value
+    return None
+
+
+def _uint_significant_width(operand: Any) -> int | None:
+    """Bound the number of non-padding bits in a register-backed expression."""
+    if isinstance(operand.type, types.Bool):
+        if isinstance(operand, expr.Value):
+            return int(bool(operand.value))
+        return 1
+    if not isinstance(operand.type, types.Uint):
+        return None
+    width = int(operand.type.width)
+    if isinstance(operand, expr.Var) and isinstance(operand.var, ClassicalRegister):
+        return width if len(operand.var) == width else None
+    if isinstance(operand, expr.Value):
+        value = operand.value
+        if isinstance(value, int) and value >= 0 and value.bit_length() <= width:
+            return value.bit_length()
+    elif isinstance(operand, (expr.Cast, expr.Unary)):
+        child_width = _uint_significant_width(operand.operand)
+        if child_width is not None:
+            if isinstance(operand, expr.Cast):
+                return min(width, child_width)
+            if operand.op == expr.Unary.Op.BIT_NOT:
+                return width
+    elif (shift := _literal_uint_shift_amount(operand)) is not None:
+        child_width = _uint_significant_width(operand.left)
+        if child_width is not None:
+            if operand.op == expr.Binary.Op.SHIFT_LEFT:
+                return (
+                    min(width, child_width + shift)
+                    if child_width and shift < width
+                    else 0
+                )
+            return max(0, min(width, child_width - shift))
+    elif isinstance(operand, expr.Binary) and operand.op in _UINT_BITWISE:
+        left = _uint_significant_width(operand.left)
+        right = _uint_significant_width(operand.right)
+        if left is not None and right is not None:
+            if operand.op == expr.Binary.Op.BIT_AND:
+                return min(width, left, right)
+            return min(width, max(left, right))
+    return None
+
+
 def _is_boolean_negation(value: Any) -> bool:
     """Recognize logical negation and the bitwise complement of a Bool."""
     return isinstance(value, expr.Unary) and (
@@ -571,6 +632,43 @@ def _known_uint_store_bits(
     return known_bits + padding
 
 
+def _correlated_index_addresses(
+    index: Any, state: _State, width: int, register_size: int
+) -> list[int] | None:
+    """Resolve repeated bit references under the same bounded assignment."""
+    sources: set[Clbit] = set()
+    repeated = False
+    for variable in expr.iter_vars(index):
+        resource = variable.var
+        if not isinstance(resource, (Clbit, ClassicalRegister)):
+            return None
+        source_bits = (resource,) if isinstance(resource, Clbit) else resource
+        for bit in source_bits:
+            if _known_bit(bit, state) is None:
+                repeated |= bit in sources
+                sources.add(bit)
+                # Keep enumeration bounded by the number of valid addresses.
+                if (1 << len(sources)) > register_size:
+                    return None
+    if not repeated:
+        return None
+
+    addresses = set()
+    for assignment in range(1 << len(sources)):
+        assigned = state | {
+            bit: _ONE if assignment & (1 << position) else _ZERO
+            for position, bit in enumerate(sources)
+        }
+        bits = _known_uint_store_bits(index, assigned, width)
+        if None in bits:
+            return None
+        address = sum(1 << position for position, bit in enumerate(bits) if bit == 1)
+        if address >= register_size:
+            return None
+        addresses.add(address)
+    return sorted(addresses)
+
+
 def _indexed_write_bits(target: Any, state: _State) -> tuple[Clbit, ...] | None:
     """Resolve destinations of an indexed store when every address fits."""
     known = _indexed_bit(target, state)
@@ -584,11 +682,22 @@ def _indexed_write_bits(target: Any, state: _State) -> tuple[Clbit, ...] | None:
     ):
         return None
     register, index = target.target.var, target.index
-    if index.type.width > len(register).bit_length():
+    width = int(index.type.width)
+    address_width = len(register).bit_length()
+    # A cast or mask can keep every address small even when the declared
+    # type is wide. Use that bound before projecting any individual bits.
+    index_width = _uint_significant_width(index) if width > address_width else width
+    if index_width is None or index_width > address_width:
         return None
-    bits = _known_uint_store_bits(index, state, index.type.width)
+    bits = _known_uint_store_bits(index, state, index_width)
     fixed = sum(1 << position for position, bit in enumerate(bits) if bit == 1)
     varying = sum(1 << position for position, bit in enumerate(bits) if bit is None)
+    if varying:
+        addresses = _correlated_index_addresses(
+            index, state, index_width, len(register)
+        )
+        if addresses is not None:
+            return tuple(register[address] for address in addresses)
     upper = fixed | varying
     if upper >= len(register):
         return None
@@ -750,28 +859,34 @@ def _loop_paths(
         return state
     exits: _State | None = None
     later_entries: _State | None = None
-    finite_entries: dict[bytes, int] = {}
+    exact_entries: dict[bytes, int] = {}
     # Bound the exact prefix by the same per-slot state budget as widening.
     exact_limit = 4 * len(cargs) + 1
     while True:
-        exact_iteration = False
         if remaining is None:
             entered, skipped = _condition_paths(operation.condition, state)
             exits = _join(exits, skipped)
             if entered is None:
                 return exits
             state = entered
-        elif len(finite_entries) <= exact_limit:
+
+        exact_iteration = len(exact_entries) <= exact_limit
+        if exact_iteration:
             # Keep early iterations separate. A repeated entry has the same
-            # future readouts and break paths, so whole cycles can be skipped.
-            exact_iteration = True
-            key = bytes(state[bit] for bit in cargs)
-            previous = finite_entries.get(key)
+            # future readouts and exits. Include the guard's state for while loops.
+            key = (
+                bytes(state.values())
+                if remaining is None
+                else bytes(state[bit] for bit in cargs)
+            )
+            previous = exact_entries.get(key)
             if previous is not None:
+                if remaining is None:
+                    return exits
                 remaining %= previous - remaining
                 if remaining == 0:
                     return _join(exits, state)
-            finite_entries[key] = remaining
+            exact_entries[key] = remaining or 0
         paths = _block_paths(block, cargs, state)
         exits = _join(exits, paths.get("break_loop"))
         following = _join(paths.get("fallthrough"), paths.get("continue_loop"))
@@ -782,9 +897,9 @@ def _loop_paths(
             remaining -= 1
             if remaining == 0:
                 return _join(exits, following)
-            if exact_iteration:
-                state = following
-                continue
+        if exact_iteration:
+            state = following
+            continue
 
         # Widen while loops and finite loops with long, nonrepeating traces.
         # Each widening adds at most four possibilities per bit.

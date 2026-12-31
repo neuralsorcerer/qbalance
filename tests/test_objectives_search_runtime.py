@@ -273,7 +273,7 @@ def test_adjust_cli_loads_custom_objective(monkeypatch, tmp_path):
     captured = {}
 
     class FakeBalancedWorkload:
-        def save(self, out, overwrite=False):
+        def save(self, out, overwrite=False, *, _check_destination=None):
             captured["save"] = (out, overwrite)
 
         def summary(self):
