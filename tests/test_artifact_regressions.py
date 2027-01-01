@@ -3405,7 +3405,7 @@ def _save_cache_instance(entry, value, ready, finish):
     from qbalance import cache
 
     original_write = cache.atomic_write_bytes
-    original_schedule = cache._circuit_schedule
+    original_dump = cache.dump_qpy
 
     def wait_after_metadata(path, payload):
         original_write(path, payload)
@@ -3414,15 +3414,14 @@ def _save_cache_instance(entry, value, ready, finish):
             if not finish.wait(timeout=WORKER_RELEASE_TIMEOUT):
                 raise TimeoutError("test did not release the cache publication")
 
-    def signal_serialization(circuit):
-        schedule = original_schedule(circuit)
+    def signal_serialization(qpy, circuit, handle):
+        original_dump(qpy, circuit, handle)
         ready.set()
-        return schedule
 
     if finish is not None:
         cache.atomic_write_bytes = wait_after_metadata
     else:
-        cache._circuit_schedule = signal_serialization
+        cache.dump_qpy = signal_serialization
     cache.save_compiled(entry, QuantumCircuit(1, name=value), {"source": value})
 
 

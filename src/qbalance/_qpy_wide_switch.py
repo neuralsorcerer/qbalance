@@ -106,6 +106,29 @@ def decode_wide_condition(predicate: Any, value: Any) -> tuple[Any, int]:
     return register, value
 
 
+def decode_clbit_condition(condition: Any, integer: Any) -> tuple[Any, int]:
+    """Restore a nonzero legacy integer from its true single-bit carrier."""
+    from qiskit.circuit import Clbit
+
+    error = "Invalid QBalance QPY classical-bit predicate"
+    if (
+        not isinstance(condition, tuple)
+        or len(condition) != 2
+        or not isinstance(condition[0], Clbit)
+        or type(condition[1]) not in (bool, int)
+        or condition[1] != 1
+        or not isinstance(integer, str)
+    ):
+        raise ValueError(error)
+    try:
+        value = int(integer, 16)
+    except ValueError as exc:
+        raise ValueError(error) from exc
+    if value in (0, 1) or hex(value) != integer:
+        raise ValueError(error)
+    return condition[0], value
+
+
 def ambiguous_legacy_register_name(name: str) -> bool:
     return not name or name.startswith("\x00")
 

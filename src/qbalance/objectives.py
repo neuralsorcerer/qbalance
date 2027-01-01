@@ -68,6 +68,34 @@ def _custom_term_totals(
     return totals, all_finite
 
 
+@dataclass(frozen=True, eq=False, repr=False)
+class _ObjectiveWeights(Mapping[str, float]):
+    """A read-only snapshot that can be copied and serialized on its own."""
+
+    _values: Mapping[str, float]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_values", MappingProxyType(dict(self._values)))
+
+    def __getitem__(self, key: str) -> float:
+        return self._values[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._values)
+
+    def __len__(self) -> int:
+        return len(self._values)
+
+    def __repr__(self) -> str:
+        return repr(self._values)
+
+    def copy(self) -> dict[str, float]:
+        return dict(self._values)
+
+    def __reduce__(self) -> tuple[type[_ObjectiveWeights], tuple[dict[str, float]]]:
+        return type(self), (self.copy(),)
+
+
 @dataclass(frozen=True)
 class Objective:
     """Multi-objective scoring with weights. Lower is better."""
@@ -110,13 +138,10 @@ class Objective:
                 copied_weights[key] = weight_f
             if weight_f != 0.0:
                 valid_weights.append((key, weight_f))
-        object.__setattr__(self, "weights", MappingProxyType(copied_weights))
+        # Serialize the immutable weights separately so copying an Objective
+        # also preserves fields and state supplied by subclasses.
+        object.__setattr__(self, "weights", _ObjectiveWeights(copied_weights))
         object.__setattr__(self, "_valid_weights", tuple(valid_weights))
-
-    def __reduce__(self) -> tuple[type[Objective], tuple[dict[str, float]]]:
-        # A read-only mapping proxy cannot itself be pickled. Reconstruct the
-        # objective from its public weights when copying or sending it to a worker.
-        return type(self), (dict(self.weights),)
 
     def score(self, metrics: Mapping[str, Any]) -> float:
         """Return the weighted sum of ``metrics`` (lower is better).

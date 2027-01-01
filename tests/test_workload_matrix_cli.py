@@ -3162,6 +3162,50 @@ def test_matrix_anchors_qasm_include_lookup_before_consuming_iterables(
     assert payload["results"][0]["metrics"]["depth"] == 1
 
 
+@pytest.mark.parametrize("moved_by", ["backends", "strategies"])
+def test_matrix_keeps_the_source_directory_before_consuming_iterables(
+    tmp_path, moved_by
+):
+    from qiskit import QuantumCircuit
+
+    from qbalance.dataset import save_dataset
+
+    original = QuantumCircuit(1, name="original")
+    original.x(0)
+    source = save_dataset(tmp_path / "source", [original])
+    alternate = save_dataset(
+        tmp_path / "alternate", [QuantumCircuit(1, name="alternate")]
+    )
+    alias = tmp_path / "input"
+    try:
+        alias.symlink_to(source.root, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlinks are unavailable")
+
+    def move():
+        alias.unlink()
+        alias.symlink_to(alternate.root, target_is_directory=True)
+
+    def backends():
+        if moved_by == "backends":
+            move()
+        yield "fake:generic:2"
+
+    def strategies():
+        if moved_by == "strategies":
+            move()
+        yield StrategySpec(optimization_level=0)
+
+    output = matrix_mod.run_matrix(
+        alias, backends(), strategies(), tmp_path / "report.json"
+    )
+
+    assert alias.samefile(alternate.root)
+    [row] = json.loads(output.read_bytes())["results"]
+    assert row["circuit"] == original.name
+    assert row["metrics"]["depth"] == original.depth()
+
+
 @pytest.mark.parametrize("redirect_output", [False, True])
 def test_matrix_checks_source_generation_for_output_in_a_subdirectory(
     tmp_path, monkeypatch, redirect_output

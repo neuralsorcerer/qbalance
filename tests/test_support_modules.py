@@ -201,6 +201,29 @@ def test_cache_keeps_ensemble_timing_with_the_serialized_circuits(
     ]
 
 
+def test_cache_keeps_timing_from_before_qpy_metadata_encoding(tmp_path):
+    from qiskit import QuantumCircuit
+
+    circuit = QuantumCircuit(1, name="trial")
+    circuit.x(0)
+    circuit._op_start_times = [2]
+    circuit._duration = 20
+    circuit._unit = "dt"
+
+    class LiveMetadata(dict):
+        def items(self):
+            circuit._op_start_times[0] = 7
+            return super().items()
+
+    circuit.metadata = LiveMetadata(description="timed experiment")
+    entry = cache.get_entry("timing", tmp_path)
+    cache.save_compiled(entry, circuit, {})
+
+    assert circuit.op_start_times == [7]
+    restored, _ = cache.load_compiled(entry)
+    assert restored.op_start_times == [2]
+
+
 def test_cache_optional_dependency_errors(tmp_path, monkeypatch):
 
     monkeypatch.setitem(sys.modules, "qiskit", types.ModuleType("qiskit"))

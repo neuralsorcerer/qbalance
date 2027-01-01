@@ -378,12 +378,13 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
     except Exception as e:  # pragma: no cover
         raise OptionalDependencyError("qiskit is required for cache save") from e
 
+    # Capture timing before QPY encoding can run circuit metadata callbacks.
+    schedules = [_circuit_schedule(instance) for instance in circuits]
     buffer = io.BytesIO()
     dump_qpy(qpy, circuit, buffer)
     payload = buffer.getvalue()
     digest = stable_hash_bytes(payload)
     stored: list[Any] = [digest, metadata_values]
-    schedules = [_circuit_schedule(instance) for instance in circuits]
     if any(schedule is not None for schedule in schedules):
         stored.append(schedules)
     metadata = json.dumps(stored, indent=2, sort_keys=True, allow_nan=False)

@@ -1905,19 +1905,75 @@ def test_estimated_error_matches_the_exact_fixed_unitary_matrix(
     ) == pytest.approx(expected)
 
 
+@pytest.mark.parametrize("level", [0, 3])
+@pytest.mark.parametrize("registration", ["isometry", "vendor_iso"])
+def test_native_isometry_compiles_and_uses_its_calibration(level, registration):
+    from qiskit.circuit.library import Isometry
+
+    target = Target(num_qubits=2)
+    target.add_instruction(
+        Isometry([0, 1], 1, 0).copy(registration),
+        {(1, 0): InstructionProperties(error=0.23)},
+    )
+    backend = SimpleNamespace(target=target)
+    circuit = QuantumCircuit(2)
+    circuit.append(Isometry([0, 1], 1, 0).copy(registration), [1, 0])
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        backend,
+        StrategySpec(optimization_level=level, layout_method="trivial"),
+    )
+
+    (entry,) = compiled.data
+    assert isinstance(entry.operation, Isometry)
+    assert entry.operation.name == registration
+    assert entry.qubits == (compiled.qubits[1], compiled.qubits[0])
+    assert entry.operation.num_ancillas_zero == 1
+    assert entry.operation.num_ancillas_dirty == 0
+    assert entry.operation.params[0] == pytest.approx(
+        circuit.data[0].operation.params[0]
+    )
+    assert metrics["estimated_error"] == pytest.approx(0.23)
+
+
+@pytest.mark.parametrize("mismatch", ["matrix", "ancillas", "wires"])
+def test_isometry_calibration_requires_a_matching_matrix_ancillas_and_wires(mismatch):
+    from qiskit.circuit.library import Isometry
+
+    target = Target(num_qubits=2)
+    target.add_instruction(
+        Isometry([0, 1], 1, 0), {(1, 0): InstructionProperties(error=0.23)}
+    )
+    circuit = QuantumCircuit(2)
+    matrix = [1, 0] if mismatch == "matrix" else [0, 1]
+    ancillas = (0, 1) if mismatch == "ancillas" else (1, 0)
+    wires = [0, 1] if mismatch == "wires" else [1, 0]
+    circuit.append(Isometry(matrix, *ancillas), wires)
+
+    assert estimate_circuit_error(SimpleNamespace(target=target), circuit) == (
+        pytest.approx(0.01)
+    )
+
+
 @pytest.mark.parametrize(
     "registered_time", [0.37, Parameter("time")], ids=["fixed", "parameterized"]
 )
 @pytest.mark.parametrize("level", [0, 3])
-def test_native_hamiltonian_compiles_and_uses_its_calibration(registered_time, level):
+@pytest.mark.parametrize("registration", ["hamiltonian", "vendor_evolve"])
+def test_native_hamiltonian_compiles_and_uses_its_calibration(
+    registered_time, level, registration
+):
     target = Target(num_qubits=2)
     target.add_instruction(
-        HamiltonianGate(XGate(), registered_time),
+        HamiltonianGate(XGate(), registered_time).copy(registration),
         {(1,): InstructionProperties(error=0.23)},
     )
     backend = SimpleNamespace(target=target)
     circuit = QuantumCircuit(2, global_phase=0.27)
-    operation = HamiltonianGate(XGate(), 0.37, label="native evolution")
+    operation = HamiltonianGate(XGate(), 0.37, label="native evolution").copy(
+        registration
+    )
     circuit.append(operation, [1])
 
     compiled, metrics = pipeline.compile_one(
@@ -1928,6 +1984,7 @@ def test_native_hamiltonian_compiles_and_uses_its_calibration(registered_time, l
 
     (entry,) = compiled.data
     assert isinstance(entry.operation, HamiltonianGate)
+    assert entry.operation.name == registration
     assert entry.operation.label == operation.label
     assert entry.qubits == (compiled.qubits[1],)
     assert Operator.from_circuit(compiled).data == pytest.approx(
@@ -1962,29 +2019,33 @@ def test_hamiltonian_calibration_requires_a_matching_matrix_time_and_wire(
     not hasattr(Target, "gate_has_angle_bounds"), reason="Target has no angle bounds"
 )
 @pytest.mark.parametrize("level", [0, 3])
-def test_hamiltonian_calibration_respects_a_bound_on_evolution_time(level):
+@pytest.mark.parametrize("registration", ["hamiltonian", "vendor_evolve"])
+def test_hamiltonian_calibration_respects_a_bound_on_evolution_time(
+    level, registration
+):
     target = Target(num_qubits=1)
     target.add_instruction(
-        HamiltonianGate(XGate(), Parameter("time")),
+        HamiltonianGate(XGate(), Parameter("time")).copy(registration),
         {(0,): InstructionProperties(error=0.23)},
         angle_bounds=[None, (0.0, 0.5)],
     )
     backend = SimpleNamespace(target=target)
     within = QuantumCircuit(1)
-    within.append(HamiltonianGate(XGate(), 0.37), [0])
+    within.append(HamiltonianGate(XGate(), 0.37).copy(registration), [0])
     outside = QuantumCircuit(1)
-    outside.append(HamiltonianGate(XGate(), 0.7), [0])
+    outside.append(HamiltonianGate(XGate(), 0.7).copy(registration), [0])
 
     assert estimate_circuit_error(backend, within) == pytest.approx(0.23)
     assert estimate_circuit_error(backend, outside) == pytest.approx(0.001)
     spec = StrategySpec(optimization_level=level, layout_method="trivial")
     compiled, metrics = pipeline.compile_one(within, backend, spec)
     assert isinstance(compiled.data[0].operation, HamiltonianGate)
+    assert compiled.data[0].operation.name == registration
     assert Operator.from_circuit(compiled).data == pytest.approx(
         Operator(within).data, abs=1e-14
     )
     assert metrics["estimated_error"] == pytest.approx(0.23)
-    with pytest.raises(TranspilerError, match="unsupported 'hamiltonian'"):
+    with pytest.raises(TranspilerError, match=f"unsupported '{registration}'"):
         pipeline.compile_one(outside, backend, spec)
 
 
@@ -3615,6 +3676,96 @@ def test_preset_dd_pads_using_provider_operation_durations(
         assert events == [("z", 0), ("z", 20)]
     assert compiled._duration == 40 + idle_ticks
     assert Operator.from_circuit(compiled).equiv(Operator(circuit))
+
+
+@pytest.mark.parametrize(
+    "calibration, lengths",
+    [
+        ("target-fallback", (4, 4)),
+        ("scheduler-generic", (8, 8)),
+        ("scheduler-exact", (8, 8)),
+        ("scheduler-distinct-angles", (8, 12)),
+    ],
+)
+def test_preset_dd_pads_using_effective_pulse_durations(
+    monkeypatch, calibration, lengths
+):
+    from qiskit.transpiler.preset_passmanagers.builtin_plugins import (
+        AlapSchedulingPassManager,
+    )
+
+    dt = 1e-9
+    target = Target(num_qubits=1, dt=dt)
+    rows = [("z", (0,), 8, "dt"), ("measure", (0,), 8, "dt")]
+    if calibration == "scheduler-distinct-angles":
+        registered = RXGate(Parameter("theta"))
+        pulses = [RXGate(pi / 4), RXGate(-pi / 4)]
+        rows.extend(
+            ("rx", (0,), ticks, tuple(pulse.params), "dt")
+            for pulse, ticks in zip(pulses, lengths, strict=True)
+        )
+    else:
+        registered = XGate()
+        pulses = [XGate(), XGate()]
+        if calibration == "scheduler-generic":
+            rows.append(("x", (0,), lengths[0], "dt"))
+        elif calibration == "scheduler-exact":
+            rows.append(("x", (0,), lengths[0], (), "dt"))
+    properties = (
+        None
+        if calibration == "scheduler-exact"
+        else InstructionProperties(duration=4e-9)
+    )
+    target.add_instruction(registered, {(0,): properties})
+    target.add_instruction(ZGate(), {(0,): InstructionProperties(duration=8e-9)})
+    target.add_instruction(Measure(), {(0,): InstructionProperties(duration=8e-9)})
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None})
+    selected = InstructionDurations(rows, dt=dt)
+
+    def scheduling(plugin, config, optimization_level=None):
+        return PassManager(
+            [
+                ALAPScheduleAnalysis(durations=selected),
+                PadDynamicalDecoupling(target=config.target, dd_sequence=pulses),
+            ]
+        )
+
+    monkeypatch.setattr(AlapSchedulingPassManager, "pass_manager", scheduling)
+    circuit = QuantumCircuit(1, 1)
+    circuit.z(0)
+    circuit.delay(64, 0)
+    circuit.measure(0, 0)
+
+    compiled, _ = pipeline.compile_one(
+        circuit, _AlapScheduledBackend(target), StrategySpec(optimization_level=0)
+    )
+
+    assert [entry.operation.name for entry in compiled.data] == [
+        "z",
+        "delay",
+        registered.name,
+        "delay",
+        registered.name,
+        "delay",
+        "measure",
+    ]
+    slack = 64 - sum(lengths)
+    first_pulse = 8 + slack // 4
+    second_pulse = first_pulse + lengths[0] + slack // 2
+    assert compiled.op_start_times == [
+        0,
+        8,
+        first_pulse,
+        first_pulse + lengths[0],
+        second_pulse,
+        second_pulse + lengths[1],
+        72,
+    ]
+    assert compiled._duration == 80
+    assert target[registered.name][(0,)] is properties
+    assert Operator(without_final_measurements(compiled)).equiv(
+        Operator(without_final_measurements(circuit))
+    )
 
 
 @pytest.mark.parametrize("scheduler", [ALAPScheduleAnalysis, ASAPScheduleAnalysis])

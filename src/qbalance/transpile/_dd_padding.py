@@ -145,7 +145,7 @@ def _recorded_scheduler_run(
 def record_preset_scheduling_durations(
     manager: Any, *, dt: float | None = None
 ) -> None:
-    """Record the duration table from the preset scheduler that executes."""
+    """Record the active preset schedule timings for validation and padding."""
     tasks = []
     schedulers = []
     calibration = None
@@ -162,6 +162,8 @@ def record_preset_scheduling_durations(
             _prepare_time_unit_conversion(task, dt)
         elif type(task) is TargetGateNames and task._calibrate:
             calibration = task
+        elif type(task) is PadDynamicalDecoupling and "_pre_runhook" not in vars(task):
+            _pad_preset_dd_pulses(task)
         elif isinstance(
             task, (ALAPScheduleAnalysis, ASAPScheduleAnalysis)
         ) and not getattr(task, "_qbalance_records_durations", False):
@@ -295,7 +297,7 @@ def _prepare_time_unit_conversion(task: Any, dt: float | None = None) -> None:
 def suppression_durations(
     selected: InstructionDurations, default: InstructionDurations
 ) -> InstructionDurations:
-    """Use preset timings first, with Target timings for newly inserted gates."""
+    """Use preset timings first, with fallback timings for inserted gates."""
     merged = (
         InstructionDurations(dt=selected.dt)
         if type(selected) is type(default) is InstructionDurations
@@ -397,6 +399,61 @@ def dd_pulse_durations(
         for name, gate in gates.items()
     ]
     return InstructionDurations(rows, dt=durations.dt)
+
+
+def _pad_preset_dd_pulses(padding: Any) -> None:
+    """Use the active scheduler's pulse calibrations in stock preset DD."""
+    prepare = padding._pre_runhook
+
+    @wraps(prepare)
+    def pre_runhook(dag: DAGCircuit) -> None:
+        selected = padding.property_set[SCHEDULING_DURATIONS]
+        if selected is None or padding.property_set["time_unit"] != "dt":
+            prepare(dag)
+            return
+
+        fallback = padding._durations
+        durations = (
+            suppression_durations(selected, fallback)
+            if fallback is not None and selected is not fallback
+            else selected
+        )
+        pulses = padding._dd_sequence
+        lengths_by_qubit = {}
+        rows: list[tuple[str, tuple[int], Any, str]] = []
+        for wire, qubit in enumerate(dag.qubits):
+            if (padding._qubits and wire not in padding._qubits) or (
+                padding.target is not None
+                and not all(
+                    padding.target.instruction_supported(gate.name, qargs=(wire,))
+                    for gate in pulses
+                )
+            ):
+                continue
+            lengths = [
+                dd_pulse_duration(durations, gate, wire, "dt") for gate in pulses
+            ]
+            lengths_by_qubit[qubit] = lengths
+            rows.extend(
+                (gate.name, (wire,), length, "dt")
+                for gate, length in zip(pulses, lengths, strict=True)
+            )
+
+        # Stock DD copies the table and looks up each pulse by name alone.
+        # Install the exact per-position lengths afterwards so distinct angles
+        # of the same gate can retain their individual calibrations.
+        padding._durations = InstructionDurations(rows, dt=durations.dt)
+        try:
+            prepare(dag)
+        finally:
+            padding._durations = fallback
+        padding._dd_sequence_lengths.update(lengths_by_qubit)
+        if lengths_by_qubit:
+            last_lengths = next(reversed(lengths_by_qubit.values()))
+            for gate, length in zip(pulses, last_lengths, strict=True):
+                gate.duration = length
+
+    padding._pre_runhook = pre_runhook
 
 
 def _alignment(operation: Any, pulse: int, acquisition: int) -> int | None:

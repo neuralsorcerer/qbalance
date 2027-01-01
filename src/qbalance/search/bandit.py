@@ -235,16 +235,28 @@ class BanditSearcher:
     def _combine_exact_posterior_draw(
         self, mean: Iterable[Fraction], deviation: Iterable[Fraction]
     ) -> np.ndarray:
-        """Preserve shared means and small deviations in exact arithmetic."""
-        # Identical columns are exchangeable under the isotropic prior and
-        # must have the same posterior mean. A rounded solve can break that
-        # equality by more than the deviation that distinguishes candidates.
-        exact_means: dict[tuple[float, ...], Fraction] = {}
-        weights = []
-        for column, center, offset in zip(zip(*self._X), mean, deviation):
-            shared_mean = exact_means.setdefault(column, center)
-            weights.append(shared_mean + offset)
-        return np.asarray(weights, dtype=object)
+        """Keep the mean in the observed row space when adding small deviations."""
+        # Under the isotropic prior, unobserved contrasts have zero mean. A
+        # rounded solve can leak more into them than the draw contributes.
+        center = np.asarray(list(mean), dtype=object)
+        projected = np.zeros(center.shape, dtype=object)
+        basis: list[tuple[np.ndarray, Fraction]] = []
+        for row in dict.fromkeys(map(tuple, self._X)):
+            direction = np.asarray(
+                [Fraction(float(value)) for value in row], dtype=object
+            )
+            for axis, squared_length in basis:
+                direction -= axis * ((direction @ axis) / squared_length)
+            squared_length = direction @ direction
+            if not squared_length:
+                continue
+            basis.append((direction, squared_length))
+            if len(basis) == center.size:
+                projected = center
+                break
+            projected += direction * ((direction @ center) / squared_length)
+
+        return projected + np.asarray(list(deviation), dtype=object)
 
     def _draw_weights(self, z: np.ndarray) -> np.ndarray:
         """Draw posterior weights, scaled when necessary to rank candidates."""

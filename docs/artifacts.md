@@ -124,11 +124,17 @@ QBalance restores annotated integer powers as integers, including when native QP
 
 Plain Qiskit QPY readers see concrete non-tick delays as native duration expressions. Use the qbalance reader for unbound delays, or bind their parameters before exporting for use with plain Qiskit. Older artifacts whose writer discarded units need to be regenerated from the original circuits to recover those units.
 
+For physical delays that carry a NumPy `float64` magnitude, QBalance restores the scalar type and value, including within annotations. Integer delays expressed in device ticks must fit the signed 64-bit QPY range.
+
 The Python QPY writer represents negative tick literals as subtraction in delay and box duration expressions, store values, typed `if` and `while` conditions, and switch selectors. Plain Qiskit can read the subtraction, and QBalance restores the original signed literals.
 
-When exporting with the Rust QPY writer, QBalance saves large integer box durations as native duration expressions up to the signed 64-bit tick limit. The QBalance loader restores the original integer tick value and `dt` unit.
+When exporting with the Rust QPY writer, QBalance saves large signed integer box durations as native duration expressions. The QBalance loader restores the original integer tick value and `dt` unit. Box durations in integer device ticks must fit the signed 64-bit range.
+
+When a box in physical time units carries an integer, QBalance records it if the QPY writer needs a floating-point value. Plain Qiskit reads the binary64 magnitude in the same unit, and the QBalance loader restores the exact integer. Some Qiskit versions convert physical times to floats when constructing a box.
 
 QBalance exports positive fractional box durations in device ticks as native duration expressions. Plain Qiskit readers retain the timing as an expression. QBalance restores the original floating-point value and unit. For NumPy durations with a finite binary64 carrier, it also restores the scalar type and precision, including extended-precision values and physical time units. Stock QPY v17 and v18 readers can truncate bare fractional tick durations to integers. Recovering the fractions from those files requires the source circuits.
+
+With the Rust QPY writer, QBalance also uses duration expressions for finite whole and signed floating-point box durations in device ticks. This preserves their type, signed zero, and values beyond the native reader’s signed integer range. Rust exports require a finite numeric tick carrier.
 
 ## Balanced workload output
 

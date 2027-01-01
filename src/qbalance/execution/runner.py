@@ -19,6 +19,7 @@ import numpy as np
 from qiskit.circuit import Clbit, ControlFlowOp, ForLoopOp, Measure, Parameter, Store
 
 from qbalance._readout_provenance import (
+    _is_boolean_negation,
     _literal_uint_shift_amount,
     _uint_significant_width,
 )
@@ -168,6 +169,7 @@ def _prepare_aer_pulse_aliases(backend: Any, circuits: Iterable[Any]) -> list[An
     from qiskit.quantum_info import Operator
     from qiskit_aer.backends.backend_utils import BASIS_GATES
 
+    from qbalance.transpile._target_aliases import _uses_legacy_open_cx_registration
     from qbalance.transpile._target_operations import target_alias_source
     from qbalance.transpile.noise_aware_layout import (
         _gate_registration_supported,
@@ -208,19 +210,10 @@ def _prepare_aer_pulse_aliases(backend: Any, circuits: Iterable[Any]) -> list[An
         for index, entry in enumerate(block.data):
             operation = entry.operation
             control_flow = isinstance(operation, ControlFlowOp)
-            native_open_control = has_open_control(operation) and (
-                (operation.label or operation.name) in noise_instructions
-                or (
-                    operation.name in target.operation_names
-                    and (
-                        "x" in noise_instructions
-                        or operation.name.partition("_o")[0] in noise_instructions
-                    )
-                )
-            )
+            open_control = has_open_control(operation)
             if (
                 not control_flow
-                and not native_open_control
+                and not open_control
                 and operation.name not in registered
             ):
                 continue
@@ -238,6 +231,21 @@ def _prepare_aer_pulse_aliases(backend: Any, circuits: Iterable[Any]) -> list[An
                     )
                 continue
 
+            native_open_control = open_control and (
+                (operation.label or operation.name) in noise_instructions
+                or (
+                    (
+                        "x" in noise_instructions
+                        or operation.name.partition("_o")[0] in noise_instructions
+                    )
+                    and (
+                        operation.name in target.operation_names
+                        or _uses_legacy_open_cx_registration(target, operation, qubits)
+                    )
+                )
+            )
+            if not native_open_control and operation.name not in registered:
+                continue
             native = (
                 operation
                 if native_open_control
@@ -253,9 +261,9 @@ def _prepare_aer_pulse_aliases(backend: Any, circuits: Iterable[Any]) -> list[An
             ):
                 continue
             label = operation.label if operation.label is not None else native.label
-            if label is None and operation.name in noise_instructions:
+            if not label and operation.name in noise_instructions:
                 # Aer dispatches by the intrinsic name and applies
-                # any label-specific noise from the submitted gate.
+                # label-specific noise. It treats an empty label as absent.
                 label = operation.name
             name = (
                 native.name.partition("_o")[0]
@@ -528,7 +536,7 @@ def _aer_uint_store_writes(
     from qiskit.circuit import ClassicalRegister
     from qiskit.circuit.classical import expr, types
 
-    if _has_aer_literal_shift(value):
+    if _needs_aer_uint_projection(value):
         return _aer_projected_register_stores(value, register)
     output_width = len(register)
     transformations = []
@@ -544,12 +552,18 @@ def _aer_uint_store_writes(
         transformations.append((min(output_width, source.type.width), complement))
         source = source.operand
 
-    # Aer evaluates complements and casts through a fixed-width scalar, even
-    # when the expression specifies a wider unsigned type.
+    # Aer evaluates complements and casts through a fixed-width scalar. A
+    # widened Bool fits in that scalar until a complement sets its high bits.
     if (
         transformations
         and widest > _AER_UINT_SCALAR_BITS
-        and isinstance(source, expr.Value)
+        and (
+            isinstance(source, expr.Value)
+            or (
+                isinstance(source.type, types.Bool)
+                and any(complement for _, complement in transformations)
+            )
+        )
     ):
         return _aer_projected_register_stores(value, register)
 
@@ -680,17 +694,24 @@ def _reduce_aer_comparison_tree(
     return terms[0]
 
 
-def _has_aer_literal_shift(operand: Any) -> bool:
-    """Detect shifts in a computed operand that require Boolean lowering."""
-    from qiskit.circuit.classical import expr
+def _needs_aer_uint_projection(operand: Any) -> bool:
+    """Find shifts and wide complements that need Boolean lowering."""
+    from qiskit.circuit.classical import expr, types
 
+    if (
+        isinstance(operand, expr.Unary)
+        and operand.op == expr.Unary.Op.BIT_NOT
+        and isinstance(operand.type, types.Uint)
+        and operand.type.width > _AER_UINT_SCALAR_BITS
+    ):
+        return True
     if isinstance(operand, (expr.Cast, expr.Unary)):
-        return _has_aer_literal_shift(operand.operand)
+        return _needs_aer_uint_projection(operand.operand)
     if isinstance(operand, expr.Binary):
         return (
             _literal_uint_shift_amount(operand) is not None
-            or _has_aer_literal_shift(operand.left)
-            or _has_aer_literal_shift(operand.right)
+            or _needs_aer_uint_projection(operand.left)
+            or _needs_aer_uint_projection(operand.right)
         )
     return False
 
@@ -767,7 +788,7 @@ def _aer_store_bit_source(bit: Any) -> tuple[Clbit | None, bool] | None:
         return bit.var, False
     if isinstance(bit, expr.Value) and isinstance(bit.type, types.Bool):
         return None, bool(bit.value)
-    if isinstance(bit, expr.Unary) and bit.op == expr.Unary.Op.LOGIC_NOT:
+    if _is_boolean_negation(bit):
         operand = _aer_store_bit_source(bit.operand)
         return None if operand is None else (operand[0], not operand[1])
     if not isinstance(bit, expr.Binary):
@@ -834,6 +855,51 @@ def _aer_projected_register_stores(
     return ((bit, writes[bit]) for bit in order)
 
 
+def _lower_aer_complement_comparison(expression: Any) -> Any:
+    """Compare a padded complement by reversing the order on its input."""
+    from qiskit.circuit.classical import expr
+
+    operators = expr.Binary.Op
+    reverse = {
+        operators.LESS: operators.GREATER,
+        operators.LESS_EQUAL: operators.GREATER_EQUAL,
+        operators.GREATER: operators.LESS,
+        operators.GREATER_EQUAL: operators.LESS_EQUAL,
+    }
+    left, right, op = expression.left, expression.right, expression.op
+    if isinstance(left, expr.Value):
+        left, right, op = right, left, reverse.get(op, op)
+    if not (
+        isinstance(left, expr.Unary)
+        and left.op == expr.Unary.Op.BIT_NOT
+        and isinstance(right, expr.Value)
+        and isinstance(right.value, int)
+        and right.value >= 0
+    ):
+        return expression
+
+    width = left.type.width
+    inner_width = _uint_significant_width(left.operand)
+    literal_width = right.value.bit_length()
+    if inner_width is None or inner_width >= width or literal_width > width:
+        return expression
+    if literal_width < width:
+        # The complemented padding sets the highest bit. Avoid materializing
+        # a mask for a very large virtual width when the order is already known.
+        return expr.lift(
+            op in (operators.GREATER, operators.GREATER_EQUAL, operators.NOT_EQUAL)
+        )
+
+    # For unsigned W-bit values, complement is the decreasing map
+    # x -> (2**W - 1) - x. The literal already occupies W bits.
+    reflected = expr.Value(((1 << width) - 1) ^ right.value, right.type)
+    comparison = expr.Binary(
+        reverse.get(op, op), left.operand, reflected, expression.type
+    )
+    lowered = _lower_aer_wide_register_comparison(comparison)
+    return expression if lowered is comparison else lowered
+
+
 def _lower_aer_wide_register_comparison(expression: Any) -> Any:
     """Compare wide register-backed operands without reading them as Aer Uints."""
     from qiskit.circuit import ClassicalRegister
@@ -863,10 +929,12 @@ def _lower_aer_wide_register_comparison(expression: Any) -> Any:
     )
     if width <= 0:
         return expression
-    has_literal_shift = _has_aer_literal_shift(left) or _has_aer_literal_shift(right)
+    needs_projection = _needs_aer_uint_projection(left) or _needs_aer_uint_projection(
+        right
+    )
     if (
         max(width, register_width) <= _AER_UINT_REGISTER_READ_BITS
-        and not has_literal_shift
+        and not needs_projection
     ):
         return expression
     if width > register_width:
@@ -894,16 +962,14 @@ def _lower_aer_wide_register_comparison(expression: Any) -> Any:
                     expr.Binary.Op.LESS_EQUAL,
                 )
             )
-        # Literal shifts can introduce significant bits in an ordinary scalar
-        # width above the register. Larger projections remain physically bounded.
+        # A shift or complement can contribute bits above the backing register.
+        # Still bound the projection by a scalar width or the physical register.
         width = max(1, left_width, right_width)
-        projection_width = (
-            max(register_width, _AER_UINT_REGISTER_READ_BITS)
-            if has_literal_shift
-            else max(1, register_width)
+        projection_width = max(
+            register_width, _AER_UINT_REGISTER_READ_BITS if needs_projection else 1
         )
         if width > projection_width:
-            return expression
+            return _lower_aer_complement_comparison(expression)
     left_bits = _aer_uint_comparison_bits(left, width)
     right_bits = _aer_uint_comparison_bits(right, width)
     if (
@@ -1734,7 +1800,7 @@ def _measures_nothing(circuit: Any) -> bool:
     data = getattr(circuit, "data", None)
     if data is None or not hasattr(circuit, "num_clbits"):
         return False  # not a QuantumCircuit; let the backend decide
-    return not _contains_measurement(data)
+    return not _contains_measurement(data, include_definitions=True)
 
 
 def _count_outcomes(counts: Mapping[Any, Any], width: int | None) -> dict[int, int]:
@@ -1960,10 +2026,11 @@ def run_counts(
         if isinstance(result, Result)
         else None
     )
+    get_counts = result.get_counts
     counts = None
     if (
-        type(result) is Result
-        and index is not None
+        index is not None
+        and getattr(get_counts, "__func__", None) is Result.get_counts
         and getattr(circuit, "clbits", None) is not None
     ):
         # The standard accessor builds a Counts object before returning it.
@@ -1972,7 +2039,7 @@ def run_counts(
         counts = result.data(index).get("counts")
     if counts is None:
         experiment = executable if index is None else index
-        counts = _read_experiment_counts(result.get_counts, experiment)
+        counts = _read_experiment_counts(get_counts, experiment)
 
     canonical = _canonical_counts(counts, circuit)
     total = sum(canonical.values())

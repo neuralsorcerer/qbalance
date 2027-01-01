@@ -28,6 +28,7 @@ from qiskit.circuit.library import (
     CXGate,
     DiagonalGate,
     HamiltonianGate,
+    Isometry,
     SXGate,
     UCRXGate,
     UCRYGate,
@@ -89,7 +90,12 @@ def target_operation_matches(operation: Any, registered: Any) -> bool:
     registered_class = getattr(registered, "base_class", type(registered))
     if getattr(operation, "base_class", type(operation)) is not registered_class:
         return False
-    if registered_class is UnitaryGate:
+    if registered_class in (Isometry, UnitaryGate):
+        if registered_class is Isometry and (
+            operation.num_ancillas_zero != registered.num_ancillas_zero
+            or operation.num_ancillas_dirty != registered.num_ancillas_dirty
+        ):
+            return False
         return (
             operation.num_qubits == registered.num_qubits
             and len(operation.params) == len(registered.params) == 1

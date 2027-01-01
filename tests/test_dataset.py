@@ -1571,6 +1571,55 @@ def test_workload_save_protects_original_qasm_includes_if_source_link_moves(
     assert load_dataset(source).load_circuits() == original
 
 
+@pytest.mark.parametrize("change", ["artifact", "records"])
+def test_workload_save_protects_qasm_includes_if_source_record_changes(
+    tmp_path, monkeypatch, change
+):
+    from qbalance.strategies import Strategy, StrategySpec
+    from qbalance.workflow import BalancedWorkload
+
+    source = tmp_path / "source"
+    include = source / "balanced/results.json"
+    include.parent.mkdir(parents=True)
+    include.write_text("gate custom a { x a; }", encoding="ascii")
+    (source / "sample.qasm").write_text(
+        'OPENQASM 2.0; include "qelib1.inc"; include "balanced/results.json"; '
+        "qreg q[1]; custom q[0];",
+        encoding="ascii",
+    )
+    (source / "other.qasm").write_text("OPENQASM 2.0; qreg q[1];", encoding="ascii")
+    monkeypatch.chdir(tmp_path)
+    preserved = CircuitDataset(source, [CircuitRecord("sample", "sample.qasm", "qasm")])
+    original = preserved.load_circuits()
+    record = CircuitRecord(
+        "sample", "sample.qasm" if change == "artifact" else "other.qasm", "qasm"
+    )
+    dataset = CircuitDataset(source, [record])
+    balanced = BalancedWorkload(
+        dataset, "fake:generic:2", {"sample": Strategy(StrategySpec(), {})}
+    )
+    write_to = balanced._write_to
+
+    def write_to_then_update_record(path):
+        published = write_to(path)
+        if change == "artifact":
+            record.artifact = "other.qasm"
+        else:
+            dataset.records = [CircuitRecord("sample", "sample.qasm", "qasm")]
+        return published
+
+    monkeypatch.setattr(balanced, "_write_to", write_to_then_update_record)
+    destination = tmp_path / "balanced"
+    with pytest.raises(ValueError, match="shadow a QASM include"):
+        balanced.save(destination)
+
+    assert not destination.exists()
+    assert dataset.records[0].artifact == (
+        "other.qasm" if change == "artifact" else "sample.qasm"
+    )
+    assert preserved.load_circuits() == original
+
+
 def test_workload_publication_protects_original_qasm_include_cwd(tmp_path, monkeypatch):
     from qbalance.strategies import Strategy, StrategySpec
     from qbalance.workflow import BalancedWorkload
@@ -1664,7 +1713,10 @@ def test_relative_dataset_handles_replay_from_the_original_working_directory(
         assert train.load_circuits() == [original]
 
 
-@pytest.mark.parametrize("change", ["working-directory", "record-list"])
+@pytest.mark.parametrize(
+    "change",
+    ["working-directory", "directory-symlink", "record-list", "artifact", "schedule"],
+)
 def test_direct_dataset_load_keeps_its_entry_inputs(tmp_path, monkeypatch, change):
     from qiskit import QuantumCircuit
 
@@ -1676,12 +1728,23 @@ def test_direct_dataset_load_keeps_its_entry_inputs(tmp_path, monkeypatch, chang
     distractor = QuantumCircuit(1, name="second")
     distractor.z(0)
     other = tmp_path / "other"
-    save_dataset(tmp_path / "dataset", [first, second])
+    saved = save_dataset(tmp_path / "dataset", [first, second, distractor])
     save_dataset(other / "dataset", [first, distractor])
+    root = Path("dataset")
+    alias = tmp_path / "alias"
+    if change == "directory-symlink":
+        try:
+            alias.symlink_to(tmp_path / "dataset", target_is_directory=True)
+        except (NotImplementedError, OSError):
+            pytest.skip("directory symlinks are unavailable")
+        root = Path("alias")
     dataset = CircuitDataset(
-        Path("dataset"),
+        root,
         [CircuitRecord(name, f"{name}.qpy", "qpy") for name in ("first", "second")],
     )
+    schedule = {"start_times": [2], "duration": 20, "unit": "dt"}
+    if change == "schedule":
+        dataset.records[1].schedule = schedule
     load_qpy = dataset_module.load_qpy
 
     def load_and_change_inputs(qpy, handle):
@@ -1689,6 +1752,13 @@ def test_direct_dataset_load_keeps_its_entry_inputs(tmp_path, monkeypatch, chang
         if result[0].name == "first":
             if change == "working-directory":
                 monkeypatch.chdir(other)
+            elif change == "directory-symlink":
+                alias.unlink()
+                alias.symlink_to(other / "dataset", target_is_directory=True)
+            elif change == "artifact":
+                dataset.records[1].artifact = saved.records[2].artifact
+            elif change == "schedule":
+                schedule["start_times"][0] = 7
             else:
                 dataset.records.pop()
         return result
@@ -1696,7 +1766,11 @@ def test_direct_dataset_load_keeps_its_entry_inputs(tmp_path, monkeypatch, chang
     monkeypatch.setattr(dataset_module, "load_qpy", load_and_change_inputs)
     monkeypatch.chdir(tmp_path)
 
-    assert dataset.load_circuits() == [first, second]
+    loaded = dataset.load_circuits()
+    assert loaded == [first, second]
+    if change == "schedule":
+        assert loaded[1].op_start_times == [2]
+    assert dataset.root == root
 
 
 @pytest.mark.parametrize("digest_bound", [False, True], ids=["legacy", "digest-bound"])

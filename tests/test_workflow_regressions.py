@@ -824,6 +824,121 @@ def test_workload_export_preserves_previous_output_during_dataset_replacement(
     assert not list(tmp_path.glob(".qbalance-*"))
 
 
+@pytest.mark.parametrize("archive", [False, True], ids=["directory", "archive"])
+def test_workload_export_keeps_one_unindexed_source_directory(
+    tmp_path, monkeypatch, archive
+):
+    names = ("first", "second")
+    original = [QuantumCircuit(1, name=name) for name in names]
+    alternate = [QuantumCircuit(1, name=name) for name in names]
+    for circuit in original:
+        circuit.x(0)
+    for circuit in alternate:
+        circuit.h(0)
+    source = save_dataset(tmp_path / "source", original)
+    replacement = save_dataset(tmp_path / "replacement", alternate)
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(source.root, target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip("directory symlinks are unavailable")
+
+    dataset = CircuitDataset(
+        alias,
+        [
+            CircuitRecord(record.name, record.artifact, "qpy")
+            for record in source.records
+        ],
+    )
+    balanced = workload.BalancedWorkload(
+        dataset,
+        "fake:generic:2",
+        {name: Strategy(StrategySpec(), {}) for name in names},
+    )
+    copy2 = workload.shutil.copy2
+
+    def copy_then_retarget(src, dest):
+        copied = copy2(src, dest)
+        if src.name == source.records[0].artifact:
+            alias.unlink()
+            alias.symlink_to(replacement.root, target_is_directory=True)
+        return copied
+
+    monkeypatch.setattr(workload.shutil, "copy2", copy_then_retarget)
+    destination = tmp_path / "balanced"
+    if archive:
+        with ZipFile(balanced.to_download(destination.with_suffix(".zip"))) as bundle:
+            bundle.extractall(destination)
+    else:
+        balanced.save(destination)
+
+    assert alias.samefile(replacement.root)
+    assert balanced.dataset.root == alias
+    assert (
+        workload.load_balanced_workload(destination).dataset.load_circuits() == original
+    )
+
+
+@pytest.mark.parametrize("redirect_from", ["strategy-iterator", "backend-factory"])
+def test_workload_exports_evaluated_source_after_unindexed_alias_moves(
+    tmp_path, monkeypatch, redirect_from
+):
+    circuit = QuantumCircuit(1, name="trial")
+    circuit.x(0)
+    source = save_dataset(tmp_path / "source", [circuit])
+    replacement = save_dataset(
+        tmp_path / "replacement", [QuantumCircuit(1, name="trial")]
+    )
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(source.root, target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip("directory symlinks are unavailable")
+    dataset = CircuitDataset(
+        alias, [CircuitRecord("trial", source.records[0].artifact, "qpy")]
+    )
+
+    def redirect_source():
+        alias.unlink()
+        alias.symlink_to(replacement.root, target_is_directory=True)
+
+    def candidates():
+        if redirect_from == "strategy-iterator":
+            redirect_source()
+        yield StrategySpec()
+
+    if redirect_from == "backend-factory":
+        resolve_backend = workload.resolve_backend
+
+        def resolve_after_redirect(spec):
+            redirect_source()
+            return resolve_backend(spec)
+
+        monkeypatch.setattr(workload, "resolve_backend", resolve_after_redirect)
+
+    balanced = (
+        workload.Workload.from_dataset(dataset)
+        .set_target("fake:generic:2")
+        .adjust(
+            objective={"depth": 1},
+            strategies=candidates(),
+            cache_root=tmp_path / "cache",
+        )
+    )
+
+    assert alias.samefile(replacement.root)
+    assert dataset.root == alias
+    assert balanced.dataset.root.samefile(source.root)
+    assert balanced.selections["trial"].metrics["depth"] == circuit.depth()
+    with pytest.raises(ValueError, match="source dataset"):
+        balanced.save(source.root, overwrite=True)
+    destination = tmp_path / "balanced"
+    balanced.save(destination)
+    assert workload.load_balanced_workload(destination).dataset.load_circuits() == [
+        circuit
+    ]
+
+
 def test_empty_exception_message_is_reported_as_a_failed_trial(tmp_path, monkeypatch):
     dataset = save_dataset(tmp_path / "dataset", [QuantumCircuit(1, name="q")])
 

@@ -494,14 +494,13 @@ def _generate_pm(
             )
 
             preserve_sparse_bounded_u_basis(preset)
-        if "hamiltonian" in registrations:
-            from qbalance.transpile._basis_translation import (
-                preserve_bounded_hamiltonian_wraps,
-                preserve_hamiltonian_basis,
-            )
+        from qbalance.transpile._basis_translation import (
+            preserve_bounded_hamiltonian_wraps,
+            preserve_matrix_gate_basis,
+        )
 
-            preserve_hamiltonian_basis(preset)
-            preserve_bounded_hamiltonian_wraps(preset, target)
+        preserve_matrix_gate_basis(preset)
+        preserve_bounded_hamiltonian_wraps(preset, target)
         from qbalance.transpile._synthesis_switch import (
             preserve_synthesis_switch_labels,
         )

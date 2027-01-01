@@ -6,7 +6,7 @@
 
 import json
 import math
-from decimal import Decimal
+from decimal import Decimal, FloatOperation, localcontext
 from enum import IntEnum
 from fractions import Fraction
 from pathlib import Path
@@ -231,6 +231,42 @@ def test_adjust_refines_custom_objective_ties_before_rounding(
     output = tmp_path / "results"
     result.save(output)
     assert workload.load_balanced_workload(output).candidate_rankings() == rankings
+
+
+def test_adjust_preserves_nonfinite_rejections_from_custom_objective(tmp_path):
+    class DepthBudget(Objective):
+        def score(self, metrics):
+            depth = metrics["depth"]
+            return math.inf if depth > 1 else 100.0 + depth
+
+    circuit = QuantumCircuit(1, 1, name="trial")
+    circuit.x(0)
+    circuit.x(0)
+    circuit.measure(0, 0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    source = workload.Workload.from_dataset(dataset).set_target("fake:generic:2")
+    rejected = StrategySpec(optimization_level=0)
+    feasible = StrategySpec(optimization_level=3)
+    options = {"objective": DepthBudget({"depth": 1}), "cache_root": tmp_path / "cache"}
+    result = source.adjust(strategies=[rejected, feasible], **options)
+
+    assert result.selections["trial"].spec == feasible
+    rejected_metrics = result.evaluation_history["trial"][0].metrics
+    assert rejected_metrics["strategy_failed"] is True
+    assert rejected_metrics["objective_score"] == math.inf
+    rows = result.candidate_rankings()["trial"]
+    assert [(row["original_index"], row["selection_score"]) for row in rows] == [
+        (1, 101.0),
+        (0, None),
+    ]
+
+    output = tmp_path / "results"
+    result.save(output)
+    restored = workload.load_balanced_workload(output)
+    assert restored.candidate_rankings()["trial"] == rows
+    assert restored.evaluation_history["trial"][0].metrics["strategy_failed"] is True
+    with pytest.raises(workload.QBalanceError, match="no finite objective score"):
+        source.adjust(strategies=[rejected], **options)
 
 
 def test_custom_objective_reports_replay_after_export(tmp_path, monkeypatch):
@@ -551,6 +587,26 @@ def test_compile_cache_fingerprint_keeps_legacy_qubit_calibration_units():
 
     assert fingerprint("us") not in ("unknown", "none")
     assert fingerprint("us") != fingerprint("ms")
+
+
+def test_compile_cache_fingerprint_distinguishes_isometry_ancilla_requirements():
+    from qiskit.circuit.library import Isometry
+    from qiskit.transpiler import InstructionProperties, Target
+
+    def fingerprint(clean, dirty):
+        target = Target(num_qubits=2)
+        target.add_instruction(
+            Isometry([0, 1], clean, dirty),
+            {(1, 0): InstructionProperties(error=0.23)},
+        )
+        return workload._calibration_fingerprint(SimpleNamespace(target=target))
+
+    clean = fingerprint(1, 0)
+    dirty = fingerprint(0, 1)
+    assert clean not in ("unknown", "none")
+    assert dirty not in ("unknown", "none")
+    assert clean == fingerprint(1, 0)
+    assert clean != dirty
 
 
 @pytest.mark.parametrize("runtime", ["baseline", "mitigation"])
@@ -1039,6 +1095,56 @@ def test_ranking_matches_equivalent_measurement_flip_maps(measured_workload, tmp
     result.save(output)
     restored = workload.load_balanced_workload(output)
     assert restored.candidate_rankings()["trial"] == rows
+
+
+def test_ranking_matches_selection_with_distinct_json_metric_types(
+    measured_workload, tmp_path
+):
+    class QualityObjective(Objective):
+        def _terms(self, metrics):
+            yield "quality_cost", float(type(metrics["quality"]) is bool)
+
+    spec = StrategySpec()
+    other = Strategy(spec, {"quality": True})
+    selected = Strategy(spec, {"quality": 1})
+    result = workload.BalancedWorkload(
+        measured_workload.dataset,
+        "fake:generic:2",
+        {"trial": selected},
+        baseline_metrics={"trial": other.metrics},
+        objective=QualityObjective({"quality": 1}),
+        evaluation_history={"trial": [other, selected]},
+    )
+
+    rows = result.candidate_rankings()["trial"]
+    assert [(row["original_index"], row["selected"]) for row in rows] == [
+        (1, True),
+        (0, False),
+    ]
+
+    output = tmp_path / "results"
+    result.save(output)
+    replay = workload.load_balanced_workload(output)
+    assert replay.candidate_rankings()["trial"] == rows
+
+
+def test_ranking_matches_equivalent_in_memory_metrics(measured_workload):
+    spec = StrategySpec()
+    result = workload.BalancedWorkload(
+        measured_workload.dataset,
+        "fake:generic:2",
+        {"trial": Strategy(spec, {"depth": 0.5})},
+        objective=Objective({"depth": 1}),
+        evaluation_history={"trial": [Strategy(spec, {"depth": Decimal("0.5")})]},
+    )
+
+    with localcontext() as context:
+        context.clear_flags()
+        context.traps[FloatOperation] = True
+        [row] = result.candidate_rankings()["trial"]
+        assert not context.flags[FloatOperation]
+    assert row["selected"] is True
+    assert row["original_index"] == 0
 
 
 @pytest.mark.parametrize("stored", [False, True, np.bool_(False), np.array(False)])

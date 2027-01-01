@@ -1005,6 +1005,45 @@ def test_strategy_key_separates_behaviourally_distinct_strategies():
     assert len(set(keys)) == len(specs)
 
 
+def test_reports_separate_explicit_default_translation_from_backend_plugin(
+    tmp_path, monkeypatch, render_report
+):
+    from qiskit import QuantumCircuit
+    from qiskit.providers.fake_provider import GenericBackendV2
+
+    from qbalance.benchmarking import matrix
+    from qbalance.dataset import save_dataset
+    from qbalance.strategies import StrategySpec
+
+    class SynthesisBackend(GenericBackendV2):
+        def get_translation_stage_plugin(self):
+            return "synthesis"
+
+    circuit = QuantumCircuit(2, name="trial")
+    circuit.h(0)
+    circuit.cx(0, 1)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    backend = SynthesisBackend(2, seed=0)
+    monkeypatch.setattr(matrix, "resolve_backend", lambda _: backend)
+    results = matrix.run_matrix(
+        dataset.root,
+        ["provider"],
+        [StrategySpec(), StrategySpec(translation_method="")],
+        tmp_path / "matrix.json",
+        profile=True,
+    )
+
+    rows = json.loads(results.read_bytes())["results"]
+    passes = [
+        [entry["name"] for entry in row["metrics"]["pass_profile"]["passes"]]
+        for row in rows
+    ]
+    assert passes[0] != passes[1]
+    report = render_report(results, tmp_path / "report").read_text(encoding="utf-8")
+    assert "opt1,xlate=" in report
+    assert report.count("0/1") == 2
+
+
 def test_strategy_key_keeps_the_default_strategy_labels_stable():
     from qbalance.strategies import StrategySpec
 

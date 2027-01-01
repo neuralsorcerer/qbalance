@@ -5,6 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 
 import pickle
+from copy import copy, deepcopy
+from dataclasses import dataclass
 from decimal import Decimal, FloatOperation, localcontext
 from fractions import Fraction
 from types import SimpleNamespace
@@ -708,6 +710,27 @@ def test_advertised_objective_weights_agree_with_scoring():
     assert restored.score({"depth": 3.0}) == objective.score({"depth": 3.0}) == 6.0
 
 
+@dataclass(frozen=True, slots=True)
+class _OffsetObjective(Objective):
+    offset: float = 1.0
+
+    def score(self, metrics):
+        return Objective.score(self, metrics) + self.offset
+
+
+def test_objective_copies_and_pickle_preserve_custom_scoring_fields():
+    objective = _OffsetObjective({"depth": 2.0}, offset=10.0)
+    for restored in (
+        copy(objective),
+        deepcopy(objective),
+        pickle.loads(pickle.dumps(objective)),
+    ):
+        assert restored == objective
+        assert restored.score({"depth": 3.0}) == 16.0
+        with pytest.raises(TypeError):
+            restored.weights["depth"] = 9.0
+
+
 @pytest.mark.parametrize("weight, expected", [(2.0, 6.0), (float("nan"), 0.0)])
 def test_objective_snapshots_scalar_array_weights(weight, expected):
     source = np.array(weight)
@@ -773,6 +796,26 @@ def test_pareto_preserves_the_precision_of_numeric_text(keys, higher, lower):
         context.clear_flags()
         context.traps[FloatOperation] = True
         assert pareto_front(items, keys) == [1, 2, 3]
+        assert not any(context.flags.values())
+
+
+@pytest.mark.parametrize("encoding", [bytes, bytearray])
+def test_pareto_preserves_the_precision_of_numeric_bytes(encoding):
+    lower = encoding(b"9007199254740992")
+    boxed = np.empty((), dtype=object)
+    boxed[()] = lower
+    items = [
+        ("higher", {"cost": encoding(b"9007199254740993"), "depth": 1}),
+        ("lower", {"cost": lower, "depth": 1}),
+        ("boxed", {"cost": boxed, "depth": 1}),
+        ("invalid", {"cost": encoding(b"\xff"), "depth": 1}),
+    ]
+
+    with localcontext() as context:
+        context.clear_flags()
+        context.traps[FloatOperation] = True
+        for keys in (("cost",), ("cost", "depth")):
+            assert pareto_front(items, keys) == [1, 2]
         assert not any(context.flags.values())
 
 

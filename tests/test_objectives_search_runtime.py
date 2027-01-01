@@ -1027,6 +1027,39 @@ def test_bandit_keeps_equal_means_in_the_exact_svd_draw(routing_penalty):
             assert searcher.propose(candidates, rng=FixedDraw()) is expected
 
 
+@pytest.mark.parametrize("reverse_observations", [False, True])
+def test_bandit_draw_preserves_untested_feature_contrasts(reverse_observations):
+    plain = StrategySpec(optimization_level=0)
+    trained = StrategySpec(
+        optimization_level=2, routing_method="sabre", layout_method="sabre"
+    )
+    optimized = StrategySpec(optimization_level=1)
+    routed = StrategySpec(
+        optimization_level=0, routing_method="sabre", layout_method="sabre"
+    )
+    searcher = BanditSearcher(sigma2=1e-22)
+    observations = [(plain, 5e307), (trained, 1e308)]
+    for spec, score in reversed(observations) if reverse_observations else observations:
+        searcher.observe(spec, score)
+
+    contrast = _featurize(optimized) - _featurize(routed)
+
+    class FixedDraw:
+        def __init__(self, sign):
+            self.sign = sign
+
+        def standard_normal(self, size):
+            return self.sign * contrast
+
+    # Level is twice the routing flag during training, and routing and layout
+    # always agree. Their contrast is unobserved and depends only on the draw.
+    with np.errstate(all="raise"):
+        for candidates in ((optimized, routed), (routed, optimized)):
+            assert searcher.propose(candidates, rng=FixedDraw(1)) is routed
+            assert searcher.propose(candidates, rng=FixedDraw(-1)) is optimized
+            assert searcher.propose(candidates, rng=FixedDraw(0)) is candidates[0]
+
+
 def test_bandit_proposal_ranks_close_candidates_independently_of_pool_order():
     high = StrategySpec(optimization_level=3)
     plain = StrategySpec(optimization_level=0)

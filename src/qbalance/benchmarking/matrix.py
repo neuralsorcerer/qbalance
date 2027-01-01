@@ -96,7 +96,7 @@ def run_matrix(
             ``backend_specs`` or ``strategies`` empty or a single item, a
             strategy invalid, ``out_json`` a directory or a file belonging to
             the source dataset, or the dataset invalid. Also raised if the
-            dataset changes before publication of an output inside it.
+            dataset changes during loading or before publishing inside it.
         OSError: If the dataset cannot be read or the output path cannot be used.
         QBalanceError: If a backend spec cannot be resolved.
     """
@@ -108,6 +108,14 @@ def run_matrix(
     # and QASM's caller-directory include lookup anchored at entry.
     caller_dir = Path.cwd()
     dataset_path = Path(dataset_dir).absolute()
+    source_root = None
+    with suppress(OSError, RuntimeError):
+        source_root = dataset_path.resolve(strict=True)
+    source_identity = (
+        _directory_identity(source_root, DATASET_INDEX)
+        if source_root is not None
+        else None
+    )
     out_json = Path(out_json)
     output_path = out_json.absolute()
     if isinstance(backend_specs, (str, bytes)):
@@ -130,19 +138,26 @@ def run_matrix(
             f"out_json {out_json} is a directory; pass the matrix JSON file path"
         )
 
-    ds = load_dataset(dataset_path)
-    if any(record.format == "qasm" for record in ds.records):
-        ds._qasm_include_cwd = caller_dir
-    initial_output_parent = _resolve_output_directory(output_path.parent)
-    check_dataset_output_file(ds, initial_output_parent / output_path.name)
-    # Keep the evaluated directory and initial output boundary even if the
-    # dataset path is a symlink that moves while resolving a backend.
-    source_root = Path(os.path.realpath(dataset_path))
-    source_identity = _directory_identity(dataset_path, DATASET_INDEX)
+    ds = load_dataset(source_root if source_root is not None else dataset_path)
+    if source_root is None:
+        source_root = Path(os.path.realpath(dataset_path))
+    if source_identity is None:
+        source_identity = ds._root_identity
     if source_identity is not None:
         _verify_directory_identity(
             source_root, DATASET_INDEX, source_identity, "Dataset"
         )
+    if any(record.format == "qasm" for record in ds.records):
+        ds._qasm_include_cwd = caller_dir
+    sources = [ds]
+    if source_root != dataset_path:
+        # Protect the current alias as well as the directory being evaluated.
+        requested = copy(ds)
+        requested.root = dataset_path
+        sources.append(requested)
+    initial_output_parent = _resolve_output_directory(output_path.parent)
+    for source in sources:
+        check_dataset_output_file(source, initial_output_parent / output_path.name)
     initially_in_source = _inside_source(initial_output_parent, source_root)
     circuits = ds.load_circuits()
     n_records = len(ds.records)
@@ -227,12 +242,8 @@ def run_matrix(
     with publication:
         # The source may have acquired an artifact at the output path during
         # the run. Hold its publication lock when writing into that directory.
-        check_dataset_output_file(ds, destination)
-        if source_root != dataset_path:
-            # A redirected dataset alias may hide an include used by the run.
-            evaluated = copy(ds)
-            evaluated.root = source_root
-            check_dataset_output_file(evaluated, destination)
+        for source in sources:
+            check_dataset_output_file(source, destination)
         if in_source and source_identity is not None:
             _verify_directory_identity(
                 dataset_path, DATASET_INDEX, source_identity, "Dataset"

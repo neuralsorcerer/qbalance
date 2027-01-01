@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from numbers import Integral
-from operator import and_, ge, gt, le, lt, or_, xor
+from operator import add, and_, floordiv, ge, gt, le, lt, mul, or_, sub, xor
 from typing import Any
 
 from qiskit.circuit import ClassicalRegister, Clbit, ControlFlowOp, Measure
@@ -24,6 +24,7 @@ from qiskit.circuit.controlflow import (
 )
 
 from qbalance.utils import (
+    _authored_readout_definition,
     _classical_store_operation,
     _indexset_length,
     _is_identity_store,
@@ -59,6 +60,13 @@ _UINT_BITWISE = {
     expr.Binary.Op.BIT_OR: or_,
     expr.Binary.Op.BIT_XOR: xor,
 }
+_UINT_ARITHMETIC = {
+    expr.Binary.Op.ADD: add,
+    expr.Binary.Op.SUB: sub,
+    expr.Binary.Op.MUL: mul,
+    expr.Binary.Op.DIV: floordiv,
+}
+_UINT_SHIFTS = frozenset({expr.Binary.Op.SHIFT_LEFT, expr.Binary.Op.SHIFT_RIGHT})
 
 _State = dict[Any, int]
 _Paths = dict[str, _State]
@@ -141,10 +149,7 @@ def _register_value_bits(value: Any) -> tuple[Clbit, ...] | None:
 
 def _literal_uint_shift_amount(operand: Any) -> int | None:
     """Read an unsigned literal shift count from a supported expression."""
-    if not isinstance(operand, expr.Binary) or operand.op not in (
-        expr.Binary.Op.SHIFT_LEFT,
-        expr.Binary.Op.SHIFT_RIGHT,
-    ):
+    if not isinstance(operand, expr.Binary) or operand.op not in _UINT_SHIFTS:
         return None
     amount = operand.right
     if isinstance(amount, expr.Value) and isinstance(amount.type, types.Uint):
@@ -217,6 +222,48 @@ def _boolean_operator(value: expr.Binary) -> expr.Binary.Op | None:
     return None
 
 
+def _truncate_uint(value: int, width: int) -> int:
+    return (
+        value
+        if value >= 0 and value.bit_length() <= width
+        else value & ((1 << width) - 1)
+    )
+
+
+def _known_uint_binary(value: expr.Binary, state: _State, width: int) -> int | None:
+    """Evaluate unsigned operations when the necessary operands are known."""
+    op = value.op
+    arithmetic = _UINT_ARITHMETIC.get(op)
+    bitwise = _UINT_BITWISE.get(op)
+    if arithmetic is None and bitwise is None and op not in _UINT_SHIFTS:
+        return None
+    left = _known_value(value.left, state)
+    right = _known_value(value.right, state)
+    if left is not None and right is not None:
+        if bitwise is not None:
+            return int(bitwise(left, right))
+        if arithmetic is not None:
+            if op == expr.Binary.Op.DIV and right == 0:
+                return None
+            return _truncate_uint(arithmetic(left, right), width)
+        if right >= width:
+            return 0
+        if op == expr.Binary.Op.SHIFT_RIGHT:
+            return left >> right
+        return _truncate_uint(left, width - right) << right
+
+    known = left if left is not None else right
+    if op == expr.Binary.Op.BIT_AND and known == 0:
+        return 0
+    if (
+        op == expr.Binary.Op.BIT_OR
+        and known is not None
+        and known.bit_count() == known.bit_length() == width
+    ):
+        return known
+    return None
+
+
 def _known_value(value: Any, state: _State) -> int | None:
     """Evaluate direct reads and simple deterministic expressions when known."""
     if isinstance(value, expr.Var):
@@ -253,15 +300,17 @@ def _known_value(value: Any, state: _State) -> int | None:
         if operand is not None and isinstance(value.type, types.Bool):
             return int(bool(operand))
         if operand is not None and isinstance(value.type, types.Uint):
-            width = int(value.type.width)
-            return (
-                operand
-                if operand.bit_length() <= width
-                else operand & ((1 << width) - 1)
-            )
+            return _truncate_uint(operand, value.type.width)
     if _is_boolean_negation(value):
         operand = _known_value(value.operand, state)
         return int(not operand) if operand is not None else None
+    if (
+        isinstance(value, expr.Unary)
+        and value.op == expr.Unary.Op.BIT_NOT
+        and isinstance(value.type, types.Uint)
+    ):
+        operand = _known_value(value.operand, state)
+        return None if operand is None else _truncate_uint(~operand, value.type.width)
     if isinstance(value, expr.Binary) and value.op in _COMPARISONS:
         operand = value.left
         equality = value.op == expr.Binary.Op.EQUAL
@@ -282,24 +331,8 @@ def _known_value(value: Any, state: _State) -> int | None:
         right = _known_value(value.right, state)
         if left is not None and right is not None:
             return int(_ORDERED_COMPARISONS[value.op](left, right))
-    if (
-        isinstance(value, expr.Binary)
-        and isinstance(value.type, types.Uint)
-        and (bitwise := _UINT_BITWISE.get(value.op)) is not None
-    ):
-        left = _known_value(value.left, state)
-        right = _known_value(value.right, state)
-        if left is not None and right is not None:
-            return int(bitwise(left, right))
-        known = left if left is not None else right
-        if value.op == expr.Binary.Op.BIT_AND and known == 0:
-            return 0
-        if (
-            value.op == expr.Binary.Op.BIT_OR
-            and known is not None
-            and known.bit_count() == known.bit_length() == value.type.width
-        ):
-            return known
+    if isinstance(value, expr.Binary) and isinstance(value.type, types.Uint):
+        return _known_uint_binary(value, state, value.type.width)
     if (
         isinstance(value, expr.Binary)
         and (logical := _boolean_operator(value)) is not None
@@ -582,7 +615,7 @@ def _known_uint_store_bits(
         )
     elif (
         isinstance(value, expr.Binary)
-        and value.op in (expr.Binary.Op.SHIFT_LEFT, expr.Binary.Op.SHIFT_RIGHT)
+        and value.op in _UINT_SHIFTS
         and isinstance(value.type, types.Uint)
         and value.left.type == value.type
         and isinstance(value.right, expr.Value)
@@ -730,15 +763,21 @@ def _after_store(operation: Any, state: _State) -> _State:
         bit_values = (_known_value(operation.rvalue, state),) * len(bits)
     stored = {}
     for bit, bit_value in zip(bits, bit_values, strict=True):
+        if bit not in state or (
+            bit_value is not None and _known_bit(bit, state) == bit_value
+        ):
+            # A branch can establish that this write preserves the readout.
+            continue
         possible = _ZERO | _ONE
         if bit_value is not None:
             possible = _ONE if bit_value else _ZERO
-        if bit in state:
-            stored[bit] = possible if strong_write else state[bit] | possible
+        stored[bit] = possible if strong_write else state[bit] | possible
     return state | stored
 
 
-def _paths(data: Iterable[Any], state: _State) -> _Paths:
+def _paths(
+    data: Iterable[Any], state: _State, active_definitions: frozenset[int]
+) -> _Paths:
     exits: _Paths = {}
     for entry in data:
         operation, _, cargs = instruction_parts(entry)
@@ -750,12 +789,25 @@ def _paths(data: Iterable[Any], state: _State) -> _Paths:
         elif (store := _classical_store_operation(operation)) is not None:
             state = _after_store(store, state)
 
-        if not isinstance(operation, ControlFlowOp) or not operation.blocks:
-            continue
-        if isinstance(operation, (ForLoopOp, WhileLoopOp)):
-            following = _loop_paths(operation, operation.blocks[0], cargs, state)
+        if isinstance(operation, (ForLoopOp, WhileLoopOp)) and operation.blocks:
+            following = _loop_paths(
+                operation, operation.blocks[0], cargs, state, active_definitions
+            )
         else:
-            paths = _branch_paths(operation, operation.blocks, cargs, state)
+            if isinstance(operation, ControlFlowOp) and operation.blocks:
+                paths = _branch_paths(
+                    operation, operation.blocks, cargs, state, active_definitions
+                )
+            elif (
+                definition := _authored_readout_definition(
+                    operation, cargs, active_definitions
+                )
+            ) is not None:
+                paths = _block_paths(
+                    definition, cargs, state, active_definitions | {id(definition)}
+                )
+            else:
+                continue
             following = paths.pop("fallthrough", None)
             _merge_exits(exits, paths)
         if following is None:
@@ -765,16 +817,26 @@ def _paths(data: Iterable[Any], state: _State) -> _Paths:
     return exits
 
 
-def _block_paths(block: Any, cargs: tuple[Any, ...], state: _State) -> _Paths:
+def _block_paths(
+    block: Any,
+    cargs: tuple[Any, ...],
+    state: _State,
+    active_definitions: frozenset[int],
+) -> _Paths:
     outer_slots = dict(zip(block.clbits, cargs))
     inputs = {bit: state[outer] for bit, outer in outer_slots.items()}
     return {
         kind: state | {outer_slots[bit]: value for bit, value in exit_state.items()}
-        for kind, exit_state in _paths(block.data, inputs).items()
+        for kind, exit_state in _paths(block.data, inputs, active_definitions).items()
     }
 
 
-def _switch_paths(operation: Any, cargs: tuple[Any, ...], state: _State) -> _Paths:
+def _switch_paths(
+    operation: Any,
+    cargs: tuple[Any, ...],
+    state: _State,
+    active_definitions: frozenset[int],
+) -> _Paths:
     """Analyze explicit labels and pass their remaining paths to the default."""
     paths: _Paths = {}
     unmatched: _State | None = state
@@ -791,7 +853,9 @@ def _switch_paths(operation: Any, cargs: tuple[Any, ...], state: _State) -> _Pat
             remaining_bits.discard(label)
             matching, unmatched = _value_paths(target, label, unmatched)
             if matching is not None:
-                _merge_exits(paths, _block_paths(block, cargs, matching))
+                _merge_exits(
+                    paths, _block_paths(block, cargs, matching, active_definitions)
+                )
 
     if unmatched is None:
         return paths
@@ -813,21 +877,31 @@ def _switch_paths(operation: Any, cargs: tuple[Any, ...], state: _State) -> _Pat
         for value in sorted(remaining_bits):
             matching, _ = _value_paths(target, value, unmatched)
             if matching is not None:
-                _merge_exits(paths, _block_paths(default, cargs, matching))
+                _merge_exits(
+                    paths, _block_paths(default, cargs, matching, active_definitions)
+                )
     else:
-        _merge_exits(paths, _block_paths(default, cargs, unmatched))
+        _merge_exits(paths, _block_paths(default, cargs, unmatched, active_definitions))
     return paths
 
 
 def _branch_paths(
-    operation: Any, blocks: tuple[Any, ...], cargs: tuple[Any, ...], state: _State
+    operation: Any,
+    blocks: tuple[Any, ...],
+    cargs: tuple[Any, ...],
+    state: _State,
+    active_definitions: frozenset[int],
 ) -> _Paths:
     if isinstance(operation, IfElseOp):
         true, false = _condition_paths(operation.condition, state)
-        paths = _block_paths(blocks[0], cargs, true) if true is not None else {}
+        paths = (
+            _block_paths(blocks[0], cargs, true, active_definitions)
+            if true is not None
+            else {}
+        )
         if false is not None:
             alternative = (
-                _block_paths(blocks[1], cargs, false)
+                _block_paths(blocks[1], cargs, false, active_definitions)
                 if len(blocks) > 1
                 else {"fallthrough": false}
             )
@@ -835,7 +909,7 @@ def _branch_paths(
         return paths
 
     if isinstance(operation, SwitchCaseOp):
-        return _switch_paths(operation, cargs, state)
+        return _switch_paths(operation, cargs, state, active_definitions)
 
     paths = (
         {}
@@ -843,12 +917,16 @@ def _branch_paths(
         else {"fallthrough": state}
     )
     for block in blocks:
-        _merge_exits(paths, _block_paths(block, cargs, state))
+        _merge_exits(paths, _block_paths(block, cargs, state, active_definitions))
     return paths
 
 
 def _loop_paths(
-    operation: Any, block: Any, cargs: tuple[Any, ...], state: _State
+    operation: Any,
+    block: Any,
+    cargs: tuple[Any, ...],
+    state: _State,
+    active_definitions: frozenset[int],
 ) -> _State | None:
     remaining = (
         _indexset_length(operation.params[0])
@@ -887,7 +965,7 @@ def _loop_paths(
                 if remaining == 0:
                     return _join(exits, state)
             exact_entries[key] = remaining or 0
-        paths = _block_paths(block, cargs, state)
+        paths = _block_paths(block, cargs, state, active_definitions)
         exits = _join(exits, paths.get("break_loop"))
         following = _join(paths.get("fallthrough"), paths.get("continue_loop"))
         if following is None:
@@ -912,7 +990,7 @@ def _loop_paths(
 
 
 def _output_bit_state(circuit: Any) -> _State:
-    return _paths(circuit.data, dict.fromkeys(circuit.clbits, _ZERO)).get(
+    return _paths(circuit.data, dict.fromkeys(circuit.clbits, _ZERO), frozenset()).get(
         "fallthrough", {}
     )
 

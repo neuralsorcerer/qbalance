@@ -2060,10 +2060,10 @@ def measured_qubits_by_clbit(circuit: Any) -> list[int]:
         Physical qubit index per measured classical bit.
 
     Raises:
-        ValueError: If a control-flow block measures or a classical store can
-            overwrite a final measurement.
+        ValueError: If a control-flow block or instruction definition
+            measures, or a classical store can overwrite a final measurement.
     """
-    _reject_conditional_measurements(circuit)
+    _reject_nested_measurements(circuit)
     mapping = _measurement_map(circuit)
     if not mapping:
         return list(range(int(getattr(circuit, "num_qubits", 0) or 0)))
@@ -2084,10 +2084,10 @@ def measured_clbits(circuit: Any) -> Optional[list[int]]:
         :func:`measured_qubits_by_clbit`).
 
     Raises:
-        ValueError: If a control-flow block measures or a classical store can
-            overwrite a final measurement.
+        ValueError: If a control-flow block or instruction definition
+            measures, or a classical store can overwrite a final measurement.
     """
-    _reject_conditional_measurements(circuit)
+    _reject_nested_measurements(circuit)
     mapping = _measurement_map(circuit)
     return sorted(mapping) if mapping else None
 
@@ -2095,19 +2095,33 @@ def measured_clbits(circuit: Any) -> Optional[list[int]]:
 def measured_output_clbits(circuit: Any) -> Optional[tuple[int, ...]]:
     """Identify measurement outputs when they are a subset of the count slots.
 
-    Map measurements inside control-flow blocks through each enclosing
-    instruction. Keep slots that can carry a measurement on at least one
-    path, including paths that exit or continue a loop early.
+    Map measurements inside control-flow blocks and authored definitions through
+    each enclosing instruction. Keep slots that can carry a measurement on at
+    least one path, including paths that exit or continue a loop early.
     Return ``None`` when all slots are measured or no output map is available.
     Return an empty tuple if assignments replaced all measurement outputs.
     """
+    from qiskit import QuantumCircuit
+
+    from qbalance._readout_provenance import measurement_parity_slots
+
     if not hasattr(circuit, "clbits") or not hasattr(circuit, "data"):
         return None
-    paths, measured = _measurement_paths(circuit.data, set())
+    paths, measured = _measurement_paths(
+        circuit.data, set(), active_definitions=frozenset()
+    )
     outputs = paths.get("fallthrough", set())
     if not measured or len(outputs) == len(circuit.clbits):
         return None
-    return tuple(sorted(bit_index(circuit, bit) for bit in outputs))
+    slots = {bit_index(circuit, bit) for bit in outputs}
+    if isinstance(circuit, QuantumCircuit):
+        # Branch values can establish that writes preserve a readout. Add
+        # those slots to the conservative path analysis used by this helper.
+        proven_slots, _ = measurement_parity_slots(circuit)
+        if proven_slots is None:
+            return None
+        slots.update(proven_slots)
+    return None if len(slots) == len(circuit.clbits) else tuple(sorted(slots))
 
 
 def _static_indexed_clbit(target: Any) -> Any | None:
@@ -2299,10 +2313,27 @@ class _MeasurementAccesses:
     stores: set[Any] = field(default_factory=set)
 
 
+def _authored_readout_definition(
+    operation: Any, cargs: tuple[Any, ...], active_definitions: frozenset[int]
+) -> Any:
+    """Find an authored classical scope without synthesizing a definition."""
+    if not cargs or isinstance(operation, ControlFlowOp):
+        return None
+    definition = getattr(operation, "_definition", None)
+    if (
+        getattr(definition, "num_clbits", None) != len(cargs)
+        or id(definition) in active_definitions
+    ):
+        return None
+    return definition
+
+
 def _measurement_paths(
     data: Iterable[Any],
     incoming: set[Any],
     accesses: _MeasurementAccesses | None = None,
+    *,
+    active_definitions: frozenset[int] | None = None,
 ) -> tuple[dict[str, set[Any]], bool]:
     """Find which readouts can survive on each reachable block exit."""
     from qiskit.circuit.classical import expr
@@ -2320,6 +2351,16 @@ def _measurement_paths(
         if store is not None and _is_identity_store(store):
             continue
         blocks, literal_condition = _readout_blocks(operation, resolve_constants=True)
+        block_definitions = active_definitions
+        if active_definitions is not None:
+            definition = _authored_readout_definition(
+                operation, cargs, active_definitions
+            )
+            if definition is not None:
+                # Analyze authored provider instructions without merging their
+                # local variable scope into the calling circuit.
+                blocks, literal_condition = (definition,), True
+                block_definitions = active_definitions | {id(definition)}
         if accesses is not None and outputs and literal_condition is None:
             accesses.feedback.update(outputs.intersection(_read_clbits(operation)))
         if _is_measurement(operation):
@@ -2339,7 +2380,13 @@ def _measurement_paths(
         if blocks:
             kind = _control_flow_kind(operation)
             paths, block_measured = _measurement_block_paths(
-                operation, blocks, cargs, outputs, accesses, literal_condition
+                operation,
+                blocks,
+                cargs,
+                outputs,
+                accesses,
+                literal_condition,
+                active_definitions=block_definitions,
             )
             measured = measured or block_measured
             if kind == "while_loop" and literal_condition is True:
@@ -2354,7 +2401,13 @@ def _measurement_paths(
                     # later break. Further iterations cannot add more slots
                     # because the body's readout effects are bit-local.
                     later, _ = _measurement_block_paths(
-                        operation, blocks, cargs, loopback, None, literal_condition
+                        operation,
+                        blocks,
+                        cargs,
+                        loopback,
+                        None,
+                        literal_condition,
+                        active_definitions=block_definitions,
                     )
                     breaking.update(later["break_loop"])
                 outputs = breaking
@@ -2383,6 +2436,8 @@ def _measurement_block_paths(
     incoming: set[Any],
     accesses: _MeasurementAccesses | None,
     literal_condition: bool | None = None,
+    *,
+    active_definitions: frozenset[int] | None = None,
 ) -> tuple[dict[str, set[Any]], bool]:
     """Map the paths of each child block back to its parent's slots."""
     paths: dict[str, set[Any]] = {}
@@ -2397,7 +2452,10 @@ def _measurement_block_paths(
         block_inputs = {bit for bit, outer in parent_bits.items() if outer in incoming}
         block_accesses = _MeasurementAccesses() if accesses is not None else None
         block_paths, block_measured = _measurement_paths(
-            block.data, block_inputs, block_accesses
+            block.data,
+            block_inputs,
+            block_accesses,
+            active_definitions=active_definitions,
         )
         measured = measured or block_measured
         for exit_kind, readouts in block_paths.items():
@@ -2445,7 +2503,7 @@ def measurement_mitigation_layout(
     circuit: Any,
 ) -> tuple[list[int], Optional[list[int]]]:
     """Return an M3 readout map after checking that errors cannot feed forward."""
-    _reject_conditional_measurements(circuit)
+    _reject_nested_measurements(circuit)
     mapping = _measurement_map(circuit, reject_feedback=True)
     if not mapping:
         return list(range(int(getattr(circuit, "num_qubits", 0) or 0))), None
@@ -2453,45 +2511,36 @@ def measurement_mitigation_layout(
     return [mapping[clbit] for clbit in clbits], clbits
 
 
-def _contains_measurement(data: Any) -> bool:
-    """Find measurements in executable instructions, including nested blocks."""
-    _, measured = _measurement_paths(data, set())
+def _contains_measurement(data: Any, *, include_definitions: bool = False) -> bool:
+    """Find reachable measurements, optionally inside authored definitions."""
+    active_definitions: frozenset[int] | None = (
+        frozenset() if include_definitions else None
+    )
+    _, measured = _measurement_paths(data, set(), active_definitions=active_definitions)
     return measured
 
 
-def _reject_conditional_measurements(circuit: Any) -> None:
-    """Refuse a circuit with measurements in reachable control-flow blocks.
-
-    The per-bit map only sees top-level measurements.  A measurement inside a
-    control-flow block (``if_else``, ``switch``, a loop, ``box``) acts on the
-    block's own bits, may run on only some shots or several times per shot,
-    and on the shots an ``if_else`` branch skips leaves its classical bit
-    holding whatever it held -- no readout of any one qubit.  Mitigating with
-    the top-level map projected such a bit out and restored it as ``0``: a
-    circuit whose counts were ``00`` and ``11`` came back as ``00`` and
-    ``01``.  Readout mitigation must not be attempted on such a circuit.
-
-    Raises:
-        ValueError: If a reachable control-flow block of ``circuit`` measures.
-    """
+def _reject_nested_measurements(circuit: Any) -> None:
+    """Require direct measurements for a physical readout map."""
     try:
-        conditional = any(
-            _contains_measurement(getattr(block, "data", None) or ())
-            for entry in list(getattr(circuit, "data", None) or [])
-            for block in _readout_blocks(
-                instruction_parts(entry)[0], resolve_constants=True
-            )[0]
-        )
+        for entry in list(getattr(circuit, "data", None) or []):
+            operation, _, clbits = instruction_parts(entry)
+            if (
+                (clbits or getattr(operation, "blocks", None))
+                and not _is_measurement(operation)
+                and _contains_measurement((entry,), include_definitions=True)
+            ):
+                break
+        else:
+            return
     except ValueError:
         # Not a readable circuit: there is no measurement map to protect.
         return
-    if conditional:
-        raise ValueError(
-            "Measurement mitigation needs every measurement at the top level of "
-            "the circuit: a measurement inside a control-flow block may run on "
-            "only some shots, or several times, so its classical bit cannot be "
-            "attributed to the readout of one qubit."
-        )
+    raise ValueError(
+        "Measurement mitigation needs every measurement at the top level of "
+        "the circuit. A measurement inside a control-flow block or an "
+        "instruction definition can change the physical readout map."
+    )
 
 
 def _measurement_map(circuit: Any, *, reject_feedback: bool = False) -> Dict[int, int]:
@@ -2511,7 +2560,9 @@ def _measurement_map(circuit: Any, *, reject_feedback: bool = False) -> Dict[int
                     live_readouts.add(cargs[0])
             elif mapping:
                 accesses = _MeasurementAccesses()
-                paths, _ = _measurement_paths((entry,), live_readouts, accesses)
+                paths, _ = _measurement_paths(
+                    (entry,), live_readouts, accesses, active_definitions=frozenset()
+                )
                 feedback = {bit_index(circuit, bit) for bit in accesses.feedback}
                 if feedback:
                     break

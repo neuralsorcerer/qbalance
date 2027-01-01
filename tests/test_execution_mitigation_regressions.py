@@ -616,7 +616,9 @@ def test_aer_executes_and_mthree_calibrates_a_fixed_rotation_alias(monkeypatch):
     assert set(backend.target.operation_names) == {"rx_pi", "measure"}
 
 
-@pytest.mark.parametrize(("label", "outcome"), [(None, "0"), ("caller_label", "1")])
+@pytest.mark.parametrize(
+    ("label", "outcome"), [(None, "0"), ("", "0"), ("caller_label", "1")]
+)
 @pytest.mark.parametrize("native_name", ["rx_pi", "drive_x", "precise_u"])
 def test_aer_readout_pulse_alias_retains_its_noise_binding(native_name, label, outcome):
     from math import pi
@@ -773,7 +775,7 @@ def test_aer_dispatches_a_cx_alias_with_its_ordered_noise_binding(
     assert entry.operation.definition.data[0].operation.ctrl_state == control_state
 
 
-@pytest.mark.parametrize("registration", ["cx_o0", "bridge_cx"])
+@pytest.mark.parametrize("registration", ["cx_o0", "bridge_cx", "cx"])
 @pytest.mark.parametrize("local", [False, True])
 def test_aer_applies_open_cx_noise_after_the_full_gate(registration, local):
     aer = pytest.importorskip("qiskit_aer")
@@ -796,7 +798,7 @@ def test_aer_applies_open_cx_noise_after_the_full_gate(registration, local):
     circuit.append(
         (
             gate
-            if registration == gate.name
+            if registration in {gate.name, "cx"}
             else make_target_alias_gate(registration, gate)
         ),
         [0, 1],

@@ -153,7 +153,7 @@ class StrategySpec(BaseModel):
         scalar = _validate_numeric_scalar(value)
         if isinstance(scalar, (bool, np.bool_)):
             raise ValueError(f"{info.field_name} must be an integer, not a boolean")
-        # Hand Pydantic a Python int so validation skips its lossy float coercion.
+        # Give Pydantic an exact integer before its narrower numeric coercion.
         if isinstance(scalar, Rational):
             if scalar.denominator != 1:
                 raise ValueError(f"{info.field_name} must be an integer")
@@ -162,7 +162,7 @@ class StrategySpec(BaseModel):
             if not scalar.is_finite() or scalar != scalar.to_integral_value():
                 raise ValueError(f"{info.field_name} must be an integer")
             return int(scalar)
-        if isinstance(scalar, np.floating):
+        if isinstance(scalar, (float, np.floating)):
             if not np.isfinite(scalar) or np.trunc(scalar) != scalar:
                 raise ValueError(f"{info.field_name} must be an integer")
             return int(scalar)

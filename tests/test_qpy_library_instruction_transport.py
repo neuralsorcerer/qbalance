@@ -1120,9 +1120,12 @@ def test_qpy_preserves_signed_tick_literals_in_box_expressions(nested):
 
 
 @pytest.mark.parametrize("nested", [False, True])
-def test_qpy_preserves_large_integer_box_duration(nested):
-    ticks = (1 << 59) + 3
-
+@pytest.mark.parametrize(
+    "ticks",
+    [(1 << 59) + 3, -((1 << 59) + 3), -(1 << 63)],
+    ids=["positive", "negative", "signed-minimum"],
+)
+def test_qpy_preserves_large_integer_box_duration(nested, ticks):
     def program(duration):
         body = QuantumCircuit(1, name="box_body")
         body.x(0)
@@ -1152,12 +1155,68 @@ def test_qpy_preserves_large_integer_box_duration(nested):
     assert (box(restored).duration, box(restored).unit) == (ticks, "dt")
     assert box(restored).label == "timed"
     assert fingerprint_circuit(source) == fingerprint_circuit(restored)
-    assert fingerprint_circuit(source) != fingerprint_circuit(program(ticks - 3))
+    neighbor = ticks + 1 if ticks < 0 else ticks - 3
+    assert fingerprint_circuit(source) != fingerprint_circuit(program(neighbor))
     if _uses_rust_qpy(qpy):
         assert box(plain).unit == "expr"
         assert box(plain).duration == expr.lift(Duration.dt(ticks))
     else:
         assert (box(plain).duration, box(plain).unit) == (ticks, "dt")
+
+
+@pytest.mark.parametrize("ticks", [-(1 << 63) - 1, 1 << 63], ids=["low", "high"])
+def test_qpy_rejects_integer_box_durations_outside_the_tick_range(ticks):
+    source = QuantumCircuit(1)
+    source.append(BoxOp(QuantumCircuit(1), duration=ticks, unit="dt"), [0])
+
+    stream = BytesIO()
+    with pytest.raises(ValueError, match="Box duration exceeds the QPY tick range"):
+        dump_qpy(qpy, source, stream)
+    assert not stream.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("magnitude", "unit"),
+    [(20, "ns"), ((1 << 53) + 1, "ns"), ((1 << 65) + 1, "ps")],
+    ids=["whole-nanoseconds", "wide-nanoseconds", "wide-picoseconds"],
+)
+def test_qpy_preserves_integer_box_durations_in_physical_units(magnitude, unit):
+    body = QuantumCircuit(1, name="box_body")
+    body.x(0)
+
+    def program(duration):
+        circuit = QuantumCircuit(1, name="timed_box")
+        box = BoxOp(body, duration=duration, unit=unit, label="timed")
+        # Recent Qiskit constructors coerce physical integers to floats.
+        # Exercise an exact integer already present on the box, as on replay.
+        box.duration = duration
+        circuit.append(box, [0])
+        return circuit
+
+    source = program(magnitude)
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    (plain,) = qpy.load(BytesIO(stream.getvalue()))
+    (restored,) = load_qpy(qpy, BytesIO(stream.getvalue()))
+
+    operation = restored.data[0].operation
+    assert type(operation.duration) is int
+    assert (operation.duration, operation.unit, operation.label) == (
+        magnitude,
+        unit,
+        "timed",
+    )
+    assert operation.body.data == body.data
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(source) != fingerprint_circuit(program(magnitude - 1))
+    carrier = plain.data[0].operation
+    assert carrier.unit == unit
+    if _uses_rust_qpy(qpy) or magnitude >= 1 << 63:
+        assert type(carrier.duration) is float
+        assert carrier.duration == float(magnitude)
+    else:
+        assert type(carrier.duration) is int
+        assert carrier.duration == magnitude
 
 
 @pytest.mark.parametrize("dtype", [float, np.float16, np.float32, np.float64])
@@ -1195,6 +1254,60 @@ def test_qpy_preserves_fractional_box_ticks(dtype):
         expr.mul(Duration.dt(1), float(ticks)),
         "expr",
     )
+
+
+@pytest.mark.parametrize(
+    "ticks",
+    [
+        pytest.param(-0.0, id="negative-zero"),
+        pytest.param(20.0, id="whole-ticks"),
+        pytest.param(-2.5, id="signed-fraction"),
+        pytest.param(float(1 << 64), id="wide-ticks"),
+    ],
+)
+def test_qpy_preserves_integral_and_signed_float_box_ticks(ticks):
+    body = QuantumCircuit(1, name="box_body")
+    body.x(0)
+    source = QuantumCircuit(1, name="timed_box")
+    source.append(BoxOp(body, duration=ticks, unit="dt", label="timed"), [0])
+
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    (plain,) = qpy.load(BytesIO(stream.getvalue()))
+    (restored,) = load_qpy(qpy, BytesIO(stream.getvalue()))
+
+    operation = restored.data[0].operation
+    assert type(operation) is BoxOp
+    assert type(operation.duration) is float
+    assert operation.duration.hex() == ticks.hex()
+    assert (operation.unit, operation.label) == ("dt", "timed")
+    assert operation.body.data == body.data
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    carrier = plain.data[0].operation
+    if _uses_rust_qpy(qpy):
+        assert (carrier.duration, carrier.unit) == (
+            expr.mul(Duration.dt(1), ticks),
+            "expr",
+        )
+    else:
+        assert (carrier.duration.hex(), carrier.unit) == (ticks.hex(), "dt")
+
+
+@pytest.mark.parametrize("ticks", [float("inf"), float("nan")], ids=["inf", "nan"])
+def test_qpy_does_not_coerce_nonfinite_box_ticks_to_integers(ticks):
+    source = QuantumCircuit(1)
+    source.append(BoxOp(QuantumCircuit(1), duration=ticks, unit="dt"), [0])
+    stream = BytesIO()
+
+    if _uses_rust_qpy(qpy):
+        with pytest.raises(
+            ValueError, match="Box duration needs a finite QPY tick carrier"
+        ):
+            dump_qpy(qpy, source, stream)
+    else:
+        dump_qpy(qpy, source, stream)
+        (restored,) = load_qpy(qpy, BytesIO(stream.getvalue()))
+        assert restored.data[0].operation.duration.hex() == ticks.hex()
 
 
 @pytest.mark.parametrize(
@@ -1239,6 +1352,29 @@ def test_qpy_preserves_box_scalar_type_and_precision(dtype, magnitude, unit):
         )
     else:
         assert (carrier.duration, carrier.unit) == (float(duration), unit)
+
+
+@pytest.mark.parametrize("constructor", [IfElseOp, WhileLoopOp])
+@pytest.mark.parametrize("value", [2, -2, 1 << 80, -(1 << 80)])
+def test_qpy_preserves_legacy_clbit_condition_integer(constructor, value):
+    source = QuantumCircuit(1, 2, name="bit_predicate")
+    body = QuantumCircuit(1, 2, name="body")
+    body.x(0)
+    operation = constructor((source.clbits[1], value), body, label="guard")
+    source.append(operation, [0], source.clbits)
+
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    (plain,) = qpy.load(BytesIO(stream.getvalue()))
+    (restored,) = load_qpy(qpy, BytesIO(stream.getvalue()))
+
+    assert plain.data[0].operation.condition == (plain.clbits[1], True)
+    restored_operation = restored.data[0].operation
+    assert type(restored_operation) is constructor
+    assert restored_operation.condition == (restored.clbits[1], value)
+    assert type(restored_operation.condition[1]) is int
+    assert restored_operation.label == "guard"
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
 
 
 @pytest.mark.parametrize("constructor", [IfElseOp, WhileLoopOp])

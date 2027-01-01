@@ -771,20 +771,70 @@ def test_run_counts_recovers_loose_classical_slots():
     assert sum(counts.values()) == 50
 
 
+@pytest.mark.parametrize("reachable", [False, True])
+def test_run_counts_detects_provider_readout_in_authored_definitions(reachable):
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Instruction
+    from qiskit.circuit.classical import expr
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    from qbalance.execution.ensemble import run_ensemble
+
+    body = QuantumCircuit(1, 1)
+    body.measure(0, 0)
+    readout = Instruction("provider_readout", 1, 1, [])
+    readout.definition = body
+    wrapper = QuantumCircuit(1, 1)
+    wrapper.append(readout, [0], [0])
+    macro = Instruction("provider_program", 1, 1, [])
+    macro.definition = wrapper
+    program = QuantumCircuit(1, 2)
+    program.x(0)
+    if reachable:
+        program.append(macro, [0], [1])
+    else:
+        with program.if_test(expr.lift(False)):
+            program.append(macro, [0], [1])
+
+    class MacroProvider(BasicSimulator):
+        def run(self, circuit, **options):
+            assert reachable and circuit is program
+            return super().run(circuit.decompose(reps=2), **options)
+
+    backend = MacroProvider()
+    if reachable:
+        assert runner.run_counts(backend, program, shots=4) == {"10": 4}
+        ensemble = run_ensemble(backend, [program], {}, shots=4, seed=0)
+        assert ensemble.counts == {"10": 4}
+        assert ensemble.parity_clbits == (1,)
+        assert ensemble.parity_error is None
+        assert program.data[-1].operation.name == "provider_program"
+    else:
+        with pytest.raises(ValueError, match="has no measurements"):
+            runner.run_counts(backend, program, shots=4)
+
+
 @pytest.mark.parametrize(
     ("reorder", "expected"), [(False, {"01": 7}), (True, {"001": 7})]
 )
+@pytest.mark.parametrize("inherited_accessor", [False, True])
 def test_run_counts_merges_binary_result_aliases_before_register_formatting(
-    reorder, expected
+    reorder, expected, inherited_accessor
 ):
     from qiskit import ClassicalRegister, QuantumCircuit
     from qiskit.circuit import Clbit
     from qiskit.providers.basic_provider import BasicSimulator
+    from qiskit.result import Result
+
+    class ProviderResult(Result):
+        """A provider result that retains Qiskit's standard count accessor."""
 
     class BinaryResultBackend(BasicSimulator):
         def run(self, run_input, **options):
             result = super().run(run_input, **options).result()
             result.results[0].data.counts = {"0b1": 2, "0b001": 5}
+            if inherited_accessor:
+                result = ProviderResult.from_dict(result.to_dict())
             return types.SimpleNamespace(result=lambda: result)
 
     readout = ClassicalRegister(2, "readout")
@@ -823,8 +873,11 @@ def test_run_counts_selects_qiskit_experiment_after_a_format_option():
     from qiskit.providers.basic_provider import BasicSimulator
     from qiskit.result import Result
 
+    selections = []
+
     class ProviderResult(Result):
         def get_counts(self, raw=False, experiment=None):
+            selections.append(experiment)
             if raw:
                 return self.data(experiment)["counts"]
             return super().get_counts(experiment)
@@ -843,6 +896,7 @@ def test_run_counts_selects_qiskit_experiment_after_a_format_option():
     circuit.measure(0, 0)
 
     assert runner.run_counts(ProviderBackend(), circuit, shots=5) == {"1": 5}
+    assert selections == [1]
 
 
 def test_run_counts_rejects_two_matching_qiskit_experiments():
@@ -1153,6 +1207,69 @@ def test_aer_complements_wide_unsigned_literals_before_storing(width, high_bit, 
     assert runner.run_counts(
         aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
     ) == {f"0 {expected:0{destination_width}b}": 4}
+    assert circuit == original
+
+
+@pytest.mark.parametrize(
+    ("width", "destination_width"), [(64, 64), (65, 65), (70, 70), (70, 12)]
+)
+@pytest.mark.parametrize("flag", [0, 1])
+def test_aer_complements_a_widened_measured_boolean_before_storing(
+    width, destination_width, flag
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr, types
+
+    measured = ClassicalRegister(1, "flag")
+    destination = ClassicalRegister(destination_width, "destination")
+    circuit = QuantumCircuit(QuantumRegister(1), measured, destination)
+    if flag:
+        circuit.x(0)
+    circuit.measure(0, measured[0])
+    complement = expr.bit_not(expr.cast(measured[0], types.Uint(width)))
+    value = (
+        complement
+        if destination_width == width
+        else expr.cast(complement, types.Uint(destination_width))
+    )
+    circuit.store(destination, value)
+    original = circuit.copy()
+
+    expected = ((1 << destination_width) - 1) ^ flag
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
+    ) == {f"{expected:0{destination_width}b} {flag}": 4}
+    assert circuit == original
+
+
+@pytest.mark.parametrize("virtual_width", [70, 100_000])
+@pytest.mark.parametrize("flag", [0, 1])
+def test_aer_preserves_nested_wide_complements_in_narrow_expressions(
+    virtual_width, flag
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr, types
+
+    output = ClassicalRegister(2, "output")
+    destination = ClassicalRegister(8, "destination")
+    circuit = QuantumCircuit(QuantumRegister(2), output, destination)
+    if flag:
+        circuit.x(0)
+    circuit.measure(0, output[0])
+    complement = expr.bit_not(expr.cast(output[0], types.Uint(virtual_width)))
+    value = expr.bit_xor(expr.cast(complement, types.Uint(8)), 2)
+    circuit.store(destination, value)
+    with circuit.if_test(expr.equal(value, 253)):
+        circuit.x(1)
+    circuit.measure(1, output[1])
+    original = circuit.copy()
+
+    stored = (255 ^ flag) ^ 2
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
+    ) == {f"{stored:08b} {1 - flag}{flag}": 4}
     assert circuit == original
 
 
@@ -1478,6 +1595,33 @@ def test_aer_does_not_lower_a_multi_source_store_with_cyclic_aliases():
     assert runner._aer_wide_register_store(circuit.data[0].operation) is None
 
 
+@pytest.mark.parametrize("flag", [0, 1])
+def test_aer_keeps_wide_bits_when_an_aliased_store_complements_a_boolean(flag):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
+    from qiskit.circuit.classical import expr, types
+
+    width = 40
+    data = ClassicalRegister(width, "data")
+    swapped = ClassicalRegister(bits=[data[1], data[0], *data[2:]], name="swapped")
+    circuit = QuantumCircuit(QuantumRegister(1), data, swapped)
+    high = 1 << (width - 1)
+    circuit.store(data, high)
+    if flag:
+        circuit.x(0)
+    circuit.measure(0, data[0])
+    higher_bits = expr.bit_and(swapped, (1 << width) - 2)
+    low_bit = expr.cast(expr.bit_not(data[1]), types.Uint(width))
+    circuit.store(data, expr.bit_or(higher_bits, low_bit))
+    original = circuit.copy()
+
+    expected = high | (flag << 1) | 1
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
+    ) == {f"{expected:0{width}b}": 4}
+    assert circuit == original
+
+
 @pytest.mark.parametrize("layout", ["chain", "cycle", "mixed"])
 @pytest.mark.parametrize("complement", [False, True])
 def test_aer_wide_store_reads_original_overlapping_register_bits(layout, complement):
@@ -1742,6 +1886,43 @@ def test_aer_compares_a_widened_boolean_without_a_register_operand(mode, flag_va
     assert runner.run_counts(
         aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
     ) == {f"{1 - flag_value}{flag_value}": 4}
+    assert circuit == original
+
+
+@pytest.mark.parametrize("mode", ["bool_cast", "equal", "literal_first", "switch"])
+@pytest.mark.parametrize("flag", [0, 1])
+def test_aer_compares_a_complemented_widened_boolean(mode, flag):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr, types
+
+    width = 65 if mode == "bool_cast" else 70
+    circuit = QuantumCircuit(2, 2)
+    if flag:
+        circuit.x(0)
+    circuit.measure(0, 0)
+    value = expr.bit_not(expr.cast(circuit.clbits[0], types.Uint(width)))
+    boundary = (1 << width) - 2
+    if mode == "switch":
+        with circuit.switch(value) as case:
+            with case(boundary):
+                circuit.x(1)
+        expected = flag
+    else:
+        if mode == "bool_cast":
+            condition, expected = expr.cast(value, types.Bool()), 1
+        elif mode == "equal":
+            condition, expected = expr.equal(value, boundary), flag
+        else:
+            condition, expected = expr.less(boundary, value), 1 - flag
+        with circuit.if_test(condition):
+            circuit.x(1)
+    circuit.measure(1, 1)
+    original = circuit.copy()
+
+    assert runner.run_counts(
+        aer.AerSimulator(max_parallel_threads=1), circuit, shots=4, seed_simulator=8
+    ) == {f"{expected}{flag}": 4}
     assert circuit == original
 
 
@@ -2613,7 +2794,8 @@ def test_aer_register_index_lowering_preserves_the_store_destination():
 
 @pytest.mark.parametrize("selected", [0, 1])
 @pytest.mark.parametrize("write", [False, True])
-def test_aer_register_index_uses_correlated_selector_bits(selected, write):
+@pytest.mark.parametrize("negation", ["logic_not", "bit_not"])
+def test_aer_register_index_uses_correlated_selector_bits(selected, write, negation):
     aer = pytest.importorskip("qiskit_aer")
     from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
     from qiskit.circuit.classical import expr, types
@@ -2627,7 +2809,7 @@ def test_aer_register_index_uses_correlated_selector_bits(selected, write):
     if selected:
         circuit.x(0)
     circuit.measure(0, selector[0])
-    low = expr.cast(expr.logic_not(selector[0]), types.Uint(2))
+    low = expr.cast(getattr(expr, negation)(selector[0]), types.Uint(2))
     high = expr.shift_left(expr.cast(selector[0], types.Uint(2)), 1)
     # The two address bits are mutually exclusive. Three is unreachable.
     address = expr.bit_or(low, high)

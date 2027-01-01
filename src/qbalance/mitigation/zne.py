@@ -556,6 +556,7 @@ def _inverse_fold_segment(
                     _inverse_fold_segment(body, target, body_physical),
                     label=operation.label,
                 )
+                inverse_operation.name = operation.name
             else:
                 reachable, known = _statically_reachable_blocks(operation)
                 if not known or len(reachable) != 1:
@@ -874,13 +875,17 @@ def _bit_positions(bitstr: str) -> list[int]:
     return [idx for idx, char in enumerate(bitstr) if char in {"0", "1"}]
 
 
-def _validate_bitstring(bitstr: str) -> None:
+def _validated_bitstring_width(bitstr: str, width: int | None) -> int:
     if not isinstance(bitstr, str) or not bitstr:
         raise ValueError("counts keys must be non-empty bitstrings")
     if not any(char in {"0", "1"} for char in bitstr):
         raise ValueError("counts keys must contain at least one binary digit")
     if any(char not in {"0", "1", " "} for char in bitstr):
         raise ValueError("counts keys must contain only binary digits and spaces")
+    key_width = len(bitstr) - bitstr.count(" ")
+    if width is not None and key_width != width:
+        raise ValueError("counts keys must all have the same memory width")
+    return key_width
 
 
 def _parity(bitstr: str, clbits: Sequence[int] | None = None) -> int:
@@ -910,9 +915,10 @@ def _parity_counts(
     *,
     validate: bool,
     clbits: Sequence[int] | None,
-) -> tuple[int, int]:
-    """Count even and odd shots over the selected classical bits."""
-    if validate and not counts:
+    width: int | None = None,
+) -> tuple[int, int, int | None]:
+    """Count even and odd shots and retain the validated memory width."""
+    if validate and (not isinstance(counts, Mapping) or not counts):
         raise ValueError("counts entries must be non-empty mappings")
 
     totals = [0, 0]
@@ -922,7 +928,7 @@ def _parity_counts(
                 count = validate_integral("counts value", c, non_negative=True)
             except ValueError as exc:
                 raise ValueError("counts values must be non-negative integers") from exc
-            _validate_bitstring(bitstr)
+            width = _validated_bitstring_width(bitstr, width)
         else:
             count = int(c)
 
@@ -931,7 +937,7 @@ def _parity_counts(
     even, odd = totals
     if validate and even + odd <= 0:
         raise ValueError("each counts entry must contain at least one shot")
-    return even, odd
+    return even, odd, width
 
 
 def _counts_to_expval_z(
@@ -941,7 +947,7 @@ def _counts_to_expval_z(
     clbits: Sequence[int] | None = None,
 ) -> float:
     """Return the Z-parity expectation, with optional count and key validation."""
-    even, odd = _parity_counts(counts, validate=validate, clbits=clbits)
+    even, odd, _ = _parity_counts(counts, validate=validate, clbits=clbits)
     return (even - odd) / ((even + odd) or 1)
 
 
@@ -964,8 +970,11 @@ def _parity_weight(weight: Any) -> int | float | Fraction | None:
     value = finite_float_or_none(weight)
     # Going through float first keeps the existing representable magnitude
     # range for Decimal and avoids materializing enormous decimal exponents.
-    if isinstance(weight, Decimal) and value:
-        return Fraction(*_decimal_ratio(weight))
+    if isinstance(weight, Decimal):
+        if value:
+            return Fraction(*_decimal_ratio(weight))
+        if value == 0.0 and not weight.is_zero():
+            raise ValueError("A nonzero Decimal weight is too small to represent")
     return value
 
 
@@ -993,17 +1002,22 @@ def parity_expectation_value(
 
     Raises:
         ValueError: If the mapping carries no positive total weight, a key is
-            malformed, or a selected bit does not fit the keys. Also raised for
-            a non-finite weight or an expectation outside floating-point range.
+            malformed, keys have different widths, or a selected bit does not
+            fit the keys. Also raised for a non-mapping input, a non-finite
+            weight, a nonzero Decimal weight that rounds to zero, or an
+            expectation outside floating-point range.
     """
     clbits = _validated_clbits(clbits)
+    if not isinstance(distribution, Mapping):
+        raise ValueError("distribution must be a mapping of bitstrings to weights")
     distribution = _complete_readout_counts(distribution)
     masses: tuple[dict[int, int], dict[int, int]] = ({}, {})
+    width = None
     for bitstr, weight in distribution.items():
         value = _parity_weight(weight)
         if value is None:
             raise ValueError("distribution weights must be finite real numbers")
-        _validate_bitstring(bitstr)
+        width = _validated_bitstring_width(bitstr, width)
         group = masses[_parity(bitstr, clbits)]
         numerator, denominator = value.as_integer_ratio()
         group[denominator] = group.get(denominator, 0) + numerator
@@ -1041,8 +1055,11 @@ def _extrapolated_parity_masses(
     clbits: Sequence[int] | None,
 ) -> tuple[Fraction, Fraction]:
     odd_rates = []
+    width = None
     for counts in counts_per_factor:
-        even, odd = _parity_counts(counts, validate=True, clbits=clbits)
+        even, odd, width = _parity_counts(
+            counts, validate=True, clbits=clbits, width=width
+        )
         odd_rates.append(Fraction(odd, even + odd))
 
     # Fitting a class frequency is equivalent to fitting its parity. Keeping
@@ -1093,7 +1110,8 @@ def zne_extrapolate_counts(
         ValueError: If ``degree`` is not a non-negative integer, the lengths
             differ, there are fewer than ``degree + 1`` (distinct) factors,
             a factor is not finite or is below 1, or a counts mapping has an
-            invalid bitstring or count or contains no shots.
+            invalid bitstring or count or contains no shots. Outcomes across
+            all factors must have the same classical memory width.
     """
     degree = validate_integral("degree", degree, non_negative=True)
     clbits = _validated_clbits(clbits)

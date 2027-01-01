@@ -417,7 +417,8 @@ def strategy_key(spec: Dict[str, Any]) -> str:
         parts.append(f"layout={lm}")
     if rm:
         parts.append(f"route={rm}")
-    if tm:
+    # An empty translation name bypasses the backend-selected plugin.
+    if tm is not None:
         parts.append(f"xlate={tm}")
     seed_transpiler = integer_option("seed_transpiler", 0)
     if seed_transpiler != 0:

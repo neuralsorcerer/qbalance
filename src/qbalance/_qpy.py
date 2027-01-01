@@ -88,6 +88,7 @@ from qbalance._qpy_vector_parameters import (
 )
 from qbalance._qpy_wide_switch import (
     ambiguous_legacy_register_name,
+    decode_clbit_condition,
     decode_legacy_register_condition,
     decode_legacy_register_reference,
     decode_wide_condition,
@@ -110,6 +111,7 @@ _SYMBOLIC_NAME = "qbalance_symbolic_delay"
 _EXPRESSION_DELAY_NAME = "qbalance_expression_delay"
 _REFLECTED_REPLAY = {1: 18, 3: 19, 4: 20, 18: 1, 19: 3, 20: 4}
 _NANOSECONDS_PER_UNIT = {"ps": 1e-3, "ns": 1.0, "us": 1e3, "ms": 1e6, "s": 1e9}
+_QPY_INTEGER_LIMIT = 1 << 63
 
 
 def _is_encoding(value: Any) -> bool:
@@ -406,6 +408,7 @@ def _encode_operations(
     from qiskit.circuit import (
         BoxOp,
         ClassicalRegister,
+        Clbit,
         ControlFlowOp,
         ControlledGate,
         Delay,
@@ -435,6 +438,7 @@ def _encode_operations(
     box_float_durations: dict[str, dict[str, Any]] = {}
     classical_signed_ticks: dict[str, dict[str, int]] = {}
     wide_conditions: dict[str, int] = {}
+    clbit_conditions: dict[str, str] = {}
     legacy_register_references: dict[str, int | None] = {}
     wide_switches: dict[str, dict[str, Any]] = {}
     annotated_controls: dict[str, list[list[int]]] = {}
@@ -698,6 +702,17 @@ def _encode_operations(
             operation.condition, tuple
         ):
             register, value = operation.condition
+            if (
+                isinstance(register, Clbit)
+                and isinstance(value, Integral)
+                and value not in (0, 1)
+            ):
+                # Legacy Clbit comparisons use the integer's truth value.
+                # Native QPY either drops the integer or enforces a signed limit.
+                clbit_conditions[index] = hex(int(value))
+                operation = copy(operation)
+                operation.condition = (register, True)
+                return operation
             if isinstance(register, ClassicalRegister) and isinstance(value, Integral):
                 comparison = int(value)
                 if comparison >= 1 << 63:
@@ -764,7 +779,11 @@ def _encode_operations(
                 box_signed_ticks[index] = signed_ticks
                 operation = copy(operation)
                 operation.duration = duration
-        if type(operation) is BoxOp and operation.unit == "dt":
+        if (
+            type(operation) is BoxOp
+            and operation.unit == "dt"
+            and isinstance(operation.duration, (float, np.floating))
+        ):
             ticks, scalar = encode_scalar_argument(operation.duration, rust_writer=True)
             duration = _fractional_tick_duration(ticks)
             if duration is not None:
@@ -775,11 +794,25 @@ def _encode_operations(
                 operation = copy(operation)
                 operation.duration, operation.unit = duration, "expr"
                 return operation
-        if type(operation) is BoxOp and isinstance(operation.duration, np.floating):
+        if type(operation) is BoxOp and (
+            isinstance(operation.duration, np.floating)
+            or (
+                native_loops
+                and operation.unit == "dt"
+                and type(operation.duration) is float
+            )
+        ):
             value, scalar = encode_scalar_argument(
                 operation.duration, rust_writer=True, numeric_gate=True
             )
-            if type(value) is float and math.isfinite(value) and scalar is not None:
+            if (
+                native_loops
+                and operation.unit == "dt"
+                and type(value) is float
+                and not math.isfinite(value)
+            ):
+                raise ValueError("Box duration needs a finite QPY tick carrier")
+            if type(value) is float and math.isfinite(value):
                 box_float_durations[index] = {
                     "unit": operation.unit,
                     "value": value,
@@ -790,25 +823,49 @@ def _encode_operations(
                     value, operation.unit
                 )
                 return operation
-        if (
-            native_loops
-            and type(operation) is BoxOp
-            and operation.unit == "dt"
-            and isinstance(operation.duration, Integral)
-            and (ticks := int(operation.duration)) > 1 << 53
-        ):
-            if ticks >= 1 << 63:
-                raise ValueError("Box duration exceeds the QPY tick range")
-            box_durations[index] = ticks
-            operation = copy(operation)
-            # Rust stores a numeric box duration as a float. A duration
-            # expression carries the exact integer tick count instead.
-            operation.duration = expr.lift(Duration.dt(ticks))
-            operation.unit = "expr"
-            return operation
+        if type(operation) is BoxOp and isinstance(operation.duration, Integral):
+            magnitude = int(operation.duration)
+            in_range = -_QPY_INTEGER_LIMIT <= magnitude < _QPY_INTEGER_LIMIT
+            if operation.unit == "dt":
+                if not in_range:
+                    raise ValueError("Box duration exceeds the QPY tick range")
+                if native_loops and abs(magnitude) > 1 << 53:
+                    box_durations[index] = magnitude
+                    operation = copy(operation)
+                    # A duration expression keeps signed ticks exact.
+                    operation.duration = expr.lift(Duration.dt(magnitude))
+                    operation.unit = "expr"
+                    return operation
+            elif (
+                operation.unit in _NANOSECONDS_PER_UNIT
+                and type(operation.duration) is int
+                and (native_loops or not in_range)
+            ):
+                carrier, scalar = encode_scalar_argument(
+                    magnitude, rust_writer=True, numeric_gate=True
+                )
+                value = float(carrier)
+                if not math.isfinite(value):
+                    raise ValueError(
+                        "Box duration needs a finite QPY physical-time carrier"
+                    )
+                box_float_durations[index] = {
+                    "unit": operation.unit,
+                    "value": value,
+                    "scalar": scalar,
+                }
+                operation = copy(operation)
+                operation.duration = value
+                return operation
         if not isinstance(operation, Delay):
             return operation
         unit, magnitude, label = operation.unit, operation.duration, operation.label
+        if (
+            unit == "dt"
+            and isinstance(magnitude, Integral)
+            and not -_QPY_INTEGER_LIMIT <= int(magnitude) < _QPY_INTEGER_LIMIT
+        ):
+            raise ValueError("Delay duration exceeds the QPY tick range")
         if unit == "expr" and native_version is None:
             magnitude, signed_ticks = encode_signed_ticks(magnitude)
             if signed_ticks:
@@ -829,30 +886,35 @@ def _encode_operations(
             container = Instruction(_EXPRESSION_DELAY_NAME, 1, 0, [], label=label)
             container.definition = body
             return container
-        if isinstance(magnitude, ParameterExpression) or (
-            wrapped and unit in _NANOSECONDS_PER_UNIT
-        ):
+        physical_unit = unit in _NANOSECONDS_PER_UNIT
+        scalar = None
+        if physical_unit and isinstance(magnitude, np.floating):
+            magnitude, scalar = encode_scalar_argument(
+                magnitude, rust_writer=True, numeric_gate=True
+            )
+        if isinstance(magnitude, ParameterExpression) or (wrapped and physical_unit):
             # Store symbolic durations and wrapped physical units as primitive
             # instruction parameters to preserve their values and identities.
             record = records[index] = {"unit": unit, "label": label}
             if isinstance(magnitude, Integral):
-                carrier, scalar = encode_scalar_argument(
+                carrier, integer_scalar = encode_scalar_argument(
                     int(magnitude), rust_writer=False, numeric_gate=True
                 )
-                if scalar is not None:
+                if integer_scalar is not None:
                     # Keep the exact value outside QPY's signed integer field.
-                    record["scalar"] = scalar
-                    magnitude = carrier
-                    if fingerprint:
-                        operation = copy(operation)
-                        operation.duration = carrier
+                    magnitude, scalar = carrier, integer_scalar
+            if scalar is not None:
+                record["scalar"] = scalar
+                if fingerprint:
+                    operation = copy(operation)
+                    operation.duration = magnitude
             if fingerprint:
                 # QPY assigns fresh names to generic instructions on each dump.
                 # Keep the native delay and include its metadata in the hash.
                 return operation
             return Instruction(_SYMBOLIC_NAME, 1, 0, [magnitude, unit], label=label)
-        if unit in _NANOSECONDS_PER_UNIT:
-            records[index] = {
+        if physical_unit:
+            record = records[index] = {
                 "unit": unit,
                 "magnitude": (
                     int(magnitude)
@@ -861,6 +923,8 @@ def _encode_operations(
                 ),
                 "label": label,
             }
+            if scalar is not None:
+                record["scalar"] = scalar
             return Delay(_duration_expression(float(magnitude), unit))
         if label is not None:
             records.setdefault(index, {"unit": unit, "label": label})
@@ -894,6 +958,8 @@ def _encode_operations(
         details["classical_signed_ticks"] = classical_signed_ticks
     if wide_conditions:
         details["wide_conditions"] = wide_conditions
+    if clbit_conditions:
+        details["clbit_conditions"] = clbit_conditions
     if legacy_register_references:
         details["legacy_register_references"] = legacy_register_references
     if wide_switches:
@@ -1022,6 +1088,7 @@ def _decode_operations(
     box_float_durations = encoding.get("box_float_durations", {})
     classical_signed_ticks = encoding.get("classical_signed_ticks", {})
     wide_conditions = encoding.get("wide_conditions", {})
+    clbit_conditions = encoding.get("clbit_conditions", {})
     legacy_register_references = encoding.get("legacy_register_references", {})
     wide_switches = encoding.get("wide_switches", {})
     annotated_controls = encoding.get("annotated_controls", {})
@@ -1059,11 +1126,16 @@ def _decode_operations(
     if (
         not isinstance(wide_conditions, dict)
         or not isinstance(legacy_register_references, dict)
+        or not isinstance(clbit_conditions, dict)
         or wide_conditions.keys() & legacy_register_references.keys()
+        or clbit_conditions.keys()
+        & (wide_conditions.keys() | legacy_register_references.keys())
     ):
-        raise ValueError("Invalid QBalance QPY register predicates")
+        raise ValueError("Invalid QBalance QPY condition references")
     if not isinstance(classical_signed_ticks, dict) or classical_signed_ticks.keys() & (
-        wide_conditions.keys() | legacy_register_references.keys()
+        wide_conditions.keys()
+        | legacy_register_references.keys()
+        | clbit_conditions.keys()
     ):
         raise ValueError("Invalid QBalance QPY classical signed ticks")
     if not isinstance(wide_switches, dict):
@@ -1122,7 +1194,11 @@ def _decode_operations(
         | set(box_fractional_ticks)
         | set(box_float_durations)
     )
-    unrestored_registers = set(wide_conditions) | set(legacy_register_references)
+    unrestored_conditions = (
+        wide_conditions.keys()
+        | legacy_register_references.keys()
+        | clbit_conditions.keys()
+    )
     unrestored_classical_ticks = set(classical_signed_ticks)
     unrestored_wide_switches = set(wide_switches)
     unrestored_annotations = set(annotated_controls)
@@ -1281,8 +1357,8 @@ def _decode_operations(
             switch_record = wide_switches[index]
             operation = decode_wide_switch(operation, switch_record)
             switch_extra_clbits[index] = switch_record.get("extra_clbits", 0)
-        if index in unrestored_registers:
-            unrestored_registers.remove(index)
+        if index in unrestored_conditions:
+            unrestored_conditions.remove(index)
             operation = copy(operation)
             if (
                 index in legacy_register_references
@@ -1300,6 +1376,10 @@ def _decode_operations(
             elif index in wide_conditions:
                 operation.condition = decode_wide_condition(
                     operation.condition, wide_conditions[index]
+                )
+            elif index in clbit_conditions:
+                operation.condition = decode_clbit_condition(
+                    operation.condition, clbit_conditions[index]
                 )
             else:
                 operation.condition = decode_legacy_register_condition(
@@ -1350,6 +1430,8 @@ def _decode_operations(
                 or not math.isfinite(value)
                 or not isinstance(unit, str)
                 or (unit != "dt" and unit not in _NANOSECONDS_PER_UNIT)
+                or "scalar" not in record
+                or (record["scalar"] is None and unit != "dt")
                 or (operation.duration, operation.unit)
                 != _box_float_carrier(value, unit)
             ):
@@ -1358,8 +1440,19 @@ def _decode_operations(
                 )
             unrestored_boxes.remove(index)
             operation = copy(operation)
-            operation.duration = decode_scalar_argument(
-                value, record.get("scalar"), numpy_float_only=True
+            scalar = record["scalar"]
+            physical_integer = (
+                unit != "dt"
+                and isinstance(scalar, list)
+                and bool(scalar)
+                and scalar[0] in ("int", "gate_wide_int")
+            )
+            operation.duration = (
+                value
+                if scalar is None
+                else decode_scalar_argument(
+                    value, scalar, numpy_float_only=not physical_integer
+                )
             )
             operation.unit = unit
         elif index in box_durations:
@@ -1367,7 +1460,8 @@ def _decode_operations(
             if (
                 type(operation) is not BoxOp
                 or type(ticks) is not int
-                or not (1 << 53) < ticks < (1 << 63)
+                or not -_QPY_INTEGER_LIMIT <= ticks < _QPY_INTEGER_LIMIT
+                or abs(ticks) <= 1 << 53
                 or operation.unit != "expr"
                 or operation.duration != expr.lift(Duration.dt(ticks))
             ):
@@ -1409,7 +1503,12 @@ def _decode_operations(
                 raise ValueError("Invalid QBalance QPY wrapped duration expression")
             delay = body.data[0].operation.copy()
         elif isinstance(operation, Delay) and "magnitude" in record:
-            delay = Delay(record["magnitude"], unit)
+            magnitude = record["magnitude"]
+            if "scalar" in record:
+                magnitude = decode_scalar_argument(
+                    magnitude, record["scalar"], numpy_float_only=True
+                )
+            delay = Delay(magnitude, unit)
         elif isinstance(operation, Delay) and operation.unit == unit:
             delay = operation.copy()
         else:
@@ -1487,9 +1586,9 @@ def _decode_operations(
         raise ValueError(
             "QBalance QPY classical signed ticks refer to a missing instruction"
         )
-    if unrestored_registers:
+    if unrestored_conditions:
         raise ValueError(
-            "QBalance QPY register reference refers to a missing instruction"
+            "QBalance QPY condition reference refers to a missing instruction"
         )
     if unrestored_wide_switches:
         raise ValueError("QBalance QPY wide switch refers to a missing instruction")

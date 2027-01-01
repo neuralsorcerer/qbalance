@@ -6,11 +6,105 @@
 
 import pytest
 from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
-from qiskit.circuit import Gate
+from qiskit.circuit import Gate, Instruction
 from qiskit.circuit.classical import expr, types
 
 from qbalance._readout_provenance import measurement_parity_slots
 from qbalance.utils import measured_output_clbits
+
+
+@pytest.mark.parametrize(
+    "condition", [None, True, False], ids=["direct", "live", "dead"]
+)
+def test_parity_tracks_reachable_readouts_in_authored_definitions(condition):
+    definition = QuantumCircuit(1, 2)
+    definition.measure(0, 0)
+    definition.store(definition.clbits[1], True)
+    readout = Instruction("provider_readout", 1, 2, [])
+    readout.definition = definition
+    wrapper = QuantumCircuit(1, 2)
+    wrapper.append(readout, [0], [1, 0])
+    program = Instruction("provider_program", 1, 2, [])
+    program.definition = wrapper
+
+    circuit = QuantumCircuit(2, 3)
+    circuit.measure(1, 0)
+    circuit.measure(1, 1)
+    if condition is None:
+        circuit.append(program, [0], [0, 2])
+    else:
+        with circuit.if_test(expr.lift(condition)):
+            circuit.append(program, [0], [0, 2])
+
+    expected = (0, 1) if condition is False else (1, 2)
+    assert measurement_parity_slots(circuit) == (expected, ())
+    assert measured_output_clbits(circuit) == expected
+
+
+@pytest.mark.parametrize("destination", ["bit", "index", "register"])
+def test_ensemble_keeps_a_measurement_rewritten_to_its_branch_value(destination):
+    aer = pytest.importorskip("qiskit_aer")
+    from qbalance.execution.ensemble import run_ensemble
+    from qbalance.mitigation.zne import parity_expectation_value
+
+    circuit = QuantumCircuit(1, 2)
+    output, scratch = circuit.clbits
+    register = circuit.cregs[0]
+    if destination == "index":
+        target = expr.index(register, 0)
+    elif destination == "register":
+        target = register
+    else:
+        target = output
+    circuit.x(0)
+    circuit.measure(0, output)
+    with circuit.if_test((output, 1)) as other:
+        circuit.store(target, 1 if destination == "register" else True)
+    with other:
+        circuit.store(target, 0 if destination == "register" else False)
+    circuit.store(scratch, True)
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1), [circuit], {}, shots=8, seed=0
+    )
+
+    assert result.counts == {"11": 8}
+    assert result.parity_error is None
+    assert result.parity_clbits == (0,)
+    assert measured_output_clbits(circuit) == (0,)
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == -1.0
+
+
+@pytest.mark.parametrize(
+    ("operation", "value", "amount", "expected"),
+    [("shift_left", 5, 2, 4), ("shift_right", 6, 2, 1), ("bit_not", 2, None, 5)],
+)
+def test_ensemble_uses_constant_unsigned_readout_conditions(
+    operation, value, amount, expected
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qbalance.execution.ensemble import run_ensemble
+    from qbalance.mitigation.zne import parity_expectation_value
+
+    word = expr.lift(value, types.Uint(3))
+    arguments = (word,) if amount is None else (word, amount)
+    computed = getattr(expr, operation)(*arguments)
+    circuit = QuantumCircuit(1, 2)
+    untouched, output = circuit.clbits
+    circuit.x(0)
+    with circuit.if_test(expr.equal(computed, expr.lift(expected, word.type))) as other:
+        circuit.measure(0, output)
+    with other:
+        circuit.store(output, True)
+    circuit.store(untouched, True)
+
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1), [circuit], {}, shots=8, seed=0
+    )
+
+    assert result.counts == {"11": 8}
+    assert result.parity_error is None
+    assert result.parity_clbits == (1,)
+    assert parity_expectation_value(result.counts, clbits=result.parity_clbits) == -1.0
 
 
 @pytest.mark.parametrize("alternate", [None, False, True])

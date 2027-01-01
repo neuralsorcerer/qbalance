@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
 from itertools import count, groupby, product, repeat
-from math import prod
+from math import nextafter, prod
 from numbers import Integral, Real
 from types import SimpleNamespace
 from typing import (
@@ -43,6 +43,7 @@ from qbalance.utils import (
     _readout_blocks,
     _replace_control_flow_blocks,
     bit_index,
+    executable_instruction_parts,
     finite_float_or_none,
     instruction_parts,
     is_terminal_measurement,
@@ -60,6 +61,7 @@ def _prepare_cut_search_gates(circuit: Any) -> tuple[Any, dict[int, Any]]:
     from qiskit.circuit import Gate, Instruction
     from qiskit.circuit.exceptions import CircuitError
     from qiskit.circuit.library import UnitaryGate
+    from qiskit.exceptions import QiskitError
     from qiskit.quantum_info import Operator
 
     if not isinstance(circuit, QuantumCircuit):
@@ -77,11 +79,12 @@ def _prepare_cut_search_gates(circuit: Any) -> tuple[Any, dict[int, Any]]:
                 gate.to_matrix()
             except CircuitError:
                 if gate.definition is not None:
-                    # Qiskit can compute a matrix from a definition the
-                    # cut finder's direct matrix lookup cannot use.
-                    replacement = UnitaryGate(
-                        Operator(gate).data, label=gate.label or gate.name
-                    )
+                    # A definition can expose the matrix or delegate to an
+                    # opaque hardware instruction. Keep the latter intact.
+                    with suppress(QiskitError):
+                        replacement = UnitaryGate(
+                            Operator(gate).data, label=gate.label or gate.name
+                        )
             else:
                 continue
 
@@ -204,6 +207,14 @@ def find_cuts_best_effort(
                 f"finder (find_cuts/OptimizationParameters/DeviceConstraints): {e}"
             ) from e
 
+    if isinstance(max_gamma, Decimal):
+        # The add-on compares its floating-point costs to the cutoff. Keep
+        # that comparison in binary64 without admitting costs above the limit.
+        cutoff = float(max_gamma)
+        if Decimal.from_float(cutoff) > max_gamma:
+            cutoff = nextafter(cutoff, -np.inf)
+        max_gamma = cutoff
+
     # The add-on randomizes ties between equal-cost cuts. Choose a fixed
     # seed so identical circuits produce reusable subexperiment artifacts.
     optimization = OptimizationParameters(
@@ -233,6 +244,7 @@ def find_cuts_best_effort(
                 "Cut planning requires a circuit with no classical registers or bits."
             )
         circuit, _ = _prepare_explicit_cuts(circuit)
+        circuit = _prune_unreachable_cut_instructions(circuit)
         circuit = PassManager(_cutting_name_pass()).run(circuit)
         circuit = _split_cut_finder_loops(circuit, subcircuit_qubits)
         planned, metadata = _plan_cuts(circuit, subcircuit_qubits, search)
@@ -318,10 +330,36 @@ def _uses_classical_data(operation: Any, clbits: tuple[Any, ...]) -> bool:
     )
 
 
+def _prune_unreachable_cut_instructions(circuit: Any) -> Any:
+    """Keep dead operations out of name resolution, including in static loops."""
+    from qiskit.circuit import ForLoopOp
+
+    live = []
+    changed = False
+    for operation, qubits, clbits in executable_instruction_parts(
+        circuit.data, include_loop_jump=True, resolve_literals=True
+    ):
+        if isinstance(operation, ForLoopOp):
+            (body,) = operation.blocks
+            reachable = _prune_unreachable_cut_instructions(body)
+            if reachable is not body:
+                operation = _replace_control_flow_blocks(operation, [reachable])
+                changed = True
+        live.append((operation, qubits, clbits))
+    if not changed and len(live) == len(circuit.data):
+        return circuit
+    filtered = circuit.copy_empty_like()
+    for operation, qubits, clbits in live:
+        filtered.append(operation, qubits, clbits, copy=False)
+    return filtered
+
+
 def _cutting_name_pass() -> Any:
     """Keep defined gates from being mistaken for cutting or scheduling directives."""
     from qiskit.circuit import (
         Barrier,
+        BreakLoopOp,
+        ContinueLoopOp,
         ForLoopOp,
         IfElseOp,
         Store,
@@ -345,6 +383,8 @@ def _cutting_name_pass() -> Any:
     return CuttingOperationNames(
         reserved_operations={
             "barrier": Barrier,
+            "break_loop": BreakLoopOp,
+            "continue_loop": ContinueLoopOp,
             "csxdg": SXdgGate().control(),
             "cut_wire": CutWire,
             "for_loop": ForLoopOp,
@@ -380,17 +420,18 @@ def _cut_quantum_instruction(operation: Any, clbits: tuple[Any, ...]) -> Any | N
             )
             quantum.add_bits(body.qubits)
             quantum.add_register(*body.qregs)
-            for entry in body.data:
-                child = entry.operation
-                if isinstance(child, (BreakLoopOp, ContinueLoopOp)) and entry.clbits:
+            for child, qubits, clbits in executable_instruction_parts(
+                body.data, include_loop_jump=True, resolve_literals=True
+            ):
+                if isinstance(child, (BreakLoopOp, ContinueLoopOp)) and clbits:
                     # A jump carries the loop's resource list without
                     # reading it. Drop the discarded classical operands.
                     child = child.to_mutable()
                     child.num_clbits = 0
                 else:
-                    child = _cut_quantum_instruction(child, entry.clbits)
+                    child = _cut_quantum_instruction(child, clbits)
                 if child is not None:
-                    quantum.append(child, entry.qubits, copy=False)
+                    quantum.append(child, qubits, copy=False)
             return operation.replace_blocks([quantum])
     if _uses_classical_data(operation, clbits):
         raise ValueError(
@@ -415,21 +456,21 @@ def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
     independent classical stores are dropped, and wider gates are unrolled.
     """
     from qiskit import QuantumCircuit
-    from qiskit.circuit import ControlFlowOp, Measure, Store
-    from qiskit.transpiler import PassManager
+    from qiskit.circuit import (
+        BreakLoopOp,
+        ContinueLoopOp,
+        Measure,
+        Store,
+    )
+    from qiskit.transpiler import PassManager, Target
     from qiskit.transpiler.passes import Unroll3qOrMore
 
     circuit, _ = _expose_defined_operations(circuit, _has_readout_or_store)
+    circuit = _prune_unreachable_cut_instructions(circuit)
     active = []
     changed = False
     for entry in circuit.data:
         operation = entry.operation
-        if isinstance(operation, ControlFlowOp) and _is_inactive_control_flow(
-            operation
-        ):
-            # Dead blocks can contain opaque instructions with conflicting names.
-            changed = True
-            continue
         if isinstance(operation, Store) and operation.name != "store":
             # Qiskit's DAG can reorder renamed stores across the measurements
             # they overwrite. Restore the name before checking terminality.
@@ -460,9 +501,13 @@ def _unitary_part(circuit: Any) -> Tuple[Any, List[int]]:
         operation = _cut_quantum_instruction(inst, cargs)
         if operation is not None:
             unitary.append(operation, [bit_index(circuit, qubit) for qubit in qargs])
-    return PassManager([Unroll3qOrMore(), resolve_names]).run(unitary), list(
-        readouts.values()
-    )
+    # Loop jumps carry their enclosing loop's wires. Older Qiskit tries to
+    # unroll wide jumps as if they were gates with definitions.
+    retained = Target()
+    retained.add_instruction(BreakLoopOp, name="break_loop")
+    retained.add_instruction(ContinueLoopOp, name="continue_loop")
+    unroll = Unroll3qOrMore(target=retained)
+    return PassManager([unroll, resolve_names]).run(unitary), list(readouts.values())
 
 
 def _split_static_cut_loop(
@@ -472,29 +517,45 @@ def _split_static_cut_loop(
     *,
     ignore_scheduling: bool = True,
 ) -> list[tuple[Any, list[int]]] | None:
-    """Separate a static loop when each independent gate component fits."""
-    from qiskit.circuit import Barrier, Delay, ForLoopOp, Gate
+    """Separate a static loop when each independent quantum component fits."""
+    from qiskit.circuit import (
+        Barrier,
+        BreakLoopOp,
+        ContinueLoopOp,
+        Delay,
+        ForLoopOp,
+        Gate,
+        Reset,
+    )
     from qiskit.converters import circuit_to_dag, dag_to_circuit
 
     indexset, parameter, body = loop.params
+    if not indexset:
+        return []
     if body.num_clbits or body.num_vars or body.num_stretches:
         return None
 
     topology = body.copy_empty_like()
-    for entry in body.data:
-        operation = entry.operation
+    jump = None
+    for operation, qubits, _ in executable_instruction_parts(
+        body.data, include_loop_jump=True, resolve_literals=True
+    ):
+        if isinstance(operation, (BreakLoopOp, ContinueLoopOp)):
+            # A jump is shared by all components but does not connect them.
+            jump = operation
+            break
         if isinstance(operation, (Barrier, Delay)):
             if not ignore_scheduling:
                 return None
             continue
-        if isinstance(operation, Gate):
-            if not entry.qubits and not ignore_scheduling:
+        if isinstance(operation, (Gate, Reset)):
+            if not qubits and not ignore_scheduling:
                 return None
-            topology.append(entry, copy=False)
+            topology.append(operation, qubits, copy=False)
             continue
         if not isinstance(operation, ForLoopOp):
             return None
-        inner_wires = [bit_index(body, qubit) for qubit in entry.qubits]
+        inner_wires = [bit_index(body, qubit) for qubit in qubits]
         inner = _split_static_cut_loop(
             operation, inner_wires, width_limit, ignore_scheduling=ignore_scheduling
         )
@@ -519,6 +580,10 @@ def _split_static_cut_loop(
         block = dag_to_circuit(component, copy_operations=False)
         if index == 0:
             block.global_phase = body.global_phase
+        if jump is not None:
+            confined = jump.to_mutable()
+            confined.num_qubits = block.num_qubits
+            block.append(confined, block.qubits, copy=False)
         wires = [indices[bit_index(body, qubit)] for qubit in block.qubits]
         binder = parameter if parameter in block.parameters else None
         split.append((ForLoopOp(indexset, binder, block, label=loop.label), wires))
@@ -685,28 +750,47 @@ def _prepare_cut_markers(circuit: Any) -> Any:
             prepared.append(entry, copy=False)
             continue
         basis = gate.basis
+        maps, coefficients = basis.maps, basis.coeffs
+        changed = False
         if gate.basis_id is not None:
             # Generation sets the map ID for every term. Give a fixed
             # marker one unweighted map so generation cannot change it.
-            basis = QPDBasis([basis.maps[gate.basis_id]], [1.0])
-        elif any(coeff == 0.0 for coeff in basis.coeffs):
+            maps, coefficients = [maps[gate.basis_id]], [1.0]
+            changed = True
+        elif any(coeff == 0 for coeff in coefficients):
             active = [
                 (operations, coeff)
-                for operations, coeff in zip(basis.maps, basis.coeffs)
-                if coeff != 0.0
+                for operations, coeff in zip(maps, coefficients, strict=True)
+                if coeff != 0
             ]
-            maps, coeffs = zip(*active)
-            basis = QPDBasis(maps, coeffs)
+            maps, coefficients = zip(*active)
+            changed = True
         resolved_maps = []
-        changed = False
-        for term in basis.maps:
+        for term in maps:
             resolved = tuple(resolve_operations(ops) for ops in term)
             changed |= any(after is not before for before, after in zip(term, resolved))
             resolved_maps.append(resolved)
-        if changed or isinstance(basis.coeffs, np.ndarray):
+        if changed or isinstance(coefficients, np.ndarray):
             # The add-on compares coefficient sequences when matching each cut's
-            # two halves. NumPy array equality does not produce a scalar result.
-            basis = QPDBasis(resolved_maps, list(basis.coeffs))
+            # two halves. When NumPy infers a fixed-width integer array, use
+            # floating carriers so the add-on's sum cannot overflow in that dtype.
+            # Keep the exact terms for overhead and reconstruction.
+            # Rebuilding with Decimal would round the normalized weights in the
+            # caller's decimal context. Fractions keep that arithmetic exact.
+            carriers = [
+                (
+                    Fraction(coefficient)
+                    if isinstance(coefficient, Decimal)
+                    else coefficient
+                )
+                for coefficient in coefficients
+            ]
+            if np.asarray(carriers).dtype.kind in "iu":
+                carriers = [
+                    _public_cut_weight(Fraction(int(coefficient)))
+                    for coefficient in carriers
+                ]
+            basis = QPDBasis(resolved_maps, carriers)
         # partition_problem assigns the cut ID to both halves through the
         # definition. Rebuild it so no already-expanded label survives.
         compact = TwoQubitQPDGate(basis, label=gate.label)
@@ -1076,7 +1160,16 @@ def _generate_exact_subexperiments(problem: Any, terms: int) -> tuple[Any, Any]:
         [_coefficient_fraction(coeff) for coeff in basis.coeffs]
         for basis in problem.bases
     ]
-    samples = generate_qpd_weights(problem.bases, num_samples=np.inf)
+    # The add-on's probability filters require NumPy floating-point arrays.
+    # Fractions and decimals can leave the normalized probabilities in an
+    # object array. Generate their maps using the uniform carriers below.
+    samples = (
+        generate_qpd_weights(problem.bases, num_samples=np.inf)
+        if all(
+            np.asarray(basis.probabilities).dtype.kind == "f" for basis in problem.bases
+        )
+        else {}
+    )
     if len(samples) == terms:
         subexperiments, _ = generate_cutting_experiments(
             circuits=problem.subcircuits,
@@ -1114,7 +1207,7 @@ def _generate_exact_subexperiments(problem: Any, terms: int) -> tuple[Any, Any]:
             maps = [
                 operations
                 for operations, coeff in zip(gate.basis.maps, gate.basis.coeffs)
-                if coeff != 0.0
+                if coeff != 0
             ]
             uniform.append(
                 SingleQubitQPDGate(
@@ -1253,7 +1346,7 @@ def prepare_cutting_experiment(
 
     overhead = _sampling_overhead(problem.bases)
     nonzero_terms = prod(
-        sum(1 for coeff in basis.coeffs if coeff != 0.0) for basis in problem.bases
+        sum(1 for coeff in basis.coeffs if coeff != 0) for basis in problem.bases
     )
     subexperiments, coefficients = _generate_exact_subexperiments(
         problem, nonzero_terms

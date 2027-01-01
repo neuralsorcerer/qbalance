@@ -220,12 +220,16 @@ def _gate_registration_supported(
             if len(parameters) != len(instruction.params):
                 return False
             if parameters and isinstance(parameters[0], np.ndarray):
-                from qiskit.circuit.library import HamiltonianGate, UnitaryGate
+                from qiskit.circuit.library import (
+                    HamiltonianGate,
+                    Isometry,
+                    UnitaryGate,
+                )
 
                 # Qiskit's scalar parameter lookup rejects ndarray parameters.
                 # The identity check above compares these gates' actual parameters.
                 gate_class = getattr(registered, "base_class", None)
-                if gate_class is UnitaryGate:
+                if gate_class in (Isometry, UnitaryGate):
                     return True
                 if gate_class is HamiltonianGate:
                     has_bounds = getattr(target, "gate_has_angle_bounds", None)

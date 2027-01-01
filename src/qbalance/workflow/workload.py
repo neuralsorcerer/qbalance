@@ -17,6 +17,7 @@ import tempfile
 import zipfile
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from decimal import localcontext
 from fractions import Fraction
 from importlib.metadata import Distribution, entry_points
 from itertools import groupby
@@ -371,7 +372,7 @@ class BalancedWorkload:
             strategies = self.evaluation_history.get(name, [])
             selected = self.selections.get(name)
             selected_metrics = (
-                _ranking_metrics(selected.metrics) if selected is not None else None
+                _ranking_metrics(selected.metrics) if selected is not None else {}
             )
             entries: List[Tuple[float, Mapping[str, Any], Dict[str, Any]]] = []
             matched = False
@@ -380,7 +381,7 @@ class BalancedWorkload:
                     not matched
                     and selected is not None
                     and strategy.spec == selected.spec
-                    and _ranking_metrics(strategy.metrics) == selected_metrics
+                    and _ranking_metrics_match(strategy.metrics, selected_metrics)
                 )
                 entries.append(
                     _candidate_ranking_entry(
@@ -477,14 +478,14 @@ class BalancedWorkload:
                 )
             check_dataset_output_directory(self.dataset, out_dir)
 
-        sources = _dataset_publication_sources(self.dataset)
+        publication_sources = _dataset_publication_sources(self.dataset)
 
         # Written beside out_dir and swapped in at the end, so a save that
         # fails midway leaves an existing one intact rather than deleted.
         def check_destination(target: Path) -> None:
             if not overwrite and os.path.lexists(target):
                 raise FileExistsError(f"{target} exists (use overwrite=True)")
-            for source in sources:
+            for source in publication_sources():
                 check_dataset_output_directory(
                     source, target, published_files=published_files
                 )
@@ -576,6 +577,7 @@ class BalancedWorkload:
             with suppress(OSError):
                 dataset._qasm_include_cwd = Path.cwd()
         dataset._verify_root()
+        artifact_root = dataset._artifact_root(dataset.root)
         dataset.records = copy.deepcopy(dataset.records)
         # Freeze the results before copying files. This also replaces non-finite
         # metrics with null and rejects collisions when JSON stringifies keys.
@@ -625,7 +627,7 @@ class BalancedWorkload:
                     raise ValueError(
                         f"Record {copied.name!r}: schedule changed after evaluation"
                     )
-            source = dataset.root / original.artifact
+            source = artifact_root / original.artifact
             destination = dataset_out / copied.artifact
             try:
                 shutil.copy2(source, destination)
@@ -743,7 +745,7 @@ class BalancedWorkload:
                 check_dataset_output_file(source, zip_path)
 
         check_destination(self.dataset)
-        sources = _dataset_publication_sources(self.dataset)
+        publication_sources = _dataset_publication_sources(self.dataset)
         zip_path.parent.mkdir(parents=True, exist_ok=True)
         zip_path = _resolve_output_directory(zip_path.parent) / zip_path.name
         # Stage beside the archive under a short name so long destinations fit.
@@ -763,7 +765,7 @@ class BalancedWorkload:
                     _write_archive_member(z, path, content)
             # Moved into place only once complete, so a failed export leaves
             # an existing archive intact rather than truncated.
-            check_destination(*sources)
+            check_destination(*publication_sources())
             if overwrite:
                 archive.replace(zip_path)
             elif os.name == "nt":
@@ -784,19 +786,37 @@ class BalancedWorkload:
         return _published_output_path(requested, zip_path)
 
 
-def _dataset_publication_sources(dataset: CircuitDataset) -> tuple[CircuitDataset, ...]:
-    """Keep the dataset location and QASM include lookup anchored during staging."""
+def _dataset_publication_sources(
+    dataset: CircuitDataset,
+) -> Callable[[], Iterator[CircuitDataset]]:
+    """Keep the entry artifact references available to the publication checks."""
     source = copy.copy(dataset)
     source.root = Path(dataset.root).absolute()
     if source._qasm_include_cwd is None:
         with suppress(OSError):
             source._qasm_include_cwd = Path.cwd()
-    resolved = source.root.resolve()
-    if resolved == source.root:
-        return (source,)
-    original = copy.copy(source)
-    original.root = resolved
-    return source, original
+    roots = tuple(dict.fromkeys((source.root, source.root.resolve())))
+    entry_records = [copy.copy(record) for record in tuple(source.records)]
+
+    def sources() -> Iterator[CircuitDataset]:
+        current_records = [copy.copy(record) for record in tuple(dataset.records)]
+        current = {(record.artifact, record.format) for record in current_records}
+        old_records = [
+            record
+            for record in entry_records
+            if (record.artifact, record.format) not in current
+        ]
+        for root in roots:
+            rooted = copy.copy(source)
+            rooted.root = root
+            rooted.records = current_records
+            yield rooted
+            if old_records:
+                previous = copy.copy(rooted)
+                previous.records = old_records
+                yield previous
+
+    return sources
 
 
 def _export_qasm_with_includes(
@@ -916,6 +936,19 @@ def _ranking_metrics(metrics: Mapping[str, Any]) -> Dict[str, Any]:
     except (TypeError, ValueError):
         pass
     return restore_measurement_flip_maps(normalized)
+
+
+def _ranking_metrics_match(
+    metrics: Mapping[str, Any], selected: Dict[str, Any]
+) -> bool:
+    """Keep distinct JSON scalar types and support in-memory-only metrics."""
+    normalized = _ranking_metrics(metrics)
+    try:
+        return _payload_digest(normalized) == _payload_digest(selected)
+    except (TypeError, ValueError):
+        # In-memory objective metrics have additional types such as Decimal.
+        with localcontext():
+            return normalized == selected
 
 
 def _require_json_object(value: Any, field: str) -> Mapping[str, Any]:
@@ -1316,8 +1349,9 @@ class Workload:
         each candidate, scored with the objective (lower is better), and the
         best feasible candidate is selected; among equal scores, the one that
         comes first in the candidate order.  A candidate whose cutting,
-        compilation, execution or requested mitigation fails stays in the
-        evaluation history but cannot be selected.
+        compilation, execution or requested mitigation fails, or whose
+        objective score is non-finite, stays in the evaluation history but
+        cannot be selected.
 
         Args:
             objective (default: None): Objective to minimize;
@@ -1407,7 +1441,7 @@ class Workload:
         # including the artifact digests and schedule sidecars.
         dataset_root = Path(self.dataset.root).absolute()
         dataset = copy.copy(self.dataset)
-        dataset.root = dataset_root
+        dataset.root = dataset._artifact_root(dataset_root)
         dataset.records = copy.deepcopy(self.dataset.records)
         _unique_workload_names(dataset.records)
         # QASM's legacy include path also searches the caller's directory.
@@ -1578,6 +1612,12 @@ class Workload:
                 (s.metrics for history in evaluation_history.values() for s in history),
             )
 
+        # Retain the requested spelling while it reaches the evaluated path.
+        if (
+            dataset.root != dataset_root
+            and dataset._artifact_root(dataset_root) == dataset.root
+        ):
+            dataset.root = dataset_root
         balanced = BalancedWorkload(
             dataset=dataset,
             backend_spec=backend_spec,
@@ -2056,7 +2096,12 @@ def _score_candidate(
         ):
             m["objective_score"] = None
         else:
-            m["objective_score"] = objective.score(measured)
+            score = objective.score(measured)
+            m["objective_score"] = score
+            if finite_float_or_none(score) is None:
+                # Keep a new rejection distinct from a missing historical score.
+                m["strategy_failed"] = True
+                m["strategy_failure_reason"] = "no finite objective score"
     return m
 
 
@@ -2279,7 +2324,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 
 # Bump when compilation output, cache keys, or artifact transport changes.
-_COMPILE_CACHE_VERSION = 124
+_COMPILE_CACHE_VERSION = 126
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:
@@ -2294,6 +2339,7 @@ def _target_operation_key(operation: Any) -> tuple[Any, ...]:
     )
     from qiskit.circuit.library import (
         DiagonalGate,
+        Isometry,
         PauliEvolutionGate,
         UCRXGate,
         UCRYGate,
@@ -2341,6 +2387,10 @@ def _target_operation_key(operation: Any) -> tuple[Any, ...]:
     if isinstance(operation, ControlledGate):
         # A renamed closed control can share the spelling of an open control.
         key = (*key, operation.num_ctrl_qubits, operation.ctrl_state)
+    if base_class is Isometry:
+        # Equal matrices on the same number of wires can require different
+        # initial states on the extra wires.
+        return (*key, operation.num_ancillas_zero, operation.num_ancillas_dirty)
     if base_class is PauliEvolutionGate:
         # Only the evolution time is in params. QPY also captures the
         # Hamiltonian, its synthesis settings, and any assigned definition.

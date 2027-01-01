@@ -35,11 +35,12 @@ def _metric_value(metrics: Mapping[str, object] | None, key: str) -> _MetricValu
         if raw.ndim != 0 or raw.dtype.kind in "Mm" or _has_numpy_mask(raw):
             return float("inf")
         raw = raw[()]
-    if isinstance(raw, str):
+    if isinstance(raw, (str, bytes, bytearray)):
         with localcontext() as context:
             context.traps[InvalidOperation] = True
             try:
-                raw = _parse_finite_decimal(raw)
+                text = raw if isinstance(raw, str) else raw.decode("ascii")
+                raw = _parse_finite_decimal(text)
             except (InvalidOperation, ValueError):
                 return float("inf")
     # These real scalars can be finite outside the range of a float. Compare

@@ -3,6 +3,9 @@
 #
 # This source code is licensed under the MIT license found in the root directory of this source tree.
 
+from io import BytesIO
+
+import numpy as np
 import pytest
 from qiskit import QuantumCircuit, qpy
 from qiskit.circuit import (
@@ -22,7 +25,49 @@ from qiskit.transpiler import PassManager
 from qiskit.transpiler.passes import UnrollForLoops
 
 from qbalance import load_dataset, load_qpy_circuits, save_dataset
+from qbalance._qpy import dump_qpy, load_qpy
 from qbalance.cache import fingerprint_circuit
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "annotated"])
+@pytest.mark.parametrize("magnitude", [np.nextafter(1.0, 2.0), -0.0])
+def test_qpy_preserves_numpy_float64_physical_delays(wrapped, magnitude):
+    def program(value):
+        circuit = QuantumCircuit(1, name="timed")
+        delay = Delay(value, "ns")
+        delay.label = "physical delay"
+        operation = AnnotatedOperation(delay, []) if wrapped else delay
+        circuit.append(operation, [0], copy=False)
+        return circuit
+
+    source = program(np.float64(magnitude))
+    payload = BytesIO()
+    dump_qpy(qpy, source, payload)
+    (restored,) = load_qpy(qpy, BytesIO(payload.getvalue()))
+
+    operation = restored.data[0].operation
+    delay = operation.base_op if wrapped else operation
+    assert type(delay.duration) is np.float64
+    assert delay.duration.tobytes() == np.float64(magnitude).tobytes()
+    assert (delay.unit, delay.label) == ("ns", "physical delay")
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(source) != fingerprint_circuit(program(float(magnitude)))
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "annotated"])
+def test_qpy_rejects_delays_outside_the_tick_range_before_writing(wrapped):
+    delay = Delay(1 << 63, "dt")
+    circuit = QuantumCircuit(1)
+    operation = AnnotatedOperation(delay, []) if wrapped else delay
+    try:
+        circuit.append(operation, [0], copy=False)
+    except OverflowError:
+        pytest.skip("Qiskit rejects out-of-range ticks when adding the delay")
+
+    payload = BytesIO()
+    with pytest.raises(ValueError, match="Delay duration exceeds the QPY tick range"):
+        dump_qpy(qpy, circuit, payload)
+    assert payload.getvalue() == b""
 
 
 @pytest.mark.parametrize("duration", [2**63 + 1, 2**65 + 1])

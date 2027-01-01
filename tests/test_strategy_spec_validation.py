@@ -157,6 +157,27 @@ def test_transpiler_seed_accepts_numpy_unsigned_64_bit_limit(wrap):
     assert StrategySpec(seed_transpiler=wrap(seed)).seed_transpiler == seed
 
 
+@pytest.mark.parametrize(
+    ("field", "seed"),
+    [("seed_transpiler", 2**63 + 2**11), ("seed_suppression", 2**80)],
+)
+@pytest.mark.parametrize("boxed", [False, True])
+def test_strategy_preserves_large_integral_python_float_seeds(field, seed, boxed):
+    value = float(seed)
+    if boxed:
+        value = np.array(value, dtype=object)
+
+    (strategy,) = coerce_strategy_specs([{field: value, "measurement_twirling": True}])
+
+    assert type(getattr(strategy, field)) is int
+    assert getattr(strategy, field) == seed
+
+
+def test_transpiler_float_seed_still_checks_the_unsigned_limit():
+    with pytest.raises(ValueError, match="seed_transpiler must be at most"):
+        StrategySpec(seed_transpiler=float(2**64))
+
+
 @pytest.mark.parametrize("boxed", [False, True])
 def test_strategy_integer_fields_use_the_original_numpy_float_precision(boxed):
     if np.finfo(np.longdouble).nmant <= np.finfo(float).nmant:

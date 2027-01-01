@@ -12,7 +12,7 @@ import math
 import os
 import re
 from contextlib import suppress
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 from fractions import Fraction
@@ -279,6 +279,13 @@ class CircuitDataset:
                 "Dataset",
             )
 
+    def _artifact_root(self, root: Path) -> Path:
+        """Pin unindexed reads to one directory even when an alias moves."""
+        if self._root_identity is None:
+            with suppress(OSError, RuntimeError):
+                return root.resolve(strict=True)
+        return root
+
     def _view(self, records: list[CircuitRecord]) -> "CircuitDataset":
         view = CircuitDataset(self.root, records)
         view._root_identity = self._root_identity
@@ -302,8 +309,8 @@ class CircuitDataset:
 
         A QPY artifact holding several circuits contributes its first one.
         Timing information in the index is restored after deserialization.
-        The record list, relative root, and QASM include lookup are captured
-        before loading the first circuit.
+        Artifact references and timing, the relative root, and QASM include
+        lookup are captured before loading the first circuit.
 
         Returns:
             One circuit per record.
@@ -315,13 +322,17 @@ class CircuitDataset:
                 Also raised when the loaded dataset's directory or index changes.
         """
         root = Path(self.root).absolute()
-        records = tuple(self.records)
+        records = [
+            replace(record, schedule=deepcopy(record.schedule))
+            for record in tuple(self.records)
+        ]
         include_cwd = self._qasm_include_cwd
         implicit_include_cwd = include_cwd is None
         if implicit_include_cwd and any(record.format == "qasm" for record in records):
             with suppress(OSError):
                 include_cwd = Path.cwd()
         self._verify_root(root)
+        artifact_root = self._artifact_root(root)
         try:
             # ``from`` imports the submodule: ``qiskit.qpy`` is only an
             # attribute once something has imported it, which qiskit 2.0
@@ -332,7 +343,7 @@ class CircuitDataset:
 
         circuits: List[Any] = []
         for index, rec in enumerate(records):
-            path = root / rec.artifact
+            path = artifact_root / rec.artifact
             if rec.format not in ("qpy", "qasm"):
                 raise ValueError(f"Unknown circuit format: {rec.format}")
 

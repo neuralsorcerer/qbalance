@@ -439,6 +439,25 @@ def test_zne_formats_a_missing_parity_class_like_the_reference_scale():
     assert probs == {"0 0": 0.625, "0 1": 0.375}
 
 
+def test_zne_rejects_different_classical_widths_across_scales():
+    from qiskit.result import Counts
+
+    narrow = Counts({"0x0": 8}, memory_slots=1)
+    wide = Counts({"0x1": 8}, creg_sizes=[["low", 1], ["high", 1]], memory_slots=2)
+
+    with pytest.raises(ValueError, match="same memory width"):
+        zne.zne_extrapolate_counts([1, 3], [narrow, wide], degree=0)
+
+
+def test_parity_and_zne_reject_mixed_widths_within_one_distribution():
+    counts = {"0 0": 8, "1": 8}
+
+    with pytest.raises(ValueError, match="same memory width"):
+        zne.parity_expectation_value(counts)
+    with pytest.raises(ValueError, match="same memory width"):
+        zne.zne_extrapolate_counts([1], [counts], degree=0)
+
+
 def test_fold_global_accepts_measurement_twirl_frame_changes():
     """Regression: measurement twirling interleaves X gates with the measurements.
 
@@ -1226,6 +1245,33 @@ def test_zne_skips_inactive_control_flow_inside_a_reversible_loop():
     assert run_counts(backend, folded, shots=8, seed_simulator=0) == {"1": 8}
 
 
+def test_zne_preserves_renamed_static_loops_in_the_inverse():
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import ForLoopOp, Parameter
+
+    angle = Parameter("angle")
+    body = QuantumCircuit(1, metadata={"source": "pulse loop"})
+    body.h(0)
+    body.rx(angle, 0)
+    indices = (1, 2, 4)
+    loop = ForLoopOp(indices, angle, body, label="repeat")
+    loop.name = "provider_loop"
+    circuit = QuantumCircuit(1)
+    circuit.append(loop, [0], copy=False)
+
+    folded = zne.fold_global(circuit, 3)
+
+    loops = [entry.operation for entry in folded.data]
+    assert [(entry.name, entry.label) for entry in loops] == [
+        ("provider_loop", "repeat")
+    ] * 3
+    inverse = loops[1]
+    assert inverse.params[:2] == [indices[::-1], angle]
+    assert inverse.blocks[0].metadata == body.metadata
+    assert [entry.operation.name for entry in inverse.blocks[0].data] == ["rx", "h"]
+    assert inverse.blocks[0].data[0].operation.params == [-angle]
+
+
 @pytest.mark.parametrize("double_negation", [False, True])
 def test_zne_folds_reversible_loop_with_identity_store(double_negation):
     aer = pytest.importorskip("qiskit_aer")
@@ -1262,6 +1308,37 @@ def test_zne_rejects_nonidentity_store_inside_folded_loop():
 
     with pytest.raises(CircuitError, match="inverse.*not implemented for store"):
         zne.fold_global(circuit, 3)
+
+
+@pytest.mark.parametrize(
+    ("operation", "left", "right", "expected"),
+    [("add", 7, 3, 2), ("sub", 1, 3, 6), ("mul", 5, 3, 7), ("div", 7, 3, 2)],
+)
+def test_zne_inverts_branch_selected_by_unsigned_arithmetic(
+    operation, left, right, expected
+):
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.classical import expr, types
+
+    word = types.Uint(3)
+    computed = getattr(expr, operation)(expr.lift(left, word), expr.lift(right, word))
+    circuit = QuantumCircuit(1, 1)
+    with circuit.if_test(expr.equal(computed, expr.lift(expected, word))) as otherwise:
+        circuit.s(0)
+    with otherwise:
+        circuit.reset(0)
+    circuit.measure(0, 0)
+
+    folded = zne.fold_global(circuit, 3)
+
+    assert [entry.operation.name for entry in folded.data] == ["if_else"] * 3 + [
+        "measure"
+    ]
+    inverse = folded.data[1].operation
+    assert [dict(block.count_ops()) for block in inverse.blocks] == [
+        {"sdg": 1},
+        {"reset": 1},
+    ]
 
 
 @pytest.mark.parametrize(
@@ -2604,6 +2681,25 @@ def test_parity_expectation_rejects_nonfinite_weights(value):
         zne.parity_expectation_value({"0": value})
 
 
+@pytest.mark.parametrize("boxed", [False, True])
+def test_parity_rejects_nonzero_decimal_weights_that_narrow_to_zero(boxed):
+    import numpy as np
+
+    weight = Decimal("1e-324")
+    with pytest.raises(ValueError, match="Decimal weight is too small"):
+        zne.parity_expectation_value(
+            {"0": ulp(0.0), "1": np.array(weight) if boxed else weight}
+        )
+
+
+def test_parity_and_zne_reject_counts_that_are_not_mappings():
+    counts = [("0", 1)]
+    with pytest.raises(ValueError, match="distribution must be a mapping"):
+        zne.parity_expectation_value(counts)
+    with pytest.raises(ValueError, match="counts entries must be non-empty mappings"):
+        zne.zne_extrapolate_counts([1.0], [counts], degree=0)
+
+
 def test_mthree_on_a_generic_backend_is_reproducible_for_a_seed():
     """The calibration simulator qbalance creates takes the run's seed."""
     pytest.importorskip("mthree")
@@ -3042,6 +3138,58 @@ def test_measurement_maps_refuse_measurements_inside_control_flow():
     feedforward.measure(1, 1)
     assert measured_qubits_by_clbit(feedforward) == [0, 1]
     assert measured_clbits(feedforward) == [0, 1]
+
+
+@pytest.mark.parametrize("placement", ["direct", "live-branch", "dead-branch"])
+def test_mthree_rejects_reachable_readouts_hidden_in_definitions(placement):
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Instruction
+    from qiskit.circuit.classical import expr
+
+    from qbalance.utils import measurement_mitigation_layout
+
+    definition = QuantumCircuit(1, 1)
+    definition.measure(0, 0)
+    readout = Instruction("provider_readout", 1, 1, [])
+    readout.definition = definition
+    circuit = QuantumCircuit(2, 2)
+    circuit.measure(1, 0)
+    if placement == "direct":
+        circuit.append(readout, [0], [1])
+    else:
+        with circuit.if_test(expr.lift(placement == "live-branch")):
+            circuit.append(readout, [0], [1])
+
+    if placement == "dead-branch":
+        assert measurement_mitigation_layout(circuit) == ([1], [0])
+    else:
+        with pytest.raises(ValueError, match="instruction definition"):
+            measurement_mitigation_layout(circuit)
+
+
+@pytest.mark.parametrize("feedback", [False, True], ids=["overwrite", "feedback"])
+def test_mthree_detects_stores_hidden_in_instruction_definitions(feedback):
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Instruction
+
+    from qbalance.utils import measurement_mitigation_layout
+
+    definition = QuantumCircuit(1, 2)
+    source, destination = definition.clbits
+    if feedback:
+        definition.store(destination, source)
+        message = "measurement feedback"
+    else:
+        definition.store(source, True)
+        message = "overwrite the last measurement"
+    store = Instruction("provider_store", 1, 2, [])
+    store.definition = definition
+    circuit = QuantumCircuit(1, 2)
+    circuit.measure(0, 1)
+    circuit.append(store, [0], [1, 0])
+
+    with pytest.raises(ValueError, match=message):
+        measurement_mitigation_layout(circuit)
 
 
 def test_mthree_records_an_error_for_a_circuit_measuring_in_control_flow():
