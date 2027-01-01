@@ -10,11 +10,20 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
+
+from qbalance._qpy_scalar_arguments import (
+    decode_scalar_argument,
+    encode_scalar_argument,
+    integer_scalar_record,
+)
+
 _FIELD_BITS = 32
 _INVALID = "Invalid QBalance QPY annotated control state"
 _LARGE_POWER = 1 << 53
 _POWER_CARRIER = "qbalance_exact_annotated_power"
 _INVALID_POWER = "Invalid QBalance QPY annotated power"
+_PowerRecords = dict[str, int | list[Any]]
 
 
 def _split_control(width: int, state: int) -> list[Any]:
@@ -93,21 +102,47 @@ def decode_annotated_controls(operation: Any, records: Any) -> Any:
 
 def encode_annotated_powers(
     operation: Any,
-) -> tuple[Any, dict[str, int], dict[str, int]]:
+) -> tuple[Any, _PowerRecords, _PowerRecords, _PowerRecords]:
     from qiskit import QuantumCircuit
     from qiskit.circuit import AnnotatedOperation, Instruction, PowerModifier
 
     if type(operation) is not AnnotatedOperation:
-        return operation, {}, {}
-    records = {
-        str(index): int(modifier.power)
-        for index, modifier in enumerate(operation.modifiers)
-        if type(modifier) is PowerModifier and isinstance(modifier.power, int)
-    }
-    if not any(abs(power) >= _LARGE_POWER for power in records.values()):
+        return operation, {}, {}, {}
+    records: _PowerRecords = {}
+    has_floating_power = False
+    needs_opaque = False
+    for index, modifier in enumerate(operation.modifiers):
+        if type(modifier) is not PowerModifier:
+            continue
+        power = modifier.power
+        if isinstance(power, np.floating) and np.isfinite(power):
+            carrier, scalar = encode_scalar_argument(
+                power, rust_writer=True, numeric_gate=True
+            )
+            if scalar is None:
+                continue
+            records[str(index)] = ["float", carrier.hex(), scalar]
+            has_floating_power = True
+        elif isinstance(power, (int, np.integer)) and not isinstance(
+            power, np.timedelta64
+        ):
+            value = int(power)
+            if isinstance(power, np.integer):
+                scalar = integer_scalar_record(power)
+                if scalar is None:
+                    continue
+                records[str(index)] = [hex(value), scalar]
+            else:
+                records[str(index)] = value
+        else:
+            continue
+        needs_opaque |= _requires_opaque_power(power)
+    if not needs_opaque:
         # Even an exactly representable float selects a different power
         # algorithm in Qiskit. Save the source type for the QBalance reader.
-        return operation, {}, records
+        if has_floating_power:
+            return operation, {}, {}, records
+        return operation, {}, records, {}
 
     modifiers = [
         PowerModifier(1.0) if str(index) in records else modifier
@@ -128,7 +163,43 @@ def encode_annotated_powers(
         Instruction(_POWER_CARRIER, body.num_qubits, body.num_clbits, [(body,)]),
         records,
         {},
+        {},
     )
+
+
+def _requires_opaque_power(power: Any) -> bool:
+    if isinstance(power, np.floating):
+        carrier = float(power)
+        return not np.isfinite(carrier) or bool(power != carrier)
+    return abs(int(power)) >= _LARGE_POWER
+
+
+def _decode_power(record: Any) -> int | np.integer | np.floating:
+    if type(record) is int:
+        return record
+    if not isinstance(record, list):
+        raise ValueError(_INVALID_POWER)
+    try:
+        match record:
+            case ["float", str() as digits, scalar]:
+                carrier = float.fromhex(digits)
+                restored = decode_scalar_argument(
+                    carrier, scalar, numpy_float_only=True
+                )
+                if carrier.hex() == digits and np.isfinite(restored):
+                    return restored
+            case [str() as digits, scalar]:
+                value = int(digits, 16)
+                restored = decode_scalar_argument(value, scalar)
+                if (
+                    hex(value) == digits
+                    and isinstance(restored, np.integer)
+                    and int(restored) == value
+                ):
+                    return restored
+    except (OverflowError, ValueError) as error:
+        raise ValueError(_INVALID_POWER) from error
+    raise ValueError(_INVALID_POWER)
 
 
 def decode_annotated_powers(carrier: Any, records: Any, *, opaque: bool = True) -> Any:
@@ -162,20 +233,19 @@ def decode_annotated_powers(carrier: Any, records: Any, *, opaque: bool = True) 
         raise ValueError(_INVALID_POWER)
     modifiers = annotation.modifiers.copy()
     unrestored = set(records)
-    has_large_power = False
+    needs_opaque = False
     for index, modifier in enumerate(modifiers):
         key = str(index)
         if key not in records:
             continue
-        value = records[key]
-        if type(value) is not int or modifier != PowerModifier(
-            1.0 if opaque else value
-        ):
+        power = _decode_power(records[key])
+        carrier_power = float(power) if isinstance(power, np.floating) else int(power)
+        if modifier != PowerModifier(1.0 if opaque else carrier_power):
             raise ValueError(_INVALID_POWER)
-        has_large_power |= abs(value) >= _LARGE_POWER
-        modifiers[index] = PowerModifier(value)
+        needs_opaque |= _requires_opaque_power(power)
+        modifiers[index] = PowerModifier(power)
         unrestored.remove(key)
-    if unrestored or has_large_power != opaque:
+    if unrestored or needs_opaque != opaque:
         raise ValueError(_INVALID_POWER)
     return AnnotatedOperation(annotation.base_op, modifiers)
 

@@ -110,7 +110,9 @@ def _first_unsupported_gate(
 ) -> tuple[str, tuple[int, ...]] | None:
     """Find the first operation missing its emitted physical registration."""
     from qiskit.circuit import Gate
+    from qiskit.circuit.library import Isometry
 
+    from qbalance._named_instructions import native_instruction_name
     from qbalance.transpile._target_aliases import _uses_legacy_open_cx_registration
     from qbalance.transpile._target_operations import target_alias_name_is_safe
 
@@ -138,9 +140,14 @@ def _first_unsupported_gate(
         for entry in block.data:
             operation, qargs, _ = instruction_parts(entry)
             qubits = tuple(physical[bit_index(block, bit)] for bit in qargs)
+            native = native_instruction_name(operation)
             if (
                 qubits
-                and (isinstance(operation, Gate) or operation.name in aliases)
+                and (
+                    isinstance(operation, (Gate, Isometry))
+                    or operation.name in aliases
+                    or (native is not None and operation.name != native)
+                )
                 and not getattr(operation, "_directive", False)
                 and not supported(operation, qubits)
             ):
@@ -1227,13 +1234,16 @@ def apply_measurement_twirling(
         # Appending an X after the measurement would not flip the result.
         return circuit.copy(), flip_map
 
+    from qbalance._named_instructions import preserve_native_instruction_names
+
     # Measurement twirling is only semantics-preserving for the terminal
     # measurement block when correction is represented as a final count-key
     # permutation. Mid-circuit measurements may feed classical control flow or
     # define the post-measurement quantum state, so this lightweight transform
     # intentionally leaves them unchanged.
+    source = preserve_native_instruction_names(circuit)
     rng = np.random.default_rng(seed)
-    data = [instruction_parts(entry) for entry in circuit.data]
+    data = [instruction_parts(entry) for entry in source.data]
     flipped = set()
     for index, (inst, qargs, cargs) in enumerate(data):
         should_twirl = (
@@ -1247,6 +1257,11 @@ def apply_measurement_twirling(
             flipped.add(index)
 
     if not flipped:
+        if source is not circuit:
+            from qbalance.utils import _circuit_schedule, restore_circuit_schedule
+
+            restore_circuit_schedule(source, _circuit_schedule(circuit))
+            return _restore_layout(source, circuit), flip_map
         # Appending the same instructions to an empty copy clears its duration.
         qc = circuit.copy()
         for index, (inst, _, _) in enumerate(data):
@@ -1257,7 +1272,7 @@ def apply_measurement_twirling(
                     qc.data[index] = entry.replace(operation=inst.copy())
         return qc, flip_map
 
-    qc = copy_empty_like()
+    qc = source.copy_empty_like()
     for index, (inst, qargs, cargs) in enumerate(data):
         if index in flipped:
             qc.x(qargs[0])

@@ -44,7 +44,8 @@ def extract_circuit_metrics(circuit: Any) -> Dict[str, int | float]:
     ``depth`` and ``size`` count operations only: barriers and delays are
     directives, not operations (see :func:`qbalance.utils.operation_depth`).
     ``width`` is the number of qubits, ``two_qubit_ops`` counts operations
-    on exactly two qubits, ``measures`` the measurements, and ``t_count``
+    on exactly two qubits, ``measures`` the measurements, including those in
+    authored readout definitions, and ``t_count``
     the ``t`` and ``tdg`` gates.  Every count is of what one shot executes: a
     control-flow instruction contributes what its blocks run (see
     :func:`qbalance.utils.control_flow_cost`).
@@ -58,7 +59,9 @@ def extract_circuit_metrics(circuit: Any) -> Dict[str, int | float]:
         otherwise.
     """
     meas = executed_operation_count(
-        circuit, lambda operation, qargs: _is_measurement(operation)
+        circuit,
+        lambda operation, qargs: _is_measurement(operation),
+        active_definitions=frozenset(),
     )
     t = executed_operation_count(
         circuit,

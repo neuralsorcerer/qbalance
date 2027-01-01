@@ -1160,22 +1160,31 @@ def _generate_exact_subexperiments(problem: Any, terms: int) -> tuple[Any, Any]:
         [_coefficient_fraction(coeff) for coeff in basis.coeffs]
         for basis in problem.bases
     ]
-    # The add-on's probability filters require NumPy floating-point arrays.
-    # Fractions and decimals can leave the normalized probabilities in an
-    # object array. Generate their maps using the uniform carriers below.
-    samples = (
-        generate_qpd_weights(problem.bases, num_samples=np.inf)
-        if all(
-            np.asarray(basis.probabilities).dtype.kind == "f" for basis in problem.bases
+    # The add-on filters probabilities in NumPy and multiplies the authored
+    # coefficients in their inferred dtype. Object probabilities and products
+    # of narrow floats need the uniform carriers below.
+    subexperiments = None
+    if all(
+        np.asarray(basis.probabilities).dtype.kind == "f"
+        and not any(
+            isinstance(coeff, (np.float16, np.float32)) for coeff in basis.coeffs
         )
-        else {}
-    )
-    if len(samples) == terms:
-        subexperiments, _ = generate_cutting_experiments(
-            circuits=problem.subcircuits,
-            observables=problem.subobservables,
-            num_samples=np.inf,
-        )
+        for basis in problem.bases
+    ):
+        try:
+            with np.errstate(over="raise", under="raise", invalid="raise"):
+                samples = generate_qpd_weights(problem.bases, num_samples=np.inf)
+                if len(samples) == terms:
+                    subexperiments, _ = generate_cutting_experiments(
+                        circuits=problem.subcircuits,
+                        observables=problem.subobservables,
+                        num_samples=np.inf,
+                    )
+        except FloatingPointError:
+            # A product can leave the floating-point range partway through
+            # even when its final exact value fits. Retry with uniform carriers.
+            pass
+    if subexperiments is not None:
         # Match the add-on's ordering, using the original signed weights
         # instead of rounding them through normalized probabilities.
         ordered_maps = sorted(samples, key=lambda ids: samples[ids][0], reverse=True)
@@ -1751,6 +1760,7 @@ def run_cutting_experiment(
     from qiskit.providers import BackendV2, Options
     from qiskit_addon_cutting import reconstruct_expectation_values
 
+    from qbalance.backends.aer import _ignore_ibm_max_circuits_warning
     from qbalance.execution.runner import (
         _backend_job_result,
         _ensure_backend,
@@ -1798,7 +1808,8 @@ def run_cutting_experiment(
         @property
         def max_circuits(self) -> Any:
             try:
-                return runnable.max_circuits
+                with _ignore_ibm_max_circuits_warning(__name__):
+                    return runnable.max_circuits
             except AttributeError:
                 configuration = getattr(runnable, "configuration", None)
                 if callable(configuration):

@@ -79,6 +79,59 @@ def test_mthree_calibrates_generic_backend_without_generated_noise_data():
     assert result.mthree_probs["1"] > 0.97
 
 
+@pytest.mark.parametrize("coupled", [True, False])
+@pytest.mark.parametrize("global_readout", [False, True])
+def test_aer_conversion_uses_named_target_readout_calibration(coupled, global_readout):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import CXGate
+    from qiskit.transpiler import InstructionProperties, Target
+
+    from qbalance._named_instructions import rename_native_instruction
+
+    device = GenericBackendV2(num_qubits=2, noise_info=False)
+    target = Target(num_qubits=2)
+    target.add_instruction(CXGate(), {(0, 1): None, (1, 0): None} if coupled else None)
+    target.add_instruction(Measure(), {(0,): InstructionProperties(error=0.0)})
+    flipped = InstructionProperties(error=1.0)
+    target.add_instruction(
+        Measure(),
+        {None: flipped} if global_readout else {(0,): flipped, (1,): flipped},
+        name="calibrated_measure",
+    )
+    device._target = target
+    device._coupling_map = None
+
+    backend = _aer_from_backend(device, aer.AerSimulator)
+    circuit = QuantumCircuit(2, 2)
+    circuit.measure(0, 0)
+    circuit.append(rename_native_instruction(Measure(), "calibrated_measure"), [1], [1])
+
+    assert run_counts(backend, circuit, shots=8, seed_simulator=7) == {"10": 8}
+    assert target.operation_names == {"cx", "measure", "calibrated_measure"}
+    assert backend.target is target
+    assert (backend.coupling_map is not None) is coupled
+
+
+def test_aer_conversion_keeps_partial_target_readout_calibration():
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit.transpiler import InstructionProperties
+
+    device = GenericBackendV2(num_qubits=2, noise_info=False)
+    device.target.update_instruction_properties(
+        "measure", (0,), InstructionProperties(duration=8e-9)
+    )
+    device.target.update_instruction_properties(
+        "measure", (1,), InstructionProperties(error=1.0)
+    )
+    backend = _aer_from_backend(device, aer.AerSimulator)
+    circuit = QuantumCircuit(2, 2)
+    circuit.measure([0, 1], [0, 1])
+
+    assert run_counts(backend, circuit, shots=8, seed_simulator=7) == {"10": 8}
+    assert device.target["measure"][(0,)].error is None
+
+
 def test_generic_backend_keeps_unrelated_aer_noise_warning(monkeypatch):
     pytest.importorskip("qiskit_aer")
     from qiskit_aer.noise import NoiseModel

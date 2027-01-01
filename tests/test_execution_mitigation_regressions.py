@@ -657,6 +657,158 @@ def test_aer_readout_pulse_alias_retains_its_noise_binding(native_name, label, o
     assert circuit.data[0].operation.label == label
 
 
+@pytest.mark.parametrize(
+    ("caller", "registration", "noise_label", "outcome"),
+    [
+        (None, None, None, "1"),
+        (None, None, "calibrated_unitary", "0"),
+        (None, "target_label", "target_label", "0"),
+        ("caller_label", "target_label", "target_label", "1"),
+        ("caller_label", "target_label", "caller_label", "0"),
+    ],
+)
+def test_aer_dispatches_a_renamed_typed_unitary(
+    caller, registration, noise_label, outcome
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import UnitaryGate, XGate
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, pauli_error
+
+    from qbalance.execution.runner import run_counts
+
+    name = "calibrated_unitary"
+    target = Target(num_qubits=2)
+    target.add_instruction(
+        UnitaryGate(XGate(), label=registration).copy(name), {(1,): None}
+    )
+    target.add_instruction(Measure(), {(1,): None})
+    noise = NoiseModel(basis_gates=["unitary"])
+    if noise_label is not None:
+        noise.add_quantum_error(pauli_error([("X", 1.0)]), noise_label, [1])
+    backend = aer.AerSimulator(target=target, noise_model=noise, max_parallel_threads=1)
+    circuit = QuantumCircuit(2, 1)
+    circuit.append(UnitaryGate(XGate(), label=caller).copy(name), [1])
+    circuit.measure(1, 0)
+
+    assert run_counts(backend, circuit, shots=8, seed_simulator=0) == {outcome: 8}
+    assert circuit.data[0].operation.name == name
+    assert circuit.data[0].operation.label == caller
+    assert target.operation_from_name(name).label == registration
+
+
+@pytest.mark.parametrize("mismatch", ["matrix", "wire"])
+def test_aer_checks_the_registration_before_lowering_a_renamed_unitary(mismatch):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import UnitaryGate, XGate, ZGate
+    from qiskit.transpiler import Target
+
+    from qbalance.execution.runner import run_counts
+
+    name = "calibrated_unitary"
+    target = Target(num_qubits=2)
+    target.add_instruction(UnitaryGate(XGate()).copy(name), {(1,): None})
+    target.add_instruction(Measure(), {(0,): None, (1,): None})
+    backend = aer.AerSimulator(target=target, max_parallel_threads=1)
+    circuit = QuantumCircuit(2, 1)
+    wire = 0 if mismatch == "wire" else 1
+    gate = ZGate() if mismatch == "matrix" else XGate()
+    circuit.append(UnitaryGate(gate).copy(name), [wire])
+    circuit.measure(wire, 0)
+
+    with pytest.raises(aer.AerError, match=f"unknown instruction: {name}"):
+        run_counts(backend, circuit, shots=8, seed_simulator=0)
+
+
+@pytest.mark.parametrize("aliased", [False, True], ids=["native", "alias"])
+@pytest.mark.parametrize(
+    ("kind", "ideal", "with_pulse_noise"),
+    [
+        ("linear", "11", "10"),
+        ("permutation", "10", "11"),
+        ("controlled", "11", "10"),
+        ("isometry", "1", "0"),
+        ("hamiltonian", "1", "0"),
+    ],
+)
+def test_aer_dispatches_exact_array_pulses(kind, ideal, with_pulse_noise, aliased):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import (
+        HamiltonianGate,
+        Isometry,
+        LinearFunction,
+        PermutationGate,
+        UnitaryGate,
+        XGate,
+    )
+    from qiskit.transpiler import Target
+    from qiskit_aer.noise import NoiseModel, pauli_error
+
+    from qbalance.execution.runner import run_counts
+
+    pulse = {
+        "linear": LinearFunction([[1, 0], [1, 1]]),
+        "permutation": PermutationGate([1, 0]),
+        "controlled": UnitaryGate(XGate()).control(1, annotated=False),
+        "isometry": Isometry(np.asarray([0, 1]), 0, 0),
+        "hamiltonian": HamiltonianGate(XGate().to_matrix(), np.pi / 2),
+    }[kind]
+    wires = tuple(range(2, 2 - pulse.num_qubits, -1))
+    name = "calibrated_array" if aliased else pulse.name
+    target = Target(num_qubits=3)
+    target.add_instruction(XGate(), {(wire,): None for wire in wires})
+    target.add_instruction(Measure(), {(wire,): None for wire in wires})
+    target.add_instruction(pulse, {wires: None}, name=name)
+    noise = NoiseModel(basis_gates=["x", "unitary"])
+    noise.add_quantum_error(
+        pauli_error([("I" * (len(wires) - 1) + "X", 1.0)]),
+        name if aliased else "unitary",
+        wires,
+    )
+    backend = aer.AerSimulator(target=target, noise_model=noise, max_parallel_threads=1)
+    circuit = QuantumCircuit(target.num_qubits, len(wires))
+    if len(wires) == 2:
+        circuit.x(wires[0])
+    pulse_index = len(circuit.data)
+    circuit.append(pulse.copy(name), wires)
+    circuit.measure(wires, range(len(wires)))
+
+    expected = with_pulse_noise if aliased else ideal
+    assert run_counts(backend, circuit, shots=8, seed_simulator=0) == {expected: 8}
+    entry = circuit.data[pulse_index]
+    assert entry.operation.name == name
+    assert entry.qubits == tuple(circuit.qubits[wire] for wire in wires)
+
+
+def test_aer_checks_dense_array_pulse_memory_before_conversion():
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit.circuit.library import PermutationGate
+    from qiskit.transpiler import Target
+
+    from qbalance.execution.runner import run_counts
+
+    wires = tuple(range(9))
+    pulse = PermutationGate(list(reversed(wires)))
+    target = Target(num_qubits=len(wires))
+    target.add_instruction(pulse, {wires: None})
+    target.add_instruction(Measure(), {(0,): None})
+    backend = aer.AerSimulator(target=target, max_memory_mb=1, max_parallel_threads=1)
+    circuit = QuantumCircuit(len(wires), 1)
+    circuit.append(pulse, wires)
+    circuit.measure(0, 0)
+
+    with pytest.raises(ValueError, match="simulator memory limit"):
+        run_counts(backend, circuit, shots=8, seed_simulator=0)
+
+
 def test_aer_dispatches_a_swap_alias_with_its_ordered_noise_binding():
     aer = pytest.importorskip("qiskit_aer")
     from qiskit import QuantumCircuit
@@ -2388,6 +2540,81 @@ def test_zne_fold_reuses_the_same_classical_variable_declaration():
     ]
 
 
+@pytest.mark.parametrize("authored", [False, True], ids=["default", "authored"])
+def test_global_fold_inverts_linear_function_and_its_stored_definition(authored):
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import LinearFunction
+    from qiskit.quantum_info import Operator
+
+    gate = LinearFunction([[0, 0, 1], [1, 0, 0], [0, 1, 1]])
+    if authored:
+        body = QuantumCircuit(3, global_phase=0.2, name="authored_linear")
+        body.x(0)
+        body.s(2)
+        gate.definition = body
+    circuit = QuantumCircuit(3)
+    circuit.append(gate, circuit.qubits)
+
+    folded = fold_global(circuit, 3)
+
+    assert len(folded) == 3
+    inverse = folded.data[1].operation
+    assert type(inverse) is LinearFunction
+    np.testing.assert_allclose(
+        Operator(folded).data, Operator(circuit).data, atol=1e-14
+    )
+    if authored:
+        assert inverse.definition.global_phase == pytest.approx(2 * np.pi - 0.2)
+
+
+@pytest.mark.parametrize(
+    ("kind", "arguments"),
+    [
+        ("HamiltonianGate", (np.array([[0, 1], [1, 0]]), np.pi / 2)),
+        ("PauliGate", ("X",)),
+        ("PermutationGate", ([2, 0, 1],)),
+        ("RVGate", (0.1, 0.2, 0.3)),
+        ("StatePreparation", ("01",)),
+        ("UnitaryGate", (np.array([[0, 1], [1, 0]]),)),
+    ],
+)
+def test_global_fold_inverts_stored_gate_definitions(kind, arguments):
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Delay, library
+    from qiskit.quantum_info import Operator
+
+    gate_class = getattr(library, kind)
+    gate = gate_class(*arguments)
+    if kind == "PermutationGate":
+        body = QuantumCircuit(3, name="authored_permutation")
+        body.swap(0, 1)
+        body.swap(0, 2)
+    else:
+        body = gate.copy().definition
+    definition = QuantumCircuit(gate.num_qubits, name="scheduled_definition")
+    definition.delay(21, 0, unit="ns")
+    definition.compose(body, inplace=True)
+    definition.global_phase += 0.2
+    definition.metadata["duration_source"] = "authored"
+    gate.definition = definition
+    circuit = QuantumCircuit(gate.num_qubits)
+    circuit.append(gate, circuit.qubits)
+
+    folded = fold_global(circuit, 3)
+
+    inverse = folded.data[1].operation
+    assert type(inverse) is gate_class
+    assert inverse.definition.metadata == definition.metadata
+    delay = inverse.definition.data[-1].operation
+    assert isinstance(delay, Delay)
+    assert (delay.duration, delay.unit) == (21, "ns")
+    np.testing.assert_allclose(
+        Operator(folded.decompose()).data,
+        Operator(circuit.decompose()).data,
+        atol=1e-14,
+    )
+
+
 def test_zne_keeps_leading_native_initialization_outside_the_fold():
     aer = pytest.importorskip("qiskit_aer")
     from qiskit import QuantumCircuit
@@ -2762,6 +2989,65 @@ def test_zne_rebases_an_inverse_with_an_alias_only_target(gate_name):
     ]
     assert all(entry.operation.label == "pulse" for entry in folded.data)
     assert Operator(folded).data == pytest.approx(Operator(circuit).data, abs=1e-14)
+
+
+@pytest.mark.parametrize(
+    "gate_kind", ["unitary", "permutation", "linear", "other-pulse"]
+)
+def test_zne_keeps_native_array_inverses_on_calibrated_pulses(gate_kind):
+    from qiskit import QuantumCircuit
+    from qiskit.circuit.library import (
+        LinearFunction,
+        PermutationGate,
+        RXGate,
+        UnitaryGate,
+        XGate,
+    )
+    from qiskit.quantum_info import Operator
+    from qiskit.transpiler import InstructionProperties, Target
+
+    from qbalance.mitigation import fold_global_for_backend
+    from qbalance.strategies import StrategySpec
+    from qbalance.transpile.pipeline import compile_one
+
+    pulse = {
+        "unitary": UnitaryGate(XGate()),
+        "permutation": PermutationGate([1, 0]),
+        "linear": LinearFunction([[1, 0], [1, 1]]),
+        "other-pulse": UnitaryGate(RXGate(0.37)),
+    }[gate_kind].copy("native_pulse")
+    pulse.label = "noise_label"
+    wires = tuple(range(pulse.num_qubits, 0, -1))
+    target = Target(num_qubits=pulse.num_qubits + 1)
+    target.add_instruction(pulse, {wires: InstructionProperties(error=0.12)})
+    inverse_name = pulse.name
+    if gate_kind == "other-pulse":
+        inverse_name = "native_inverse"
+        target.add_instruction(
+            pulse.inverse().copy("a_pulse_for_another_wire"), {(0,): None}
+        )
+        target.add_instruction(pulse.inverse().copy(inverse_name), {wires: None})
+    backend = SimpleNamespace(target=target)
+    circuit = QuantumCircuit(target.num_qubits, global_phase=0.42)
+    circuit.append(pulse, wires)
+    spec = StrategySpec(optimization_level=0, layout_method="trivial")
+    compiled, _ = compile_one(circuit, backend, spec)
+
+    folded = fold_global_for_backend(compiled, backend, 3)
+
+    assert [entry.operation.name for entry in folded.data] == [
+        pulse.name,
+        inverse_name,
+        pulse.name,
+    ]
+    assert all(entry.operation.label == pulse.label for entry in folded.data)
+    assert all(
+        entry.qubits == tuple(folded.qubits[wire] for wire in wires)
+        for entry in folded.data
+    )
+    assert Operator.from_circuit(folded).data == pytest.approx(
+        Operator(circuit).data, abs=1e-14
+    )
 
 
 @pytest.mark.parametrize("gate_name", ["cz", "rz"])

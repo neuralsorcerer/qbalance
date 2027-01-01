@@ -8,7 +8,7 @@ from copy import deepcopy
 from dataclasses import replace
 from decimal import Decimal, FloatOperation, localcontext
 from fractions import Fraction
-from math import pi, sqrt
+from math import pi, prod, sqrt
 from types import SimpleNamespace
 
 import numpy as np
@@ -1099,6 +1099,29 @@ def test_cut_sampler_runs_backends_without_backendv2_properties(limit):
 
     assert batches == ([6, 6] if limit is None else [2] * 6)
     assert reconstructed == reference
+
+
+@pytest.mark.filterwarnings("error::DeprecationWarning")
+def test_cut_sampler_runs_ibm_fake_backend_with_warnings_as_errors():
+    pytest.importorskip("qiskit_addon_cutting")
+    pytest.importorskip("qiskit_aer")
+    fake_provider = pytest.importorskip("qiskit_ibm_runtime.fake_provider")
+    from qiskit import transpile
+
+    circuit = QuantumCircuit(2, 2)
+    circuit.x([0, 1])
+    circuit.measure([0, 1], [0, 1])
+    experiment = prepare_cutting_experiment(circuit, 1)
+    backend = fake_provider.FakeManilaV2()
+    backend.set_options(max_parallel_threads=1)
+    compiled = {
+        label: transpile(circuits, backend, optimization_level=0, seed_transpiler=2)
+        for label, circuits in experiment.subexperiments.items()
+    }
+
+    parity = run_cutting_experiment(experiment, compiled, backend, shots=128, seed=2)
+
+    assert 0.0 < parity <= 1.0
 
 
 @pytest.mark.parametrize("seed", [None, 7], ids=["backend-default", "explicit"])
@@ -2469,6 +2492,76 @@ def test_exact_cut_keeps_products_of_signed_coefficients_until_reconstruction():
             experiment, experiment.subexperiments, BasicSimulator(), shots=8, seed=2
         )
         == 1.0
+    )
+
+
+@pytest.mark.parametrize(
+    ("dtype", "mixed", "cut_count"),
+    [(np.float16, False, 2), (np.float16, True, 2), (np.float32, False, 6)],
+)
+def test_exact_cut_avoids_overflow_in_narrow_basis_products(dtype, mixed, cut_count):
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit_addon_cutting.qpd import QPDBasis, TwoQubitQPDGate
+
+    large = 2 ** np.finfo(dtype).nmant
+    coefficients = [dtype(large), dtype(1 - large)]
+    if mixed:
+        coefficients.extend([np.float64(0.25), np.float64(-0.25)])
+    basis = QPDBasis([((), ())] * len(coefficients), coefficients)
+    circuit = QuantumCircuit(2, 1)
+    circuit.x(0)
+    for _ in range(cut_count):
+        circuit.append(TwoQubitQPDGate(basis), [0, 1])
+    circuit.measure(0, 0)
+
+    experiment = prepare_cutting_experiment(circuit, 1)
+
+    gamma = sum(Fraction(abs(float(weight))) for weight in coefficients)
+    assert experiment.metadata["sampling_overhead"] == float(gamma ** (2 * cut_count))
+    assert (
+        experiment.metadata["num_subexperiments"] == 2 * len(coefficients) ** cut_count
+    )
+    assert (
+        run_cutting_experiment(
+            experiment, experiment.subexperiments, BasicSimulator(), shots=4, seed=5
+        )
+        == -1.0
+    )
+    assert circuit.data[1].operation.basis.coeffs is coefficients
+
+
+@pytest.mark.parametrize(
+    "coefficients",
+    [
+        ([2.0**800], [2.0**800], [2.0**-800], [2.0**-800]),
+        ([2.0**-800], [2.0**-800], [2.0**800], [2.0**800]),
+        ([1.0, 2.0**-800, -(2.0**-800)],) * 2,
+    ],
+    ids=["product_overflow", "product_underflow", "probability_underflow"],
+)
+def test_exact_cut_preserves_weights_beyond_intermediate_float_range(coefficients):
+    pytest.importorskip("qiskit_addon_cutting")
+    from qiskit_addon_cutting.qpd import QPDBasis, TwoQubitQPDGate
+
+    circuit = QuantumCircuit(2, 1)
+    circuit.x(0)
+    for weights in coefficients:
+        basis = QPDBasis([((), ())] * len(weights), weights)
+        circuit.append(TwoQubitQPDGate(basis), [0, 1])
+    circuit.measure(0, 0)
+
+    with np.errstate(over="raise", under="raise", invalid="raise"):
+        errors = np.geterr()
+        experiment = prepare_cutting_experiment(circuit, 1)
+        assert np.geterr() == errors
+
+    assert experiment.metadata["sampling_overhead"] == 1.0
+    assert experiment.metadata["num_subexperiments"] == 2 * prod(map(len, coefficients))
+    assert (
+        run_cutting_experiment(
+            experiment, experiment.subexperiments, BasicSimulator(), shots=4, seed=5
+        )
+        == -1.0
     )
 
 

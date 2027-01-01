@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sys
 import types
+from importlib import import_module
 
 import pytest
 
@@ -355,6 +356,10 @@ def test_compile_tries_sparse_native_x_before_canonical_rx_synthesis(has_u):
 
 
 def test_noise_layout_suppression_and_pipeline(monkeypatch):
+    # Load helpers that rely on the real Qiskit types before replacing its
+    # modules with pass and circuit doubles.
+    import_module("qbalance.transpile._basis_translation")
+    import_module("qbalance.transpile._dd_padding")
 
     class Props:
         qubits = [

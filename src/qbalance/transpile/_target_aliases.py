@@ -6,17 +6,24 @@
 
 from typing import Any
 
-from qiskit.circuit import Barrier, ControlFlowOp, Gate, Store
-from qiskit.circuit.library import CXGate, RXGate, SwapGate, XGate
+from qiskit.circuit import Barrier, ControlFlowOp, Gate, Measure, Reset, Store
+from qiskit.circuit.library import CXGate, Isometry, RXGate, SwapGate, XGate
 from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.transpiler import AnalysisPass, TransformationPass
 from qiskit.transpiler.exceptions import TranspilerError
 
+from qbalance._named_instructions import (
+    native_base_of_named_instruction,
+    native_instruction_name,
+    rename_native_instruction,
+)
 from qbalance.transpile._target_operations import (
+    _supports_typed_alias,
     make_target_alias_gate,
     target_alias_name_is_safe,
     target_alias_source,
     target_name_conflicts,
+    target_operation_matches,
 )
 from qbalance.transpile.noise_aware_layout import (
     _gate_registration_supported,
@@ -44,12 +51,20 @@ def _uses_legacy_open_cx_registration(
 class _TargetNamedGate(Gate):
     """A gate carrying its target name while Qiskit looks up its calibration."""
 
-    def __init__(self, name: str, original: Gate, *, keep_if_scheduled: bool) -> None:
+    def __init__(
+        self, name: str, original: Gate | Isometry, *, keep_if_scheduled: bool
+    ) -> None:
+        self.original = original
         super().__init__(
             name, original.num_qubits, original.params, label=original.label
         )
-        self.original = original
         self.keep_if_scheduled = keep_if_scheduled
+
+    def validate_parameter(self, parameter: Any) -> Any:
+        if _supports_typed_alias(self.original):
+            # The native operation already owns this array parameter.
+            return parameter
+        return super().validate_parameter(parameter)
 
 
 class SelectTimedNativeGates(TransformationPass):
@@ -70,7 +85,11 @@ class SelectTimedNativeGates(TransformationPass):
         self._durations = durations
 
     def _has_duration(
-        self, gate: Gate, name: str, qubits: tuple[int, ...], unit: str
+        self,
+        gate: Gate | Isometry | Measure | Reset,
+        name: str,
+        qubits: tuple[int, ...],
+        unit: str,
     ) -> bool:
         from qbalance.transpile._dd_padding import _calibrated_duration
 
@@ -82,17 +101,33 @@ class SelectTimedNativeGates(TransformationPass):
             return False
         return duration is not None
 
-    def _source_gate(self, gate: Gate) -> Gate | None:
+    def _source_gate(
+        self, gate: Gate | Isometry | Measure | Reset
+    ) -> Gate | Isometry | Measure | Reset | None:
         if isinstance(gate, _TargetNamedGate):
             return gate.original if gate.keep_if_scheduled else None
-        if type(gate) is Gate and gate.name in self._alias_names:
+        if isinstance(gate, (Measure, Reset)):
+            native = native_instruction_name(gate)
+            if native in self._aliases and (
+                gate.name == native or gate.name in self._aliases[native]
+            ):
+                return rename_native_instruction(gate, native)
+            return None
+        typed_alias = _supports_typed_alias(gate)
+        if (type(gate) is Gate or typed_alias) and gate.name in self._alias_names:
             registered = self._target.operation_from_name(gate.name)
+            if typed_alias and target_operation_matches(gate, registered):
+                return gate.copy(registered.name)
             return target_alias_source(gate, gate.name, registered)
         return gate if gate.name in self._aliases else None
 
     def _timed_replacement(
-        self, gate: Gate, original: Gate, qubits: tuple[int, ...], unit: str
-    ) -> Gate:
+        self,
+        gate: Gate | Isometry | Measure | Reset,
+        original: Gate | Isometry | Measure | Reset,
+        qubits: tuple[int, ...],
+        unit: str,
+    ) -> Gate | Isometry | Measure | Reset:
         if original.label != gate.label:
             original = original.to_mutable()
             original.label = gate.label
@@ -111,6 +146,8 @@ class SelectTimedNativeGates(TransformationPass):
                 and _gate_registration_supported(self._target, name, original, qubits)
                 and self._has_duration(original, name, qubits, unit)
             ):
+                if isinstance(original, (Measure, Reset)):
+                    return rename_native_instruction(original, name)
                 return make_target_alias_gate(name, original)
         return gate
 
@@ -123,8 +160,10 @@ class SelectTimedNativeGates(TransformationPass):
             or _duration_units(self._durations) == {"dt"}
             else "s"
         )
-        for node in dag.gate_nodes():
+        for node in dag.op_nodes():
             gate = node.op
+            if not isinstance(gate, (Gate, Isometry, Measure, Reset)):
+                continue
             original = self._source_gate(gate)
             if original is None:
                 continue
@@ -151,8 +190,34 @@ class TargetGateNames(TransformationPass):
         self._aliases = aliases or {}
         self._calibrate = calibrate
 
+    def _named_native_instruction(
+        self, operation: Measure | Reset, qubits: tuple[int, ...]
+    ) -> Measure | Reset:
+        target = self._target
+        native = native_instruction_name(operation)
+        if target is None or native is None:
+            return operation
+        if operation.name != native:
+            if native_base_of_named_instruction(
+                operation
+            ) is None and _gate_registration_supported(
+                target, operation.name, operation, qubits
+            ):
+                return rename_native_instruction(operation, operation.name)
+            return operation
+        names = [
+            name
+            for name in self._aliases.get(native, ())
+            if name == native or target_alias_name_is_safe(name, operation)
+        ]
+        name = _target_gate_alias(target, operation, qubits, names)
+        if name is None:
+            return operation
+        self.property_set[_HAS_REQUIRED_ALIAS] = True
+        return rename_native_instruction(operation, name)
+
     def _named_gate(
-        self, operation: Gate, qubits: tuple[int, ...], *, scheduled: bool
+        self, operation: Gate | Isometry, qubits: tuple[int, ...], *, scheduled: bool
     ) -> Any:
         original = (
             operation.original if isinstance(operation, _TargetNamedGate) else operation
@@ -226,10 +291,12 @@ class TargetGateNames(TransformationPass):
         for node in dag.op_nodes():
             operation = node.op
             qubits = tuple(physical[dag.find_bit(bit).index] for bit in node.qargs)
-            if isinstance(operation, Gate):
+            if isinstance(operation, (Gate, Isometry)):
                 replacement = self._named_gate(
                     operation, qubits, scheduled=starts is not None and node in starts
                 )
+            elif isinstance(operation, (Measure, Reset)):
+                replacement = self._named_native_instruction(operation, qubits)
             elif isinstance(operation, ControlFlowOp):
                 blocks = []
                 for block in operation.blocks:

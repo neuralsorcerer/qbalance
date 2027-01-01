@@ -13,7 +13,12 @@ from typing import Any
 from qiskit import QuantumCircuit
 from qiskit.circuit import ControlFlowOp, EquivalenceLibrary, ForLoopOp, Gate, Parameter
 from qiskit.circuit.equivalence_library import SessionEquivalenceLibrary
-from qiskit.circuit.library import HamiltonianGate, Isometry, SwapGate, UGate
+from qiskit.circuit.library import (
+    HamiltonianGate,
+    SwapGate,
+    UGate,
+    UnitaryGate,
+)
 from qiskit.converters import circuit_to_dag
 from qiskit.dagcircuit import DAGCircuit
 from qiskit.passmanager import BaseController
@@ -25,6 +30,7 @@ from qiskit.transpiler.preset_passmanagers import generate_translation_passmanag
 from qbalance.transpile._synthesis_switch import _basis_with_switch_labels
 from qbalance.transpile._target_aliases import CheckTargetAliasBasis
 from qbalance.transpile._target_operations import (
+    _is_fixed_array_gate,
     _unsupported_target_gate_error,
     add_sx_equivalences,
     sx_alias_names,
@@ -446,10 +452,16 @@ def _check_matrix_gate_basis(task: GatesInBasis) -> Callable[[DAGCircuit], Any]:
     target = task._target
     if target is None:
         return run
+    # Qiskit handles the standard unitary opcode directly, but falls back
+    # to scalar parameter comparison when that matrix gate is renamed.
     matrix_names = {
         name
         for name in target.operation_names
-        if isinstance(target.operation_from_name(name), (HamiltonianGate, Isometry))
+        if isinstance(operation := target.operation_from_name(name), HamiltonianGate)
+        or (
+            _is_fixed_array_gate(operation)
+            and (name != "unitary" or not isinstance(operation, UnitaryGate))
+        )
     }
     if not matrix_names:
         return run
@@ -459,7 +471,7 @@ def _check_matrix_gate_basis(task: GatesInBasis) -> Callable[[DAGCircuit], Any]:
     def check(dag: DAGCircuit) -> Any:
         if matrix_names.isdisjoint(dag.count_ops(recurse=True)):
             return run(dag)
-        # The stock parameter checker compares matrix parameters as scalars.
+        # The stock parameter checker compares array parameters as scalars.
         # Check the actual operation and its physical wires instead.
         task.property_set["all_gates_in_basis"] = basis._in_basis(
             dag, tuple(range(dag.num_qubits()))

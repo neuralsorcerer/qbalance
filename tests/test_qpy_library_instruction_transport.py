@@ -41,6 +41,8 @@ from qiskit.circuit import (
 from qiskit.circuit.classical import expr, types
 from qiskit.circuit.library import Isometry, StatePreparation, UCGate, UCPauliRotGate
 from qiskit.circuit.library.generalized_gates import MCGupDiag
+from qiskit.converters import circuit_to_dag, dag_to_circuit
+from qiskit.providers.basic_provider import BasicSimulator
 from qiskit.quantum_info import (
     Operator,
     Pauli,
@@ -58,6 +60,10 @@ from qiskit.transpiler import PassManager, Target
 from qiskit.transpiler.passes import TimeUnitConversion
 
 from qbalance import load_qpy_circuits, save_dataset
+from qbalance._named_instructions import (
+    native_base_of_named_instruction,
+    rename_native_instruction,
+)
 from qbalance._qpy import _uses_rust_qpy, dump_qpy, load_qpy
 from qbalance._qpy_cache_safety import cache_safe_circuit
 from qbalance._qpy_open_controls import native_qpy_readable_payload
@@ -115,6 +121,43 @@ def test_forward_state_preparation_remains_readable_by_plain_qpy():
 
     assert type(restored.data[0].operation) is StatePreparation
     assert Operator(restored).equiv(Operator(source))
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "annotated"])
+@pytest.mark.parametrize(
+    ("kind", "args", "options"),
+    [
+        pytest.param(StatePreparation, ("r1",), {"inverse": True}, id="inverse-label"),
+        pytest.param(
+            StatePreparation, ([0.6, 0.8j],), {"inverse": True}, id="inverse-amplitudes"
+        ),
+        pytest.param(library.RVGate, (0.2, 0.3, 0.4), {"basis": "ZYZ"}, id="rotation"),
+    ],
+)
+def test_plain_qpy_executes_lazy_library_carriers(
+    tmp_path, wrapped, kind, args, options
+):
+    base = kind(*args, **options)
+    modifier = ControlModifier(1, 0)
+    source = _circuit(AnnotatedOperation(base, modifier) if wrapped else base)
+    original = fingerprint_circuit(source)
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+    result = restored.data[0].operation
+    if wrapped:
+        assert result.modifiers == [modifier]
+        result = result.base_op
+    assert type(result) is kind
+    assert result.params == base.params
+    assert result._definition is None
+    assert base._definition is None
+    assert fingerprint_circuit(restored) == original
+
+    with (dataset.root / dataset.records[0].artifact).open("rb") as stream:
+        (plain,) = qpy.load(stream)
+    expected = Operator(source)
+    assert Operator(plain).equiv(expected)
+    assert Operator(restored).equiv(expected)
 
 
 def test_qpy_preserves_multiplexer_controls_and_diagonal_under_annotation():
@@ -196,6 +239,249 @@ def test_qpy_reads_stock_legacy_annotated_qft_base():
     assert annotated.base_op.label == "embedded transform"
     assert annotated.modifiers == [InverseModifier()]
     assert Operator(restored).equiv(Operator(source))
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "annotated"])
+def test_dataset_preserves_authored_qft_definition(tmp_path, wrapped):
+    qft = library.QFTGate(2)
+    qft.label = "timed Fourier transform"
+    definition = qft.definition.copy(name="timed_synthesis")
+    definition.metadata = {"stage": "routing"}
+    definition.delay(19, 0, unit="ns")
+    qft.definition = definition
+    source = _circuit(AnnotatedOperation(qft, InverseModifier()) if wrapped else qft)
+    ordinary = library.QFTGate(2)
+    ordinary.label = qft.label
+    default = _circuit(
+        AnnotatedOperation(ordinary, InverseModifier()) if wrapped else ordinary
+    )
+
+    saved = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = saved.load_circuits()
+    operation = restored.data[0].operation
+    if wrapped:
+        assert operation.modifiers == [InverseModifier()]
+        operation = operation.base_op
+    assert type(operation) is library.QFTGate
+    assert operation.label == qft.label
+    assert operation.definition == definition
+    assert operation.definition.name == definition.name
+    assert operation.definition.metadata == definition.metadata
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(restored) != fingerprint_circuit(default)
+
+    with (saved.root / saved.records[0].artifact).open("rb") as stream:
+        (plain,) = qpy.load(stream)
+    carrier = plain.data[0].operation
+    if wrapped:
+        carrier = carrier.base_op
+    assert carrier.definition.count_ops() == definition.count_ops()
+
+
+@pytest.mark.parametrize(
+    ("kind", "args"),
+    [
+        pytest.param(library.Initialize, ("r1",), id="initialize-label"),
+        pytest.param(library.Initialize, (1, 3), id="initialize-mask"),
+        pytest.param(library.Initialize, ([0.6, 0.8],), id="initialize-amplitudes"),
+        pytest.param(StatePreparation, ([0.6, 0.8],), id="state-preparation"),
+        pytest.param(library.RVGate, (0.2, 0.3, 0.4), id="rv"),
+    ],
+)
+def test_dataset_preserves_stored_preparation_and_rotation_definitions(
+    tmp_path, kind, args
+):
+    operation = kind(*args)
+    operation.label = "timed preparation"
+    definition = operation.definition.copy(name="authored_synthesis")
+    definition.metadata = {"stage": "routing"}
+    definition.delay(21, 0, unit="ns")
+    operation.definition = definition
+    source = _circuit(operation)
+    ordinary = kind(*args)
+    ordinary.label = operation.label
+    default = _circuit(ordinary)
+
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+    result = restored.data[0].operation
+    assert type(result) is kind
+    assert result.params == operation.params
+    assert result.label == operation.label
+    assert result.definition.name == definition.name
+    assert result.definition.metadata == definition.metadata
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(restored) != fingerprint_circuit(default)
+    assert restored.decompose().count_ops()["delay"] == 1
+    assert result.definition == definition
+
+    with (dataset.root / dataset.records[0].artifact).open("rb") as stream:
+        (plain,) = qpy.load(stream)
+    assert plain.decompose().count_ops()["delay"] == 1
+    stream = BytesIO()
+    dump_qpy(qpy, default, stream)
+    (plain_default,) = qpy.load(BytesIO(stream.getvalue()))
+    assert type(plain_default.data[0].operation) is kind
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "annotated"])
+@pytest.mark.parametrize(
+    ("kind", "args"),
+    [
+        pytest.param(library.PauliGate, ("YZ",), id="pauli"),
+        pytest.param(
+            library.HamiltonianGate, (np.diag([1.0, -1.0]), 0.2), id="hamiltonian"
+        ),
+        pytest.param(library.UnitaryGate, (np.array([[0, 1], [1, 0]]),), id="unitary"),
+        pytest.param(library.UCRXGate, ([0.25, 0.5],), id="uniform-x"),
+        pytest.param(library.UCRYGate, ([0.25, 0.5],), id="uniform-y"),
+        pytest.param(library.UCRZGate, ([0.25, 0.5],), id="uniform-z"),
+    ],
+)
+def test_dataset_preserves_stored_native_gate_definitions(
+    tmp_path, kind, args, wrapped
+):
+    gate = kind(*args)
+    ordinary = kind(*args)
+    gate.label = ordinary.label = "routed operation"
+    definition = gate.definition.copy(name="routed_body")
+    definition.metadata = {"stage": "routing"}
+    definition.delay(21, 0, unit="ns")
+    gate.definition = definition
+    modifier = InverseModifier()
+    source = _circuit(AnnotatedOperation(gate, modifier) if wrapped else gate)
+    default = _circuit(AnnotatedOperation(ordinary, modifier) if wrapped else ordinary)
+
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+    operation = restored.data[0].operation
+    if wrapped:
+        assert operation.modifiers == [modifier]
+        operation = operation.base_op
+    assert type(operation) is kind
+    assert operation.label == gate.label
+    for actual, expected in zip(operation.params, gate.params, strict=True):
+        np.testing.assert_equal(actual, expected)
+    assert operation.definition.name == definition.name
+    assert operation.definition.metadata == definition.metadata
+    assert operation.definition.count_ops()["delay"] == 1
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(restored) != fingerprint_circuit(default)
+
+    with (dataset.root / dataset.records[0].artifact).open("rb") as stream:
+        (plain,) = qpy.load(stream)
+    carrier = plain.data[0].operation
+    if wrapped:
+        carrier = carrier.base_op
+    assert carrier.definition.count_ops()["delay"] == 1
+    assert ordinary._definition is None
+    stream = BytesIO()
+    dump_qpy(qpy, default, stream)
+    (plain_default,) = qpy.load(BytesIO(stream.getvalue()))
+    native = plain_default.data[0].operation
+    assert type(native.base_op if wrapped else native) is kind
+
+
+def test_qpy_preserves_parameterized_hamiltonian_definition_in_conditional():
+    angle = Parameter("duration")
+    gate = library.HamiltonianGate(np.diag([1.0, -1.0]), angle)
+    definition = QuantumCircuit(1, name="calibrated_evolution")
+    definition.rz(2 * angle, 0)
+    definition.delay(21, 0, unit="ns")
+    gate.definition = definition
+
+    branch = QuantumCircuit(1, 1, name="evolution_branch")
+    branch.append(gate, [0])
+    source = QuantumCircuit(1, 1, name="conditional_evolution")
+    source.if_else((source.clbits[0], True), branch, None, source.qubits, source.clbits)
+    restored = _round_trip(source)
+    assert tuple(restored.parameters) == (angle,)
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+
+    bound = restored.assign_parameters({angle: 0.125})
+    operation = bound.data[0].operation.blocks[0].data[0].operation
+    assert type(operation) is library.HamiltonianGate
+    assert operation.params[1] == 0.125
+    assert operation.definition.name == definition.name
+    assert operation.definition.data[0].operation.params == [0.25]
+    assert operation.definition.count_ops()["delay"] == 1
+
+
+@pytest.mark.parametrize("kind", [library.Initialize, StatePreparation])
+@pytest.mark.parametrize(
+    ("mask", "width", "edited_parameter", "x_wires", "stored"),
+    [
+        pytest.param(2**32 + 1, 33, None, [0, 32], False, id="wide-mask"),
+        pytest.param(2**53 + 1, 54, None, [53], True, id="stored-original-mask"),
+        pytest.param(3, 54, 2**53 + 1, [0, 53], False, id="edited-live-parameter"),
+    ],
+)
+def test_dataset_preserves_integer_preparation_masks(
+    tmp_path, kind, mask, width, edited_parameter, x_wires, stored
+):
+    operation = kind(mask, width)
+    operation.label = "basis state"
+    if edited_parameter is not None:
+        operation.params[0] = edited_parameter
+    if stored:
+        definition = operation.definition.copy(name="timed_basis_state")
+        definition.delay(21, 0, unit="ns")
+        operation.definition = definition
+    source = _circuit(operation)
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+    result = restored.data[0].operation
+    assert type(result) is kind
+    assert result.num_qubits == width
+    assert result.label == operation.label
+    assert result.params == operation.params
+    assert type(result.params[0]) is type(operation.params[0])
+    state = result._stateprep if kind is library.Initialize else result
+    assert state._params_arg == mask
+    assert (result._definition is not None) == stored
+    assert (source.data[0].operation._definition is not None) == stored
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+
+    with (dataset.root / dataset.records[0].artifact).open("rb") as stream:
+        (plain,) = qpy.load(stream)
+    for circuit in (source, restored, plain):
+        body = circuit.decompose(
+            ["initialize", "state_preparation", "qbalance_library_instruction"], reps=2
+        )
+        assert [
+            body.find_bit(entry.qubits[0]).index
+            for entry in body.data
+            if entry.operation.name == "x"
+        ] == x_wires
+        assert body.count_ops().get("delay", 0) == int(stored)
+
+
+def test_qpy_reads_historical_inverse_state_preparation_mask():
+    carrier = Instruction("qbalance_library_instruction", 3, 0, [5 + 0j])
+    source = _circuit(carrier)
+    source.metadata = {
+        "_qbalance_qpy_delays": {
+            "format": "qbalance.delay.v1",
+            "library_instructions": {
+                "0": {
+                    "class": "StatePreparation",
+                    "name": "state_preparation_dg",
+                    "label": "historical inverse",
+                    "input": "mask",
+                    "inverse": True,
+                }
+            },
+        }
+    }
+    stream = BytesIO()
+    qpy.dump(source, stream, version=14)
+    (restored,) = load_qpy(qpy, BytesIO(stream.getvalue()))
+    result = restored.data[0].operation
+    assert type(result) is StatePreparation
+    assert result._inverse
+    assert result._params_arg == 5
+    assert result.num_qubits == 3
+    assert result.label == "historical inverse"
 
 
 @pytest.mark.parametrize("materialized", [False, True])
@@ -442,6 +728,49 @@ def test_qpy_preserves_controlled_multitarget_gate(ctrl_state):
     assert Operator(restored.assign_parameters({theta: angle})).equiv(
         Operator(expected)
     )
+
+
+@pytest.mark.parametrize("ctrl_state", [1, 3], ids=["open", "closed"])
+@pytest.mark.parametrize("authored_base", [False, True], ids=["rv", "authored-ucr"])
+def test_dataset_replays_lazy_mcmt_with_library_carrier_base(
+    tmp_path, ctrl_state, authored_base
+):
+    if authored_base:
+        base = library.UCRXGate([0.25])
+        definition = base.definition.copy(name="controlled_rotation_base")
+        definition.metadata = {"stage": "routing"}
+        definition.z(0)
+        base.definition = definition
+    else:
+        base = library.RVGate(0.2, 0.3, 0.4, basis="ZYZ")
+    base.label = "target gate"
+    mcmt = library.MCMTGate(
+        base, 2, 2, ctrl_state=ctrl_state, label="controlled targets"
+    )
+    source = _circuit(mcmt)
+    expected = Operator(source.copy())
+    assert source.data[0].operation._definition is None
+
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+    result = restored.data[0].operation
+    assert type(result) is library.MCMTGate
+    assert type(result.base_gate) is type(base)
+    assert (result.label, result.base_gate.label) == (mcmt.label, base.label)
+    assert (result.num_ctrl_qubits, result.num_target_qubits) == (2, 2)
+    assert result.ctrl_state == ctrl_state
+    assert result._definition is None
+    assert source.data[0].operation._definition is None
+    assert (result.base_gate._definition is not None) == authored_base
+    if authored_base:
+        assert result.base_gate.definition.metadata == base.definition.metadata
+        assert result.base_gate.definition.name == base.definition.name
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+
+    with (dataset.root / dataset.records[0].artifact).open("rb") as stream:
+        (plain,) = qpy.load(stream)
+    assert Operator(plain).equiv(expected)
+    assert Operator(restored).equiv(expected)
 
 
 def test_qpy_reads_stock_pauli_products_with_sparse_vector():
@@ -1217,6 +1546,76 @@ def test_qpy_preserves_integer_box_durations_in_physical_units(magnitude, unit):
     else:
         assert type(carrier.duration) is int
         assert carrier.duration == magnitude
+
+
+@pytest.mark.parametrize(
+    ("dtype", "magnitude"),
+    [
+        (np.int32, 3),
+        (np.int64, (1 << 53) + 1),
+        (np.uint64, (1 << 64) - 1),
+        (np.longlong, (1 << 53) + 1),
+        (np.ulonglong, (1 << 64) - 1),
+    ],
+)
+def test_qpy_preserves_physical_box_integer_scalars(dtype, magnitude):
+    body = QuantumCircuit(1, name="box_body")
+    body.x(0)
+    source = QuantumCircuit(1, name="timed_box")
+    source.append(BoxOp(body, duration=dtype(magnitude), unit="ns", label="timed"), [0])
+
+    artifact = BytesIO()
+    dump_qpy(qpy, source, artifact)
+    (plain,) = qpy.load(BytesIO(artifact.getvalue()))
+    (restored,) = load_qpy(qpy, BytesIO(artifact.getvalue()))
+
+    plain_operation = plain.data[0].operation
+    assert (plain_operation.duration, plain_operation.unit) == (float(magnitude), "ns")
+    operation = restored.data[0].operation
+    assert type(operation.duration) is dtype
+    assert int(operation.duration) == magnitude
+    assert (operation.unit, operation.label) == ("ns", "timed")
+    assert operation.body.data == body.data
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "ticks"),
+    [
+        (np.int32, 7),
+        (np.int64, -9),
+        (np.int64, -(1 << 63)),
+        (np.uint64, (1 << 63) - 1),
+        (np.longlong, -((1 << 53) + 1)),
+        (np.ulonglong, (1 << 63) - 1),
+    ],
+)
+def test_qpy_preserves_integer_box_tick_scalars(dtype, ticks):
+    body = QuantumCircuit(1, name="box_body")
+    body.x(0)
+    source = QuantumCircuit(1, name="timed_box")
+    source.append(BoxOp(body, duration=dtype(ticks), unit="dt", label="timed"), [0])
+
+    artifact = BytesIO()
+    dump_qpy(qpy, source, artifact)
+    (plain,) = qpy.load(BytesIO(artifact.getvalue()))
+    (restored,) = load_qpy(qpy, BytesIO(artifact.getvalue()))
+
+    carrier = plain.data[0].operation
+    if _uses_rust_qpy(qpy) and abs(ticks) > 1 << 53:
+        assert (carrier.duration, carrier.unit) == (
+            expr.lift(Duration.dt(ticks)),
+            "expr",
+        )
+    else:
+        assert (carrier.duration, carrier.unit) == (ticks, "dt")
+        assert type(carrier.duration) is int
+    operation = restored.data[0].operation
+    assert type(operation.duration) is dtype
+    assert int(operation.duration) == ticks
+    assert (operation.unit, operation.label) == ("dt", "timed")
+    assert operation.body.data == body.data
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
 
 
 @pytest.mark.parametrize("dtype", [float, np.float16, np.float32, np.float64])
@@ -2267,9 +2666,10 @@ def test_qpy_preserves_authored_names_on_native_non_gate_instructions():
     stream.seek(0)
     (restored,) = load_qpy(qpy, stream)
 
-    assert [op.base_class for op in operations(restored)] == [
-        op.base_class for op in operations(source)
-    ]
+    assert [
+        native_base_of_named_instruction(op) or op.base_class
+        for op in operations(restored)
+    ] == [op.base_class for op in operations(source)]
     assert [op.name for op in operations(restored)] == [
         op.name for op in operations(source)
     ]
@@ -2280,6 +2680,92 @@ def test_qpy_preserves_authored_names_on_native_non_gate_instructions():
     assert restored.data[3].operation.duration == 3.5
     assert fingerprint_circuit(restored) == fingerprint_circuit(source)
     assert fingerprint_circuit(program(False)) != fingerprint_circuit(source)
+
+
+@pytest.mark.parametrize("label", [None, "", "readout calibration"])
+def test_dataset_preserves_typed_measurement_and_reset_aliases(tmp_path, label):
+    source = QuantumCircuit(2, 2, name="calibrated_readout")
+    source.x(1)
+    source.append(Reset(label=label).copy("clear_readout"), [1])
+    source.append(Measure(label=label).copy("read_mid_circuit"), [1], [1])
+    source.x(1)
+    source.measure(1, 0)
+    source._op_start_times = [0, 3, 8, 11, 14]
+    source._duration = 20
+    source._unit = "dt"
+
+    expected_fingerprint = fingerprint_circuit(source)
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+    assert restored._op_start_times == source._op_start_times
+    assert restored._duration == source._duration
+    assert restored._unit == source._unit
+    assert cache_safe_circuit(restored, for_storage=True)
+
+    copied = restored.copy()
+    for circuit in (
+        restored,
+        copied,
+        dag_to_circuit(circuit_to_dag(restored)),
+        _round_trip(copied),
+    ):
+        reset, measure = circuit.data[1], circuit.data[2]
+        assert isinstance(reset.operation, Reset)
+        assert isinstance(measure.operation, Measure)
+        assert reset.operation.name == "clear_readout"
+        assert measure.operation.name == "read_mid_circuit"
+        assert reset.operation.label == measure.operation.label == label
+        assert reset.qubits == measure.qubits == (circuit.qubits[1],)
+        assert reset.clbits == ()
+        assert measure.clbits == (circuit.clbits[1],)
+        assert fingerprint_circuit(circuit) == expected_fingerprint
+
+    with (dataset.root / dataset.records[0].artifact).open("rb") as stream:
+        (plain,) = qpy.load(stream)
+    assert isinstance(plain.data[1].operation, Reset)
+    assert isinstance(plain.data[2].operation, Measure)
+    assert plain.data[1].operation.name == "reset"
+    assert plain.data[2].operation.name == "measure"
+    assert BasicSimulator().run(plain, shots=16).result().get_counts() == {"01": 16}
+
+
+def test_qpy_preserves_named_readout_in_a_retained_loop():
+    vector = ParameterVector("angles", 4)
+    angle = vector[3]
+    vector.resize(1)
+    body = QuantumCircuit(1, 1, name="readout_step")
+    body.rx(angle, 0)
+    body.append(rename_native_instruction(Reset(label=""), "clear_qubit"), [0])
+    body.append(
+        rename_native_instruction(Measure(label="readout"), "read_qubit"), [0], [0]
+    )
+    body._op_start_times = [0, 5, 8]
+    body._duration = 13
+    body._unit = "dt"
+    source = QuantumCircuit(1, 1, name="readout_loop")
+    source.append(ForLoopOp(range(3), angle, body), [0], [0], copy=False)
+
+    restored = _round_trip(source)
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    restored_body = restored.data[0].operation.blocks[0]
+    assert restored_body._op_start_times == body._op_start_times
+    assert (restored_body._duration, restored_body._unit) == (
+        body._duration,
+        body._unit,
+    )
+    loop = restored.copy().data[0].operation
+    assert loop.params[1] == angle
+    block = loop.blocks[0]
+    assert block.data[0].operation.params == [angle]
+    reset, measurement = block.data[1:]
+    assert isinstance(reset.operation, Reset)
+    assert isinstance(measurement.operation, Measure)
+    assert (reset.operation.name, reset.operation.label) == ("clear_qubit", "")
+    assert (measurement.operation.name, measurement.operation.label) == (
+        "read_qubit",
+        "readout",
+    )
+    assert measurement.clbits == (block.clbits[0],)
 
 
 @pytest.mark.parametrize("annotated", [False, True])

@@ -30,8 +30,11 @@ from qiskit.circuit.library import (
     DiagonalGate,
     HamiltonianGate,
     HGate,
+    LinearFunction,
+    PermutationGate,
     RXGate,
     RXXGate,
+    RYGate,
     RYYGate,
     RZGate,
     RZZGate,
@@ -1763,6 +1766,69 @@ def test_measurement_twirling_ignores_a_custom_operation_named_measure():
     assert apply_measurement_untwirl_counts(raw, flips) == expected == {"00": 8}
 
 
+@pytest.mark.parametrize(("seed", "flips"), [(0, {0: 1}), (1, {})])
+def test_measurement_twirling_preserves_native_aliases_inside_and_outside_a_loop(
+    seed, flips
+):
+    from qiskit.circuit import ForLoopOp
+
+    circuit = QuantumCircuit(2, 1)
+    body = QuantumCircuit(1, 1)
+    body.append(Reset(label="prepare").copy("loop_reset"), [0])
+    body.append(Measure(label="sample").copy("loop_readout"), [0], [0])
+    circuit.append(
+        ForLoopOp(range(2), None, body, label="readout loop"), [1], [0], copy=False
+    )
+    circuit.append(Reset(label="clear").copy("terminal_reset"), [1])
+    circuit.append(Measure(label="finish").copy("terminal_readout"), [1], [0])
+    assert [
+        entry.operation.name for entry in circuit.data[0].operation.blocks[0].data
+    ] == ["loop_reset", "loop_readout"]
+
+    twirled, actual_flips = apply_measurement_twirling(circuit, seed=seed)
+
+    assert actual_flips == flips
+    # The named operations also need to retain their names on subsequent copies.
+    twirled = twirled.copy()
+    loop = twirled.data[0]
+    assert loop.operation.label == "readout loop"
+    assert loop.qubits == (twirled.qubits[1],)
+    assert loop.clbits == (twirled.clbits[0],)
+    (body,) = loop.operation.blocks
+    assert [(entry.operation.name, entry.operation.label) for entry in body.data] == [
+        ("loop_reset", "prepare"),
+        ("loop_readout", "sample"),
+    ]
+    assert [entry.operation.name for entry in twirled.data[1:]] == (
+        ["terminal_reset", "x", "terminal_readout"]
+        if flips
+        else ["terminal_reset", "terminal_readout"]
+    )
+    assert twirled.data[-1].clbits == (twirled.clbits[0],)
+
+
+def test_noop_measurement_twirl_preserves_timing_of_authored_native_aliases():
+    circuit = QuantumCircuit(1, 1)
+    circuit.append(Reset().to_mutable().copy("vendor_reset"), [0])
+    circuit.append(Measure().to_mutable().copy("vendor_readout"), [0], [0])
+    circuit._op_start_times = [0, 4]
+    circuit._duration = 12
+    circuit._unit = "dt"
+    circuit._clbit_write_latency = 2
+
+    twirled, flips = apply_measurement_twirling(circuit, seed=1)
+
+    assert flips == {}
+    assert [entry.operation.name for entry in twirled.data] == [
+        "vendor_reset",
+        "vendor_readout",
+    ]
+    assert twirled.op_start_times == [0, 4]
+    assert twirled._duration == 12
+    assert twirled._unit == "dt"
+    assert twirled._clbit_write_latency == 2
+
+
 def test_global_target_calibration_prices_every_qubit():
     target = Target(num_qubits=2)
     target.add_instruction(XGate(), {None: InstructionProperties(error=0.3)})
@@ -1806,6 +1872,64 @@ def test_readout_requires_a_measure_registration_with_measurement_semantics():
 
     assert estimate_circuit_error(backend, circuit) == pytest.approx(0.02)
     assert noise_aware_initial_layout(backend, circuit) is None
+
+
+@pytest.mark.parametrize(
+    ("calibrated", "legacy_gate", "legacy_readout", "expected"),
+    [
+        (0.27, 0.11, 0.15, 0.27),
+        (None, 0.11, 0.15, 0.11),
+        (None, None, 0.15, 0.15),
+        (None, None, None, 0.02),
+    ],
+)
+def test_renamed_measurement_uses_readout_error_fallbacks(
+    calibrated, legacy_gate, legacy_readout, expected
+):
+    target = Target(num_qubits=2)
+    target.add_instruction(Measure(), {(1,): InstructionProperties(error=0.5)})
+    pulse = Measure().to_mutable().copy("native_measure")
+    target.add_instruction(pulse, {(1,): InstructionProperties(error=calibrated)})
+    properties = SimpleNamespace(
+        gate_error=lambda gate, qubits: legacy_gate,
+        qubits=[[], [SimpleNamespace(name="readout_error", value=legacy_readout)]],
+    )
+    backend = SimpleNamespace(target=target, properties=lambda: properties)
+    circuit = QuantumCircuit(2, 1)
+    circuit.append(pulse, [1], [0])
+
+    assert estimate_circuit_error(backend, circuit) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("has_canonical", [False, True])
+def test_noise_aware_layout_prices_the_selected_named_readout(has_canonical):
+    target = Target(num_qubits=2)
+    target.add_instruction(
+        Measure(),
+        {(0,): InstructionProperties(error=0.35)},
+        name="measure" if has_canonical else "vendor_a",
+    )
+    # The compiler would select the canonical or earlier alias on wire 0.
+    target.add_instruction(
+        Measure(), {(0,): InstructionProperties(error=0.001)}, name="vendor_z"
+    )
+    target.add_instruction(
+        Measure(), {(1,): InstructionProperties(error=0.02)}, name="vendor_b"
+    )
+    circuit = QuantumCircuit(1, 1)
+    circuit.measure(0, 0)
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(optimization_level=0, layout_method=pipeline.NOISE_AWARE_LAYOUT),
+    )
+
+    (readout,) = compiled.data
+    assert compiled.layout.final_index_layout() == [1]
+    assert readout.operation.name == "vendor_b"
+    assert readout.clbits == (compiled.clbits[0],)
+    assert metrics["estimated_error"] == pytest.approx(0.02)
 
 
 @pytest.mark.parametrize("name", ["measure", "reset"])
@@ -1903,6 +2027,278 @@ def test_estimated_error_matches_the_exact_fixed_unitary_matrix(
     assert estimate_circuit_error(
         SimpleNamespace(target=target), circuit
     ) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("level", [0, 3])
+@pytest.mark.parametrize("registration", ["unitary", "vendor_unitary"])
+def test_native_unitary_compiles_and_uses_its_calibration(level, registration):
+    target = Target(num_qubits=2)
+    target.add_instruction(
+        UnitaryGate(RXGate(0.37)).copy(registration),
+        {(1,): InstructionProperties(error=0.23)},
+    )
+    circuit = QuantumCircuit(2)
+    circuit.append(UnitaryGate(RXGate(0.37)).copy(registration), [1])
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(optimization_level=level, layout_method="trivial"),
+    )
+
+    (entry,) = compiled.data
+    assert isinstance(entry.operation, UnitaryGate)
+    assert entry.operation.name == registration
+    assert entry.qubits == (compiled.qubits[1],)
+    assert Operator.from_circuit(compiled).data == pytest.approx(
+        Operator(circuit).data, abs=1e-14
+    )
+    assert metrics["estimated_error"] == pytest.approx(0.23)
+
+
+@pytest.mark.parametrize("level", [0, 3])
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("untimed_name", [None, "unitary", "another_matrix_pulse"])
+def test_native_unitary_alias_preserves_the_timed_physical_pulse(
+    level, scheduled, untimed_name
+):
+    target = Target(num_qubits=2, dt=1e-9)
+    target.add_instruction(
+        UnitaryGate(RXGate(0.37), label="target"),
+        {(1,): InstructionProperties(duration=16e-9, error=0.23)},
+        name="matrix_pulse",
+    )
+    if untimed_name is not None:
+        target.add_instruction(
+            UnitaryGate(RXGate(0.37)), {(1,): None}, name=untimed_name
+        )
+    target.add_instruction(
+        Measure(), {(1,): InstructionProperties(duration=7e-9, error=0)}
+    )
+    target.add_instruction(Delay(Parameter("duration")), {(0,): None, (1,): None})
+    backend = (
+        _AlapScheduledBackend(target) if scheduled else SimpleNamespace(target=target)
+    )
+    circuit = QuantumCircuit(2, 1, global_phase=0.42)
+    circuit.append(UnitaryGate(RXGate(0.37), label="caller"), [1])
+    circuit.measure(1, 0)
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        backend,
+        StrategySpec(optimization_level=level, layout_method="trivial"),
+    )
+
+    pulse, readout = [
+        entry for entry in compiled.data if not isinstance(entry.operation, Delay)
+    ]
+    expected_name = untimed_name if untimed_name and not scheduled else "matrix_pulse"
+    assert type(pulse.operation) is UnitaryGate
+    assert pulse.operation.name == expected_name
+    assert pulse.operation.label == "caller"
+    assert pulse.qubits == readout.qubits == (compiled.qubits[1],)
+    assert readout.clbits == (compiled.clbits[0],)
+    assert compiled.global_phase == pytest.approx(circuit.global_phase)
+    assert Operator(pulse.operation).data == pytest.approx(RXGate(0.37).to_matrix())
+    assert metrics["estimated_error"] == pytest.approx(
+        0.23 if expected_name == "matrix_pulse" else 0.001
+    )
+    if scheduled:
+        starts = [
+            start
+            for entry, start in zip(compiled.data, compiled.op_start_times, strict=True)
+            if not isinstance(entry.operation, Delay)
+        ]
+        assert starts == [0, 16]
+        assert compiled._duration == 23
+
+
+@pytest.mark.parametrize(
+    "gate_kind", ["linear", "permutation", "isometry", "hamiltonian", "controlled"]
+)
+@pytest.mark.parametrize(
+    ("scheduled", "untimed"),
+    [
+        (False, None),
+        (True, None),
+        (True, "canonical"),
+        (True, "alias"),
+        (False, "conflict"),
+    ],
+)
+def test_native_array_alias_preserves_the_typed_physical_pulse(
+    gate_kind, scheduled, untimed
+):
+    from qiskit.circuit.library import Isometry
+
+    make_gate = {
+        "linear": lambda: LinearFunction([[1, 0], [1, 1]]),
+        "permutation": lambda: PermutationGate([1, 0]),
+        "isometry": lambda: Isometry([0, 1], 1, 0),
+        "hamiltonian": lambda: HamiltonianGate(XGate().to_matrix(), 0.25),
+        "controlled": lambda: UnitaryGate(RYGate(0.37)).control(1, annotated=False),
+    }[gate_kind]
+    gate = make_gate()
+    wires = tuple(range(gate.num_qubits, 0, -1))
+    target = Target(num_qubits=gate.num_qubits + 1, dt=1e-9)
+    target.add_instruction(
+        gate,
+        {wires: InstructionProperties(duration=16e-9, error=0.23)},
+        name="matrix_pulse",
+    )
+    if untimed == "conflict":
+        other_gate = ZGate() if gate.num_qubits == 1 else CZGate()
+        target.add_instruction(other_gate, {wires: None}, name=gate.name)
+    elif untimed is not None:
+        name = gate.name if untimed == "canonical" else "another_matrix_pulse"
+        target.add_instruction(make_gate(), {wires: None}, name=name)
+    target.add_instruction(
+        Measure(),
+        {(wire,): InstructionProperties(duration=7e-9, error=0) for wire in wires},
+    )
+    target.add_instruction(Delay(Parameter("duration")))
+    backend = (
+        _AlapScheduledBackend(target) if scheduled else SimpleNamespace(target=target)
+    )
+    circuit = QuantumCircuit(target.num_qubits, gate.num_qubits, global_phase=0.42)
+    source = make_gate()
+    source.label = "caller"
+    circuit.append(source, wires)
+    circuit.measure(wires, range(gate.num_qubits))
+
+    compiled, metrics = pipeline.compile_one(
+        circuit, backend, StrategySpec(optimization_level=0, layout_method="trivial")
+    )
+
+    (pulse,) = [
+        entry
+        for entry in compiled.data
+        if not isinstance(entry.operation, (Delay, Measure))
+    ]
+    assert type(pulse.operation) is type(gate)
+    assert pulse.operation.name == "matrix_pulse"
+    assert pulse.operation.label == "caller"
+    assert pulse.qubits == tuple(compiled.qubits[wire] for wire in wires)
+    assert Operator(pulse.operation).data == pytest.approx(
+        Operator(source).data, abs=1e-14
+    )
+    assert compiled.global_phase == pytest.approx(circuit.global_phase)
+    assert metrics["estimated_error"] == pytest.approx(0.23)
+    if scheduled:
+        starts = [
+            start
+            for entry, start in zip(compiled.data, compiled.op_start_times, strict=True)
+            if not isinstance(entry.operation, Delay)
+        ]
+        assert starts == [0, *([16] * gate.num_qubits)]
+        assert compiled._duration == 23
+
+
+@pytest.mark.parametrize("level", [0, 3])
+@pytest.mark.parametrize("control_state", [0, 1])
+def test_native_controlled_unitary_compiles_and_uses_its_calibration(
+    level, control_state
+):
+    target = Target(num_qubits=2)
+    target.add_instruction(
+        UnitaryGate(RYGate(0.37)).control(1, ctrl_state=control_state, annotated=False),
+        {(0, 1): InstructionProperties(error=0.23)},
+    )
+    circuit = QuantumCircuit(2)
+    circuit.append(
+        UnitaryGate(RYGate(0.37)).control(1, ctrl_state=control_state, annotated=False),
+        [0, 1],
+    )
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(optimization_level=level, layout_method="trivial"),
+    )
+
+    (entry,) = compiled.data
+    assert type(entry.operation) is ControlledGate
+    assert entry.operation.ctrl_state == control_state
+    assert entry.qubits == tuple(compiled.qubits)
+    assert Operator.from_circuit(compiled).data == pytest.approx(
+        Operator(circuit).data, abs=1e-14
+    )
+    assert metrics["estimated_error"] == pytest.approx(0.23)
+
+
+@pytest.mark.parametrize(
+    "mismatch", ["control-state", "base-matrix", "definition", "operands"]
+)
+def test_native_controlled_unitary_rejects_mismatched_calibrations(mismatch):
+    target = Target(num_qubits=2)
+    target.add_instruction(
+        UnitaryGate(RYGate(0.37)).control(1, annotated=False),
+        {(0, 1): InstructionProperties(error=0.23)},
+    )
+    angle = 0.38 if mismatch == "base-matrix" else 0.37
+    control_state = 0 if mismatch == "control-state" else 1
+    gate = UnitaryGate(RYGate(angle)).control(
+        1, ctrl_state=control_state, annotated=False
+    )
+    if mismatch == "definition":
+        definition = QuantumCircuit(2)
+        definition.x(1)
+        gate.definition = definition
+    circuit = QuantumCircuit(2)
+    circuit.append(gate, [1, 0] if mismatch == "operands" else [0, 1])
+
+    assert estimate_circuit_error(
+        SimpleNamespace(target=target), circuit
+    ) == pytest.approx(0.01)
+
+
+@pytest.mark.parametrize("gate_class", [LinearFunction, PermutationGate])
+@pytest.mark.parametrize(
+    ("registration", "level"),
+    [(None, 0), ("vendor_reversible", 0), ("vendor_reversible", 3)],
+)
+def test_native_linear_and_permutation_gates_compile(gate_class, registration, level):
+    if gate_class is LinearFunction:
+        registered = LinearFunction([[1, 0], [1, 1]])
+        definition = QuantumCircuit(2)
+        definition.cx(0, 1)
+        source = LinearFunction(definition)
+    else:
+        registered = PermutationGate([1, 0])
+        source = PermutationGate([1, 0])
+    name = registration or registered.name
+    target = Target(num_qubits=2)
+    target.add_instruction(
+        registered.copy(name), {(0, 1): InstructionProperties(error=0.23)}
+    )
+    circuit = QuantumCircuit(2)
+    circuit.append(source.copy(name), [0, 1])
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(optimization_level=level, layout_method="trivial"),
+    )
+
+    (entry,) = compiled.data
+    assert type(entry.operation) is gate_class
+    assert entry.operation.name == name
+    assert entry.qubits == tuple(compiled.qubits)
+    assert Operator.from_circuit(compiled).data == pytest.approx(Operator(circuit).data)
+    assert metrics["estimated_error"] == pytest.approx(0.23)
+
+
+def test_native_permutation_rejects_calibration_for_different_pattern():
+    target = Target(num_qubits=2)
+    target.add_instruction(
+        PermutationGate([1, 0]), {(0, 1): InstructionProperties(error=0.23)}
+    )
+    circuit = QuantumCircuit(2)
+    circuit.append(PermutationGate([0, 1]), [0, 1])
+
+    assert estimate_circuit_error(
+        SimpleNamespace(target=target), circuit
+    ) == pytest.approx(0.01)
 
 
 @pytest.mark.parametrize("level", [0, 3])
@@ -3069,6 +3465,162 @@ class _AlapScheduledBackend(BackendV2):
 
     def get_scheduling_stage_plugin(self):
         return "alap"
+
+
+@pytest.mark.parametrize("layout_method", ["trivial", pipeline.NOISE_AWARE_LAYOUT])
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_compile_uses_named_only_reset_and_measure_calibrations(
+    layout_method, scheduled
+):
+    target = Target(num_qubits=3, dt=1e-9)
+    target.add_instruction(
+        XGate(), {(2,): InstructionProperties(duration=4e-9, error=0)}
+    )
+    target.add_instruction(
+        Reset().to_mutable().copy("vendor_reset"),
+        {(2,): InstructionProperties(duration=8e-9, error=0.11)},
+    )
+    target.add_instruction(
+        Measure(),
+        {(2,): InstructionProperties(duration=7e-9, error=0.19)},
+        name="vendor_readout",
+    )
+    target.add_instruction(Delay(Parameter("duration")))
+    backend = (
+        _AlapScheduledBackend(target) if scheduled else SimpleNamespace(target=target)
+    )
+    physical_input = layout_method == "trivial"
+    circuit = QuantumCircuit(3 if physical_input else 1, 1)
+    wire = 2 if physical_input else 0
+    circuit.x(wire)
+    circuit.append(Reset(label="prepare"), [wire])
+    circuit.append(Measure(label="sample"), [wire], [0])
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        backend,
+        StrategySpec(optimization_level=0, layout_method=layout_method),
+    )
+
+    _, reset, measurement = [
+        entry for entry in compiled.data if not isinstance(entry.operation, Delay)
+    ]
+    assert isinstance(reset.operation, Reset)
+    assert reset.operation.name == "vendor_reset"
+    assert reset.operation.label == "prepare"
+    assert isinstance(measurement.operation, Measure)
+    assert measurement.operation.name == "vendor_readout"
+    assert measurement.operation.label == "sample"
+    assert reset.qubits == measurement.qubits == (compiled.qubits[2],)
+    assert measurement.clbits == (compiled.clbits[0],)
+    assert [entry.operation.name for entry in compiled.copy().data] == [
+        entry.operation.name for entry in compiled.data
+    ]
+    assert metrics["estimated_error"] == pytest.approx(1 - 0.89 * 0.81)
+    if scheduled:
+        assert [
+            (entry.operation.name, start)
+            for entry, start in zip(compiled.data, compiled.op_start_times, strict=True)
+            if not isinstance(entry.operation, Delay)
+        ] == [("x", 0), ("vendor_reset", 4), ("vendor_readout", 12)]
+        assert compiled._duration == 19
+
+
+@pytest.mark.parametrize("scheduler", [ALAPScheduleAnalysis, ASAPScheduleAnalysis])
+def test_named_measurements_respect_classical_write_latency(monkeypatch, scheduler):
+    from qiskit.transpiler.preset_passmanagers.builtin_plugins import (
+        AlapSchedulingPassManager,
+    )
+
+    target = Target(num_qubits=2, dt=1e-9)
+    target.add_instruction(
+        Measure(),
+        {(q,): InstructionProperties(duration=8e-9) for q in range(2)},
+        name="vendor_readout",
+    )
+    target.add_instruction(Delay(Parameter("duration")))
+
+    def scheduling(plugin, config, optimization_level=None):
+        return PassManager(
+            [
+                SetIOLatency(clbit_write_latency=4),
+                scheduler(target=target),
+                PadDelay(target=target),
+            ]
+        )
+
+    monkeypatch.setattr(AlapSchedulingPassManager, "pass_manager", scheduling)
+    circuit = QuantumCircuit(2, 2)
+    circuit.measure(1, 0)
+    circuit.measure(0, 0)
+
+    compiled, _ = pipeline.compile_one(
+        circuit,
+        _AlapScheduledBackend(target),
+        StrategySpec(optimization_level=0, layout_method="trivial"),
+    )
+
+    events = [
+        (
+            entry.operation.name,
+            compiled.find_bit(entry.qubits[0]).index,
+            entry.clbits,
+            start,
+        )
+        for entry, start in zip(compiled.data, compiled.op_start_times, strict=True)
+        if isinstance(entry.operation, Measure)
+    ]
+    assert events == [
+        ("vendor_readout", 1, (compiled.clbits[0],), 0),
+        ("vendor_readout", 0, (compiled.clbits[0],), 4),
+    ]
+    assert compiled._duration == 12
+
+
+def test_authored_measurement_alias_cannot_be_retargeted_to_another_wire():
+    target = Target(num_qubits=2)
+    target.add_instruction(Measure(), {(0,): None})
+    target.add_instruction(Measure(), {(1,): None}, name="vendor_readout")
+    circuit = QuantumCircuit(2, 1)
+    circuit.append(Measure().to_mutable().copy("vendor_readout"), [0], [0])
+
+    with pytest.raises(TranspilerError):
+        pipeline.compile_one(
+            circuit,
+            SimpleNamespace(target=target),
+            StrategySpec(optimization_level=0, layout_method="trivial"),
+        )
+
+
+def test_sparse_loop_keeps_named_readout_and_reset_on_outer_wires():
+    from qiskit.circuit import ForLoopOp
+
+    target = Target(num_qubits=3)
+    target.add_instruction(ForLoopOp, name="for_loop")
+    target.add_instruction(Reset(), {(2,): None}, name="vendor_reset")
+    target.add_instruction(Measure(), {(2,): None}, name="vendor_readout")
+    circuit = QuantumCircuit(3, 2)
+    with circuit.for_loop(range(2), label="trial"):
+        circuit.reset(2)
+        circuit.measure(2, 1)
+
+    compiled, _ = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(optimization_level=3, layout_method="trivial"),
+    )
+
+    (loop,) = compiled.data
+    assert loop.operation.label == "trial"
+    assert loop.qubits == (compiled.qubits[2],)
+    assert loop.clbits == (compiled.clbits[1],)
+    (body,) = loop.operation.blocks
+    reset, measurement = body.data
+    assert isinstance(reset.operation, Reset)
+    assert reset.operation.name == "vendor_reset"
+    assert isinstance(measurement.operation, Measure)
+    assert measurement.operation.name == "vendor_readout"
+    assert measurement.clbits == tuple(body.clbits)
 
 
 @pytest.mark.parametrize(
@@ -8582,6 +9134,45 @@ def test_automatic_layout_places_sparse_native_gates(gate_name, layout_method):
     assert Operator(without_final_measurements(compiled)).data == pytest.approx(
         Operator(ideal).data, abs=1e-14
     )
+
+
+@pytest.mark.parametrize(
+    ("gate", "registration", "wires"),
+    [
+        (RXGate(0.37), "unitary", (3,)),
+        (CXGate(), "unitary", (3, 2)),
+        (CXGate(), "matrix_pulse", (3, 2)),
+    ],
+)
+def test_noise_aware_layout_retries_sparse_native_matrix_registrations(
+    gate, registration, wires
+):
+    target = Target(num_qubits=4)
+    target.add_instruction(
+        UnitaryGate(gate),
+        {wires: InstructionProperties(error=0.23)},
+        name=registration,
+    )
+    circuit = QuantumCircuit(gate.num_qubits, global_phase=0.42)
+    circuit.append(UnitaryGate(gate, label="pulse"), circuit.qubits)
+
+    compiled, metrics = pipeline.compile_one(
+        circuit,
+        SimpleNamespace(target=target),
+        StrategySpec(optimization_level=0, layout_method=pipeline.NOISE_AWARE_LAYOUT),
+    )
+
+    (entry,) = compiled.data
+    assert type(entry.operation) is UnitaryGate
+    assert entry.operation.name == registration
+    assert entry.operation.label == "pulse"
+    assert entry.qubits == tuple(compiled.qubits[wire] for wire in wires)
+    assert compiled.layout.final_index_layout() == list(wires)
+    assert metrics["estimated_error"] == pytest.approx(0.23)
+    assert metrics["layout_fallback"] == "sparse_alias"
+    ideal = QuantumCircuit(4, global_phase=circuit.global_phase)
+    ideal.append(gate, wires)
+    assert Operator(compiled).data == pytest.approx(Operator(ideal).data, abs=1e-14)
 
 
 @pytest.mark.parametrize("aliased", [False, True], ids=["canonical", "aliases"])

@@ -15,6 +15,15 @@ from sys import maxsize
 from typing import Any, Dict, Mapping, Sequence
 
 import numpy as np
+from qiskit.circuit.library import (
+    HamiltonianGate,
+    LinearFunction,
+    PauliGate,
+    PermutationGate,
+    RVGate,
+    StatePreparation,
+    UnitaryGate,
+)
 
 from qbalance._decimal_values import _decimal_ratio, _parse_finite_decimal
 from qbalance.errors import QBalanceError
@@ -44,6 +53,17 @@ from qbalance.utils import (
 _NON_TERMINAL_MEASUREMENT_ERROR = (
     "Global folding supports circuits with measurements only when all "
     "measurements are terminal."
+)
+
+# These native inverse methods can regenerate a definition from gate parameters.
+_REGENERATED_INVERSE_DEFINITIONS = (
+    HamiltonianGate,
+    LinearFunction,
+    PauliGate,
+    PermutationGate,
+    RVGate,
+    StatePreparation,
+    UnitaryGate,
 )
 
 
@@ -459,8 +479,25 @@ def zne_sampling_overhead(factors: Sequence[float], degree: int = 1) -> float:
         raise ValueError("ZNE sampling overhead exceeds the numerical range") from exc
 
 
+def _inverse_fold_operation(operation: Any) -> Any:
+    """Invert a gate and keep its stored implementation when Qiskit regenerates it."""
+    from qiskit.circuit import Gate
+
+    kind = type(operation)
+    if kind is LinearFunction and LinearFunction.inverse is Gate.inverse:
+        # Older Qiskit uses Gate.inverse, which rejects the array parameters.
+        from qiskit.synthesis.linear import calc_inverse_matrix
+
+        inverse = LinearFunction(calc_inverse_matrix(operation.linear))
+    else:
+        inverse = operation.inverse()
+    if kind in _REGENERATED_INVERSE_DEFINITIONS and operation._definition is not None:
+        inverse.definition = _inverse_fold_segment(operation._definition)
+    return inverse
+
+
 def _inverse_target_alias(operation: Any, qubits: tuple[int, ...], target: Any) -> Any:
-    """Invert a target alias under the same registration when it supports the inverse."""
+    """Invert a target alias while keeping a compatible physical registration."""
     name = operation.name
     if name not in target.operation_names:
         return None
@@ -468,16 +505,21 @@ def _inverse_target_alias(operation: Any, qubits: tuple[int, ...], target: Any) 
     from qiskit.circuit import Gate
 
     from qbalance.transpile._target_operations import (
+        _is_fixed_array_gate,
         make_target_alias_gate,
         target_alias_name_is_safe,
         target_alias_source,
     )
     from qbalance.transpile.noise_aware_layout import _gate_registration_supported
 
-    source = target_alias_source(operation, name, target.operation_from_name(name))
+    registered = target.operation_from_name(name)
+    fixed_array = _is_fixed_array_gate(registered)
+    source = (
+        operation if fixed_array else target_alias_source(operation, name, registered)
+    )
     if source is None or not _gate_registration_supported(target, name, source, qubits):
         return None
-    inverse = source.inverse()
+    inverse = _inverse_fold_operation(source)
     if not isinstance(inverse, Gate):
         return inverse
     label = operation.label if operation.label is not None else source.label
@@ -486,6 +528,19 @@ def _inverse_target_alias(operation: Any, qubits: tuple[int, ...], target: Any) 
         inverse.label = label
     # Prefer the same physical pulse when it can implement U†. A canonical
     # gate with the same matrix can have different timing or bound noise.
+    if fixed_array:
+        if _gate_registration_supported(target, name, inverse, qubits):
+            return operation
+        if _gate_registration_supported(target, inverse.name, inverse, qubits):
+            return inverse
+        for candidate in sorted(target.operation_names - {name, inverse.name}):
+            if _is_fixed_array_gate(target.operation_from_name(candidate)) and (
+                _gate_registration_supported(target, candidate, inverse, qubits)
+            ):
+                renamed = inverse.copy(candidate)
+                if renamed.name == candidate:
+                    return renamed
+        return inverse
     if target_alias_name_is_safe(name, inverse) and _gate_registration_supported(
         target, name, inverse, qubits
     ):
@@ -501,16 +556,18 @@ def _inverse_fold_segment(
     if not callable(copy_empty_like):
         return circuit.inverse()
 
-    from qiskit.circuit import ForLoopOp, Gate, IfElseOp, SwitchCaseOp
+    from qiskit.circuit import BoxOp, ForLoopOp, Gate, IfElseOp, SwitchCaseOp
 
     data = [instruction_parts(entry) for entry in circuit.data]
-    control_flow = (ForLoopOp, IfElseOp, SwitchCaseOp)
+    control_flow = (BoxOp, ForLoopOp, IfElseOp, SwitchCaseOp)
     named_inverses: dict[int, Any] = {}
     if target is not None:
+        from qbalance.transpile._target_operations import _is_fixed_array_gate
+
         if physical is None:
             physical = tuple(range(circuit.num_qubits))
         for index, (operation, qubits, _) in enumerate(data):
-            if type(operation) is not Gate:
+            if type(operation) is not Gate and not _is_fixed_array_gate(operation):
                 continue
             physical_qubits = tuple(physical[bit_index(circuit, bit)] for bit in qubits)
             inverse_operation = _inverse_target_alias(
@@ -527,6 +584,7 @@ def _inverse_fold_segment(
         or named_inverses
         or any(
             isinstance(operation, control_flow)
+            or type(operation) in _REGENERATED_INVERSE_DEFINITIONS
             or (isinstance(operation, Gate) and operation.label is not None)
             or _is_identity_store(operation)
             for operation, _, _ in data
@@ -557,6 +615,11 @@ def _inverse_fold_segment(
                     label=operation.label,
                 )
                 inverse_operation.name = operation.name
+            elif isinstance(operation, BoxOp):
+                reversed_body = _inverse_fold_segment(
+                    operation.body, target, body_physical
+                )
+                inverse_operation = _replace_fold_blocks(operation, (reversed_body,))
             else:
                 reachable, known = _statically_reachable_blocks(operation)
                 if not known or len(reachable) != 1:
@@ -576,7 +639,7 @@ def _inverse_fold_segment(
         elif index in named_inverses:
             inverse_operation = named_inverses[index]
         else:
-            inverse_operation = operation.inverse()
+            inverse_operation = _inverse_fold_operation(operation)
             if (
                 isinstance(operation, Gate)
                 and operation.label is not None
@@ -611,8 +674,8 @@ def fold_global(circuit: Any, scale: float) -> Any:
         circuit: QuantumCircuit to fold. Every measurement must be terminal.
             Resets and native initializations must precede gates on their
             qubits. Delays before a leading preparation run once. Reversible
-            static loops and statically selected branches are inverted within
-            their original control-flow structure.
+            boxes, static loops, and statically selected branches are inverted
+            within their original control-flow structure.
         scale: Requested noise scale factor, ``>= 1.0``; it is rounded up to the
             odd factor reported by :func:`realized_fold_factor`.
 

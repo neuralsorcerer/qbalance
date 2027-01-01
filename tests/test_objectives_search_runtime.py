@@ -852,6 +852,35 @@ def test_bandit_ranks_adjacent_large_integer_twirls():
     assert proposal is smaller
 
 
+@pytest.mark.parametrize(
+    ("count", "larger_score"),
+    [(2**53 - 2, 0.0), (2**53, 0.0), (10**330, -1.0)],
+    ids=["rank-tolerance", "rounded", "overflow"],
+)
+@pytest.mark.parametrize("draw_slope", [-1, 0, 1])
+def test_bandit_learns_from_adjacent_large_integer_twirl_counts(
+    count, larger_score, draw_slope
+):
+    smaller = StrategySpec(pauli_twirling=True, num_twirls=count)
+    larger = StrategySpec(pauli_twirling=True, num_twirls=count + 1)
+    searcher = BanditSearcher(sigma2=1e-48)
+    searcher.observe(smaller, 1.0 if draw_slope == 0 else 0.0)
+    searcher.observe(larger, larger_score if draw_slope == 0 else 0.0)
+
+    class FixedDraw:
+        def standard_normal(self, size):
+            draw = np.zeros(size)
+            draw[6] = draw_slope
+            return draw
+
+    # The common features cancel. The negative score difference fits a
+    # negative slope, and with zero scores the sampled slope decides.
+    expected = smaller if draw_slope > 0 else larger
+    with np.errstate(all="raise"):
+        for candidates in ((smaller, larger), (larger, smaller)):
+            assert searcher.propose(candidates, rng=FixedDraw()) is expected
+
+
 def test_bandit_preserves_a_weakly_observed_twirl_direction():
     from fractions import Fraction
 

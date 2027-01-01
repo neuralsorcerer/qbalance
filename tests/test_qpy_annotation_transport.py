@@ -263,6 +263,82 @@ def test_qpy_preserves_exact_integer_annotation_power(parameterized, enum_power)
         Operator(plain)
 
 
+@pytest.mark.parametrize(
+    ("dtype", "magnitude"),
+    [
+        (np.int32, -3),
+        (np.int64, (1 << 53) + 1),
+        (np.uint64, (1 << 64) - 1),
+        (np.longlong, -((1 << 53) + 1)),
+        (np.ulonglong, (1 << 64) - 1),
+    ],
+)
+def test_qpy_preserves_numpy_integer_annotation_powers(dtype, magnitude):
+    angle = Parameter("angle")
+    source = QuantumCircuit(1, name="numpy_integer_power")
+    source.append(
+        AnnotatedOperation(
+            RXGate(angle), [PowerModifier(3), PowerModifier(dtype(magnitude))]
+        ),
+        [0],
+    )
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    (plain,) = qpy.load(BytesIO(stream.getvalue()))
+    (restored,) = load_qpy(qpy, BytesIO(stream.getvalue()))
+
+    if abs(magnitude) >= 1 << 53:
+        assert plain.data[0].operation.name == "qbalance_exact_annotated_power"
+    else:
+        plain_power = plain.data[0].operation.modifiers[1].power
+        assert type(plain_power) is float and plain_power == magnitude
+    first, selected = restored.data[0].operation.modifiers
+    assert type(first.power) is int and first.power == 3
+    assert type(selected.power) is dtype
+    assert int(selected.power) == magnitude
+    assert tuple(restored.parameters) == (angle,)
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+
+
+@pytest.mark.parametrize(
+    "power",
+    [
+        pytest.param(np.float32(0.125), id="float32"),
+        pytest.param(np.float64(-0.0), id="signed-zero"),
+        pytest.param(np.longdouble(0.125), id="exact-longdouble"),
+        pytest.param(
+            np.nextafter(np.longdouble(3.0), np.longdouble(4.0)),
+            id="next-longdouble",
+        ),
+    ],
+)
+def test_qpy_preserves_numpy_floating_annotation_powers(power):
+    angle = Parameter("angle")
+    source = QuantumCircuit(1, name="numpy_floating_power")
+    source.append(
+        AnnotatedOperation(RXGate(angle), [PowerModifier(3), PowerModifier(power)]),
+        [0],
+    )
+    stream = BytesIO()
+    dump_qpy(qpy, source, stream)
+    (plain,) = qpy.load(BytesIO(stream.getvalue()))
+    (restored,) = load_qpy(qpy, BytesIO(stream.getvalue()))
+
+    if power != float(power):
+        assert plain.data[0].operation.name == "qbalance_exact_annotated_power"
+    else:
+        plain_power = plain.data[0].operation.modifiers[1].power
+        assert type(plain_power) is float
+        assert plain_power.hex() == float(power).hex()
+    first, selected = restored.data[0].operation.modifiers
+    assert type(first.power) is int and first.power == 3
+    assert type(selected.power) is type(power)
+    assert selected.power == power
+    assert np.signbit(selected.power) == np.signbit(power)
+    assert tuple(restored.parameters) == (angle,)
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+
+
 @pytest.mark.parametrize("power", [3, -7, (1 << 52) + 1])
 def test_qpy_preserves_native_integer_power_type_and_matrix(power):
     angle = Parameter("angle")

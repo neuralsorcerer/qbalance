@@ -713,11 +713,34 @@ def _stock_disconnected_layout(error: Exception) -> bool:
     )
 
 
+def _stock_missing_synthesis_calibration(error: Exception) -> bool:
+    """Recognize Qiskit's synthesis failure on a sparse physical placement."""
+    from qiskit.exceptions import QiskitError
+
+    if type(error) is not QiskitError or error.args != (
+        "Target has no gates available on qubits to synthesize over.",
+    ):
+        return False
+    traceback = error.__traceback__
+    if traceback is None:
+        return False
+    while traceback.tb_next is not None:
+        traceback = traceback.tb_next
+    frame = traceback.tb_frame
+    return bool(
+        frame.f_globals.get("__name__")
+        == "qiskit.transpiler.passes.synthesis.unitary_synthesis"
+        and frame.f_code.co_name == "run"
+    )
+
+
 def _rejected_initial_layout(
     error: Exception, *, include_invalid_layout: bool = True
 ) -> bool:
     """Identify target translation or routing errors a different layout may avoid."""
     if include_invalid_layout and _stock_disconnected_layout(error):
+        return True
+    if _stock_missing_synthesis_calibration(error):
         return True
     message = str(error).lower()
     if not any(
@@ -728,6 +751,19 @@ def _rejected_initial_layout(
     from qiskit.transpiler.exceptions import TranspilerError
 
     return isinstance(error, TranspilerError)
+
+
+def _has_sparse_matrix_registrations(backend: Any) -> bool:
+    from qiskit.transpiler import Target
+
+    from qbalance.transpile._target_operations import _is_fixed_array_gate
+
+    target = getattr(backend, "target", None)
+    return isinstance(target, Target) and any(
+        None not in target[name]
+        and _is_fixed_array_gate(target.operation_from_name(name))
+        for name in target.operation_names
+    )
 
 
 def _retry_layouts(
@@ -755,7 +791,11 @@ def _retry_layouts(
         if layout is not None and layout not in attempted:
             attempted.append(layout)
             yield spec, layout, "sparse_alias" if initial_layout is not None else None
-    if initial_layout is not None and not allow_canonical_rx:
+    if (
+        initial_layout is not None
+        and not allow_canonical_rx
+        and not _has_sparse_matrix_registrations(backend)
+    ):
         # Let SABRE try a different placement using its usual routing policy.
         yield spec.model_copy(update={"layout_method": "sabre"}), None, "sabre"
 
@@ -955,12 +995,13 @@ def _retry_ordered_layouts(
                 attempted.append(layout)
                 yield spec, layout, fallback
         if (
+            initial_layout is not None and _has_sparse_matrix_registrations(backend)
+        ) or (
             initial_layout is None
             and spec.optimization_level == 0
             and (no_routing or _stock_disconnected_layout(error))
         ):
-            # The default level-zero layout is trivial. A gate that needs
-            # synthesis may have no exact registration to guide a sparse retry.
+            # Give verified sparse placements a chance before heuristic routing.
             yield spec.model_copy(update={"layout_method": "sabre"}), None, "sabre"
 
     try:
@@ -1121,6 +1162,9 @@ def compile_ensemble(
     except Exception as e:  # pragma: no cover
         raise OptionalDependencyError("qiskit required") from e
 
+    from qbalance._named_instructions import preserve_native_instruction_names
+
+    circuit = preserve_native_instruction_names(circuit)
     t0 = time.perf_counter()
     backend = _aer_compile_backend(backend)
     profile_report = ProfileReport()

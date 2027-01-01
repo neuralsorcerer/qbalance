@@ -111,6 +111,7 @@ def _recorded_scheduler_run(
             if type(prerequisite) is TimeUnitConversion:
                 _prepare_time_unit_conversion(prerequisite, dt)
         schedule_typed_operations(task)
+        run = task.run
     if (
         uses_standard_timing
         and calibration is not None
@@ -572,6 +573,29 @@ def schedule_typed_operations(scheduler: Any) -> None:
         return original_duration(node, dag)
 
     scheduler._get_node_duration = get_duration
+    from qbalance._named_instructions import native_base_of_named_instruction
+
+    run = scheduler.run
+    stock_run = getattr(run, "__func__", None)
+    if stock_run not in (ASAPScheduleAnalysis.run, ALAPScheduleAnalysis.run):
+        return
+    if "Measure" in getattr(getattr(stock_run, "__code__", None), "co_names", ()):
+        # Stock Python schedulers already recognize Measure subclasses.
+        return
+
+    @wraps(run)
+    def schedule(dag: DAGCircuit) -> Any:
+        if any(
+            native_base_of_named_instruction(node.op) is Measure
+            for node in dag.op_nodes()
+        ):
+            _schedule_named_readout(
+                scheduler, dag, reverse=stock_run is ALAPScheduleAnalysis.run
+            )
+            return None
+        return run(dag)
+
+    scheduler.run = schedule
 
 
 def _operation_duration(
@@ -606,6 +630,33 @@ def _earliest_start(
         max((available.get(bit, 0) for bit in qubits), default=0),
         max((available.get(bit, 0) - latency for bit in clbits), default=0),
     )
+
+
+def _schedule_named_readout(scheduler: Any, dag: DAGCircuit, *, reverse: bool) -> None:
+    """Schedule unpacked measurements with the same classical dependencies as native readout."""
+    if scheduler.property_set["time_unit"] == "stretch":
+        raise TranspilerError(
+            "Scheduling cannot run on circuits with stretch durations."
+        )
+    latency = scheduler.property_set.get("clbit_write_latency", 0)
+    nodes = list(dag.topological_op_nodes())
+    available: dict[Any, int | float] = {}
+    starts: dict[Any, int | float] = {}
+    for node in reversed(nodes) if reverse else nodes:
+        start = _earliest_start(
+            node.op, node.qargs, node.cargs, available, 0 if reverse else latency
+        )
+        end = start + scheduler._get_node_duration(node, dag)
+        for qubit in node.qargs:
+            available[qubit] = end
+        if isinstance(node.op, Measure):
+            for clbit in node.cargs:
+                available[clbit] = end - (latency if reverse else 0)
+        starts[node] = end if reverse else start
+    if reverse:
+        duration = max(available.values(), default=0)
+        starts = {node: duration - end for node, end in starts.items()}
+    scheduler.property_set["node_start_time"] = starts
 
 
 def schedule_requires_repair(

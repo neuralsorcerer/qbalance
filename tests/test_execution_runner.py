@@ -779,8 +779,10 @@ def test_run_counts_detects_provider_readout_in_authored_definitions(reachable):
     from qiskit.providers.basic_provider import BasicSimulator
 
     from qbalance.execution.ensemble import run_ensemble
+    from qbalance.metrics import extract_circuit_metrics
 
     body = QuantumCircuit(1, 1)
+    body.measure(0, 0)
     body.measure(0, 0)
     readout = Instruction("provider_readout", 1, 1, [])
     readout.definition = body
@@ -802,6 +804,7 @@ def test_run_counts_detects_provider_readout_in_authored_definitions(reachable):
             return super().run(circuit.decompose(reps=2), **options)
 
     backend = MacroProvider()
+    assert extract_circuit_metrics(program)["measures"] == (2 if reachable else 0)
     if reachable:
         assert runner.run_counts(backend, program, shots=4) == {"10": 4}
         ensemble = run_ensemble(backend, [program], {}, shots=4, seed=0)
@@ -988,18 +991,19 @@ def test_run_counts_keeps_qiskit_dit_validation():
         runner.run_counts(backend, circuit, shots=3)
 
 
-@pytest.mark.parametrize("renamed", ["measure", "store"])
+@pytest.mark.parametrize("renamed", ["measure", "reset", "store"])
 @pytest.mark.parametrize("in_branch", [False, True], ids=["direct", "branch"])
 def test_affected_aer_executes_renamed_native_readouts(renamed, in_branch):
     aer = pytest.importorskip("qiskit_aer")
     from qiskit import QuantumCircuit
-    from qiskit.circuit import IfElseOp, Measure, Store
+    from qiskit.circuit import IfElseOp, Measure, Reset, Store
     from qiskit.circuit.classical import expr
 
     circuit = QuantumCircuit(2, 3)
     measurement = Measure().to_mutable()
+    reset = Reset().to_mutable()
     store = Store(expr.lift(circuit.clbits[1]), expr.lift(True))
-    operation = measurement if renamed == "measure" else store
+    operation = {"measure": measurement, "reset": reset, "store": store}[renamed]
     operation.name = f"provider_{renamed}"
 
     def readout(block):
@@ -1007,6 +1011,9 @@ def test_affected_aer_executes_renamed_native_readouts(renamed, in_branch):
         if renamed == "measure":
             block.append(measurement, [0], [0], copy=False)
             block.measure(0, 1)
+        elif renamed == "reset":
+            block.append(reset, [0], copy=False)
+            block.measure(0, 0)
         else:
             block.measure(0, 0)
             block.append(store, copy=False)
@@ -1030,9 +1037,99 @@ def test_affected_aer_executes_renamed_native_readouts(renamed, in_branch):
         aer.AerSimulator(max_parallel_threads=1), circuit, shots=8, seed_simulator=13
     )
 
-    assert counts == {("111" if in_branch else "011"): 8}
+    expected = ("1" if in_branch else "0") + ("00" if renamed == "reset" else "11")
+    assert counts == {expected: 8}
     assert circuit == original
     assert [entry.operation.name for entry in authored.data] == authored_names
+
+
+@pytest.mark.parametrize("in_branch", [False, True], ids=["direct", "branch"])
+@pytest.mark.parametrize("addressing", ["name", "alias-label", "native-label"])
+def test_aer_preserves_quantum_error_on_a_labeled_or_renamed_reset(
+    in_branch, addressing
+):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Reset
+    from qiskit_aer.noise import NoiseModel, QuantumError, pauli_error
+
+    from qbalance._named_instructions import rename_native_instruction
+
+    name = "reset" if addressing == "native-label" else "provider_reset"
+    label = None if addressing == "name" else "reset_calibration"
+    operation = rename_native_instruction(Reset(label=label), name)
+    noise = NoiseModel()
+    noise.add_all_qubit_quantum_error(QuantumError(Reset()), "reset")
+    flip = pauli_error([("X", 1.0)])
+    if label is None:
+        noise.add_all_qubit_quantum_error(flip, name)
+    else:
+        noise.add_quantum_error(flip, label, [2])
+
+    circuit = QuantumCircuit(3, 3)
+    circuit.x(2)
+    if in_branch:
+        circuit.x(0)
+        circuit.measure(0, 2)
+        with circuit.if_test((circuit.clbits[2], True)):
+            circuit.append(operation, [2])
+            circuit.append(operation, [1])
+    else:
+        circuit.append(operation, [2])
+        circuit.append(operation, [1])
+    circuit.measure([2, 1], [0, 1])
+    original = circuit.copy()
+    backend = aer.AerSimulator(noise_model=noise, max_parallel_threads=1)
+
+    counts = runner.run_counts(backend, circuit, shots=8, seed_simulator=13)
+
+    expected = ("1" if in_branch else "0") + ("11" if label is None else "01")
+    assert counts == {expected: 8}
+    assert circuit == original
+
+
+@pytest.mark.parametrize("name", ["measure", "provider_measure"])
+def test_aer_applies_labeled_measurement_quantum_error_before_readout(name):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit_aer.noise import NoiseModel, pauli_error
+
+    from qbalance._named_instructions import rename_native_instruction
+
+    noise = NoiseModel()
+    noise.add_quantum_error(pauli_error([("X", 1.0)]), "readout_calibration", [2])
+    measurement = rename_native_instruction(Measure(label="readout_calibration"), name)
+    circuit = QuantumCircuit(3, 3)
+    circuit.x(0)
+    circuit.measure(0, 2)
+    with circuit.if_test((circuit.clbits[2], True)):
+        circuit.append(measurement, [2], [0])
+    circuit.measure(2, 1)
+    original = circuit.copy()
+    backend = aer.AerSimulator(noise_model=noise, max_parallel_threads=1)
+
+    assert runner.run_counts(backend, circuit, shots=8, seed_simulator=4) == {"111": 8}
+    assert circuit == original
+
+
+def test_aer_reports_conflicting_quantum_errors_on_one_measurement():
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Measure
+    from qiskit_aer.noise import NoiseModel, pauli_error
+
+    from qbalance._named_instructions import rename_native_instruction
+
+    noise = NoiseModel()
+    noise.add_all_qubit_quantum_error(pauli_error([("X", 1.0)]), "measure")
+    noise.add_quantum_error(pauli_error([("Z", 1.0)]), "provider_measure", [0])
+    circuit = QuantumCircuit(1, 1)
+    circuit.append(rename_native_instruction(Measure(), "provider_measure"), [0], [0])
+    backend = aer.AerSimulator(noise_model=noise, max_parallel_threads=1)
+
+    with pytest.raises(ValueError, match="provider_measure.*qubit 0"):
+        runner.run_counts(backend, circuit, shots=8)
 
 
 @pytest.mark.parametrize(

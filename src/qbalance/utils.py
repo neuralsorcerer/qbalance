@@ -1788,21 +1788,27 @@ def _needs_executed_metrics(circuit: Any, *, track_store_bits: bool = False) -> 
 
 
 def executed_operation_count(
-    circuit: Any, counts: Callable[[Any, tuple[Any, ...]], bool]
+    circuit: Any,
+    counts: Callable[[Any, tuple[Any, ...]], bool],
+    *,
+    active_definitions: frozenset[int] | None = None,
 ) -> int:
     """Count the operations one shot of ``circuit`` executes that ``counts``.
 
     ``counts(operation, qubits)`` decides for an ordinary instruction; a
     control-flow instruction is not counted itself but contributes the count
-    of its blocks (see :func:`control_flow_cost`).
+    of its blocks (see :func:`control_flow_cost`). An empty ``active_definitions``
+    enables walking authored readout definitions and tracks their ancestry.
     """
     total = 0
-    for operation, qargs, _ in executable_instruction_parts(
+    for operation, qargs, cargs in executable_instruction_parts(
         getattr(circuit, "data", None) or (), resolve_literals=True
     ):
         nested = control_flow_cost(
             operation,
-            lambda block: executed_operation_count(block, counts),
+            lambda block: executed_operation_count(
+                block, counts, active_definitions=active_definitions
+            ),
             repeat=_repeated_count,
             worst=_largest_count,
         )
@@ -1810,6 +1816,16 @@ def executed_operation_count(
             total += nested
         elif counts(operation, qargs):
             total += 1
+        elif active_definitions is not None:
+            definition = _authored_readout_definition(
+                operation, cargs, active_definitions
+            )
+            if definition is not None:
+                total += executed_operation_count(
+                    definition,
+                    counts,
+                    active_definitions=active_definitions | {id(definition)},
+                )
     return total
 
 

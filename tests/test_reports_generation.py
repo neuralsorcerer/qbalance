@@ -274,6 +274,31 @@ def test_aggregate_combines_decimal_text_and_binary_float_values():
     assert report_common.aggregate(rows)["estimated_error"] == 0.175
 
 
+@pytest.mark.parametrize("encoding", [bytes, bytearray])
+def test_aggregate_preserves_exact_byte_encoded_metrics(encoding):
+    boxed = np.empty((), dtype=object)
+    boxed[()] = encoding(b"-9007199254740992")
+    rows = [
+        {
+            "metrics": {
+                "depth": encoding(b"9007199254740993"),
+                "estimated_error": encoding(b"0.1"),
+            }
+        },
+        {"metrics": {"depth": boxed, "estimated_error": 0.25}},
+        {
+            "metrics": {
+                "depth": encoding(b"\xff"),
+                "estimated_error": encoding(b"not numeric"),
+            }
+        },
+    ]
+
+    means = report_common.aggregate(rows)
+    assert means["depth"] == 0.5
+    assert means["estimated_error"] == 0.175
+
+
 def test_aggregate_preserves_large_integer_counts_until_float_conversion():
     rows = [{"metrics": {"depth": 10**324}}, {"metrics": {"depth": 1}}]
 
@@ -934,6 +959,26 @@ def test_reports_keep_tie_order_and_sort_missing_means_last(tmp_path, render_rep
     )
 
 
+def test_reports_ignore_boolean_metrics_when_ranking_strategies(
+    tmp_path, render_report
+):
+    rows = [
+        {
+            "backend": "backend",
+            "strategy": {"optimization_level": level},
+            "metrics": {"depth": depth},
+        }
+        for level, depth in ((0, False), (1, 4), (1, True))
+    ]
+    matrix = tmp_path / "matrix.json"
+    matrix.write_text(json.dumps({"results": rows}), encoding="utf-8")
+
+    report = render_report(matrix, tmp_path / "report").read_text(encoding="utf-8")
+
+    assert report.index("opt1") < report.index("opt0")
+    assert "`opt1` | 4 |" in report or "<code>opt1</code></td>\n<td>4</td>" in report
+
+
 def test_reports_render_finite_counts_outside_float_range(tmp_path, render_report):
     rows = [
         {
@@ -958,9 +1003,18 @@ def test_reports_render_finite_counts_outside_float_range(tmp_path, render_repor
 
 
 @pytest.mark.parametrize(
-    "bad_metric", [np.complex128(2j), np.timedelta64(7, "ns"), np.array([2.0])]
+    "bad_metric",
+    [
+        np.complex128(2j),
+        np.timedelta64(7, "ns"),
+        np.array([2.0]),
+        True,
+        np.bool_(False),
+        np.array(False),
+        np.array(True, dtype=object),
+    ],
 )
-def test_report_numeric_helpers_ignore_non_real_scalars(bad_metric):
+def test_report_numeric_helpers_ignore_nonnumeric_values(bad_metric):
     rows = [{"metrics": {"depth": bad_metric}}, {"metrics": {"depth": np.array(4)}}]
 
     assert report_common.sort_value(bad_metric) == float("inf")

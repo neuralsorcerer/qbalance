@@ -288,6 +288,17 @@ def encode_scalar_argument(
     return value, None
 
 
+def integer_scalar_record(value: Any) -> list[Any] | None:
+    """Encode an integer type and value independently of a numeric carrier."""
+    _, scalar = encode_scalar_argument(
+        value, rust_writer=True, wide_integers=True, numeric_gate=True
+    )
+    if scalar and scalar[0] == "numpy_integer_alias":
+        # Some native QPY fields cannot carry a typed array.
+        scalar.append(hex(int(value)))
+    return scalar
+
+
 def _same_float(left: float, right: float) -> bool:
     return left == right or (isnan(left) and isnan(right))
 
@@ -368,6 +379,15 @@ def decode_scalar_argument(
                 if value.hex() != _gate_integer_carrier(result).hex():
                     raise ValueError(_INVALID)
                 return result
+            case ["numpy_integer_alias", str() as name, str() as digits]:
+                constructor = _NUMPY_LONG_LONG_TYPES.get(name)
+                if constructor is None or type(value) not in (int, float):
+                    raise ValueError(_INVALID)
+                integer = int(digits, 16)
+                limits = np.iinfo(constructor)
+                if hex(integer) != digits or not limits.min <= integer <= limits.max:
+                    raise ValueError(_INVALID)
+                result = constructor(integer)
             case ["numpy", str() as dtype_name, str() as encoded]:
                 dtype = np.dtype(dtype_name)
                 if (

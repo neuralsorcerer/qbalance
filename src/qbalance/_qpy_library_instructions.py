@@ -35,14 +35,14 @@ _PAULI_ROTATIONS = {
     "PiecewiseLinearPauliRotationsGate": ("breakpoints", "slopes", "offsets"),
     "PiecewisePolynomialPauliRotationsGate": ("breakpoints", "coeffs"),
 }
+_NATIVE_DEFINITION_PARAMETERS = {"HamiltonianGate": 2, "PauliGate": 1, "UnitaryGate": 1}
+_UNIFORM_PAULI_ROTATIONS = ("UCRXGate", "UCRYGate", "UCRZGate")
 _NATIVE_LABEL_GATES = (
     "DiagonalGate",
     "Initialize",
     "QFTGate",
     "StatePreparation",
-    "UCRXGate",
-    "UCRYGate",
-    "UCRZGate",
+    *_UNIFORM_PAULI_ROTATIONS,
 )
 _NATIVE_LIBRARY_NAMES = {
     "DiagonalGate": "diagonal",
@@ -105,9 +105,12 @@ def library_instruction_types() -> dict[str, type[Any]]:
             *_FLAG_GATES,
             *_ORACLES,
             *_PAULI_ROTATIONS,
+            *_NATIVE_DEFINITION_PARAMETERS,
+            *_UNIFORM_PAULI_ROTATIONS,
             "BitwiseXorGate",
             "DiagonalGate",
             "ExactReciprocalGate",
+            "Initialize",
             "InnerProductGate",
             "IntegerComparatorGate",
             "Isometry",
@@ -138,29 +141,56 @@ def library_instruction_types() -> dict[str, type[Any]]:
 def needs_library_transport(operation: Any) -> bool:
     kind = type(operation)
     classes = library_instruction_types()
-    if kind is classes["StatePreparation"]:
+    if kind in (classes.get("Initialize"), classes["StatePreparation"]):
         # Native QPY can write forward state preparation, but the reader
-        # reconstructs an inverse as the forward operation.
-        return bool(operation._inverse)
+        # reconstructs an inverse as forward and limits integer masks to u32.
+        state = operation._stateprep if kind is classes.get("Initialize") else operation
+        return bool(
+            state._inverse
+            or operation._definition is not None
+            or (
+                state._from_int
+                and (
+                    not 0 <= state._params_arg < 1 << 32
+                    or len(state.params) != 1
+                    or type(state.params[0]) is not complex
+                    or state.params[0] != state._params_arg
+                )
+            )
+        )
     if kind is classes.get("RVGate"):
-        return bool(operation._decomposer.basis != "U")
+        return bool(
+            operation._decomposer.basis != "U" or operation._definition is not None
+        )
     if kind is classes.get("PauliEvolutionGate"):
         return needs_pauli_evolution_transport(operation)
     if kind is classes.get("LinearFunction"):
         return (
             operation.original_circuit is not None or operation._definition is not None
         )
-    if kind in (classes.get("DiagonalGate"), classes.get("PermutationGate")):
-        return operation._definition is not None
-    if kind is classes.get("QFTGate"):
-        return False  # Only legacy QPY records for embedded bases need a carrier.
+    name = kind.__name__
+    if name in (
+        "DiagonalGate",
+        "PermutationGate",
+        "QFTGate",
+        *_NATIVE_DEFINITION_PARAMETERS,
+        *_UNIFORM_PAULI_ROTATIONS,
+    ):
+        return kind is classes.get(name) and operation._definition is not None
     return kind in classes.values()
 
 
 def has_literal_library_arguments(operation: Any) -> bool:
     kind = type(operation)
     name = kind.__name__
-    return kind is library_instruction_types().get(name) and (
+    if kind is not library_instruction_types().get(name):
+        return False
+    if name in ("Initialize", "StatePreparation"):
+        state = operation._stateprep if name == "Initialize" else operation
+        return bool(state._from_int and needs_library_transport(operation))
+    if name in _NATIVE_DEFINITION_PARAMETERS or name in _UNIFORM_PAULI_ROTATIONS:
+        return operation._definition is not None
+    return (
         name == "MSGate"
         or name in _PAULI_ROTATIONS
         or (name == "LinearFunction" and operation.original_circuit is not None)
@@ -291,7 +321,17 @@ def _native_instruction_names() -> dict[type[Any], str]:
 
 def encode_instruction_name(operation: Any) -> tuple[Any, dict[str, str] | None]:
     canonical = _native_instruction_names().get(type(operation))
-    if canonical is None or operation._name == canonical:
+    if canonical is None:
+        from qbalance._named_instructions import native_base_of_named_instruction
+
+        native_base = native_base_of_named_instruction(operation)
+        if native_base is None:
+            return operation, None
+        carrier = native_base(label=operation.label)
+        if carrier.name == operation._name:
+            return carrier, None
+        return carrier, {"class": native_base.__name__, "name": operation._name}
+    if operation._name == canonical:
         return operation, None
     # An open controlled gate computes its displayed name from the base
     # name and control state. Keep the base name so the suffix is added once.
@@ -302,13 +342,23 @@ def encode_instruction_name(operation: Any) -> tuple[Any, dict[str, str] | None]
 
 
 def restore_instruction_name(operation: Any, record: Any) -> Any:
+    from qiskit.circuit import Measure, Reset
+
+    from qbalance._named_instructions import (
+        native_base_of_named_instruction,
+        rename_native_instruction,
+    )
+
+    native_base = native_base_of_named_instruction(operation)
     if (
-        type(operation) not in _native_instruction_names()
+        (native_base or type(operation)) not in _native_instruction_names()
         or not isinstance(record, dict)
-        or record.get("class") != operation.base_class.__name__
+        or record.get("class") != (native_base or operation.base_class).__name__
         or not isinstance(record.get("name"), str)
     ):
         raise ValueError("QBalance QPY name does not match its native instruction")
+    if native_base is not None or operation.base_class in (Measure, Reset):
+        return rename_native_instruction(operation, record["name"])
     restored = operation.to_mutable()
     restored.name = record["name"]
     return restored
@@ -352,14 +402,21 @@ def encode_library_instruction(
             simplify=bool(simplify),
             controls=sorted(controls),
         )
-    elif kind == "UCPauliRotGate":
+    elif kind == "UCPauliRotGate" or kind in _UNIFORM_PAULI_ROTATIONS:
         record["axis"] = operation.rot_axes
-    elif kind == "StatePreparation":
-        record["inverse"] = bool(operation._inverse)
-        if operation._from_label:
+    elif kind in ("Initialize", "StatePreparation"):
+        state = operation._stateprep if kind == "Initialize" else operation
+        if kind == "StatePreparation":
+            record["inverse"] = bool(state._inverse)
+        if state._from_label:
             record["input"] = "label"
-        elif operation._from_int:
-            record["input"] = "mask"
+        elif state._from_int:
+            # Synthesis uses the live parameter, while inverse construction
+            # uses the original integer, which can exceed binary64 precision.
+            record.update(
+                input="mask",
+                mask=hex(state._params_arg),
+            )
         else:
             record["input"] = "amplitudes"
     elif kind == "UniformSuperpositionGate":
@@ -509,6 +566,19 @@ def encode_library_instruction(
     # Store the numeric arguments using QPY's native array and scalar formats.
     carrier = Instruction(_CARRIER_NAME, operation.num_qubits, 0, params)
     carrier.definition = operation._definition
+    if kind in ("Initialize", "StatePreparation") or (
+        kind == "RVGate" and not operation.is_parameterized()
+    ):
+        record["definition_supplied"] = carrier._definition is not None
+        if carrier._definition is None and not fingerprint:
+            definition = operation.copy().definition
+            if kind == "Initialize":
+                # A generated Initialize body contains another StatePreparation.
+                # Expand it so a stock reader cannot clamp a wide nested mask.
+                definition = definition.decompose(
+                    library_instruction_types()["StatePreparation"]
+                )
+            carrier.definition = definition
     if kind == "LinearFunction" and carrier._definition is None and not fingerprint:
         carrier.definition = operation.copy().definition
         carrier.definition.name = _CARRIER_NAME
@@ -541,6 +611,15 @@ def decode_library_instruction(
         raise ValueError(_INVALID)
 
     definition = carrier._definition
+    if (
+        kind in ("Initialize", "StatePreparation", "RVGate")
+        and "definition_supplied" in record
+    ):
+        supplied = record["definition_supplied"]
+        if type(supplied) is not bool or definition is None:
+            raise ValueError(_INVALID)
+        if not supplied:
+            definition = None
     if kind == "MCMTGate":
         controls, targets, state, supplied = (
             record.get("controls"),
@@ -603,6 +682,13 @@ def decode_library_instruction(
         ):
             raise ValueError(_INVALID)
         operation = constructor(carrier.params)
+    elif kind in _NATIVE_DEFINITION_PARAMETERS:
+        if (
+            definition is None
+            or len(carrier.params) != _NATIVE_DEFINITION_PARAMETERS[kind]
+        ):
+            raise ValueError(_INVALID)
+        operation = constructor(*carrier.params)
     elif kind == "PermutationGate":
         if (
             definition is None
@@ -664,13 +750,39 @@ def decode_library_instruction(
         if axis not in ("X", "Y", "Z"):
             raise ValueError(_INVALID)
         operation = constructor(carrier.params, axis)
-    elif kind == "StatePreparation":
-        inverse = record.get("inverse")
-        if type(inverse) is not bool:
+    elif kind in _UNIFORM_PAULI_ROTATIONS:
+        axis = record.get("axis")
+        if definition is None or axis not in ("X", "Y", "Z"):
             raise ValueError(_INVALID)
+        operation = constructor(carrier.params)
+        operation.rot_axes = axis
+    elif kind in ("Initialize", "StatePreparation"):
+        state_options: dict[str, bool] = {}
+        if kind == "StatePreparation":
+            inverse = record.get("inverse")
+            if type(inverse) is not bool:
+                raise ValueError(_INVALID)
+            state_options["inverse"] = inverse
         mode = record.get("input")
         if mode == "label" and all(isinstance(item, str) for item in carrier.params):
-            operation = constructor("".join(carrier.params), inverse=inverse)
+            operation = constructor("".join(carrier.params), **state_options)
+        elif mode == "mask" and "mask" in record:
+            digits = record["mask"]
+            if (
+                not isinstance(digits, str)
+                or "definition_supplied" not in record
+                or len(carrier.params) != 1
+                or not isinstance(carrier.params[0], Complex)
+            ):
+                raise ValueError(_INVALID)
+            try:
+                authored_mask = int(digits, 16)
+            except ValueError as error:
+                raise ValueError(_INVALID) from error
+            if hex(authored_mask) != digits:
+                raise ValueError(_INVALID)
+            operation = constructor(authored_mask, carrier.num_qubits, **state_options)
+            operation.params[0] = carrier.params[0]
         elif mode == "mask" and len(carrier.params) == 1:
             mask = carrier.params[0]
             if not isinstance(mask, Complex):
@@ -678,9 +790,9 @@ def decode_library_instruction(
             mask = complex(mask)
             if mask.imag or not mask.real.is_integer():
                 raise ValueError(_INVALID)
-            operation = constructor(int(mask.real), carrier.num_qubits, inverse=inverse)
+            operation = constructor(int(mask.real), carrier.num_qubits, **state_options)
         elif mode == "amplitudes":
-            operation = constructor(carrier.params, inverse=inverse)
+            operation = constructor(carrier.params, **state_options)
         else:
             raise ValueError(_INVALID)
     elif kind == "UniformSuperpositionGate":

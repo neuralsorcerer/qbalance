@@ -28,6 +28,7 @@ from typing import (
 
 import numpy as np
 
+from qbalance._named_instructions import native_instruction_name
 from qbalance.logging import get_logger
 from qbalance.utils import (
     _is_operation,
@@ -45,8 +46,10 @@ def _backend_target(backend: Any) -> Any:
     return getattr(backend, "target", None)
 
 
-def _physical_qubit_count(backend: Any, target: Any) -> int | None:
-    """Return the number of available physical qubits used for placement."""
+def _physical_qubit_count(
+    backend: Any, target: Any, *, strict: bool = False
+) -> int | None:
+    """Read the placement width, propagating configuration errors in strict mode."""
     from qiskit.providers import BackendV2
 
     # The inherited BackendV2 property reads target.num_qubits. Use the
@@ -62,9 +65,12 @@ def _physical_qubit_count(backend: Any, target: Any) -> int | None:
             width = getattr(target, "num_qubits", None)
     if width is None:
         try:
-            width = backend.configuration().num_qubits
+            configuration = getattr(backend, "configuration", None)
+            if callable(configuration):
+                width = getattr(configuration(), "num_qubits", None)
         except Exception:
-            return None
+            if strict:
+                raise
     return operator.index(width) if width is not None else None
 
 
@@ -97,25 +103,39 @@ def _target_qubit_property(target: Any, q: int, attr: str) -> Optional[float]:
         return None
 
 
-def _safe_get_qubit_readout_error(backend: Any, q: int) -> Optional[float]:
+def _safe_get_qubit_readout_error(
+    backend: Any, q: int, *, aliases: list[str] | None = None
+) -> Optional[float]:
     """Return qubit ``q``'s calibrated readout error, clipped to [0, 1], or ``None``.
 
-    The target's ``measure`` error is preferred, then a legacy
-    ``readout_error`` property.  ``None`` means no usable value, never an
-    exception.
+    Use the canonical calibration or, when requested, the selected alias's
+    calibration before consulting legacy readout properties.
     """
-    # BackendV2: readout error lives on the target's measure instruction.
     target = _backend_target(backend)
     error = _target_instruction_error(target, "measure", (q,))
-    if error is not None:
+    if error is not None or aliases:
         from qiskit.circuit import Measure
         from qiskit.transpiler import Target
 
-        if not isinstance(target, Target) or _gate_registration_supported(
-            target, "measure", Measure(), (q,)
+        measurement = Measure()
+        if error is not None and (
+            not isinstance(target, Target)
+            or _gate_registration_supported(target, "measure", measurement, (q,))
         ):
             return error
+        if (
+            aliases
+            and (registration := _target_gate_alias(target, measurement, (q,), aliases))
+            is not None
+        ):
+            error = _target_instruction_error(target, registration, (q,))
+            if error is not None:
+                return error
+    return _legacy_qubit_readout_error(backend, q)
 
+
+def _legacy_qubit_readout_error(backend: Any, q: int) -> Optional[float]:
+    """Read a qubit's readout error without consulting Target registrations."""
     try:
         props = backend.properties()
         if props is None:
@@ -185,7 +205,7 @@ def _registered_gate_names(target: Any) -> dict[str, list[str]]:
             operation = operation_from_name(target_name)
         except Exception:
             continue
-        name = getattr(operation, "name", None)
+        name = native_instruction_name(operation) or getattr(operation, "name", None)
         if isinstance(name, str):
             generality = sum(
                 bool(getattr(parameter, "parameters", ()))
@@ -210,7 +230,10 @@ def _gate_registration_supported(
     # An empty parameter list can be interpreted as skipping parameter checks.
     get_operation = getattr(target, "operation_from_name", None)
     if callable(get_operation):
-        from qbalance.transpile._target_operations import target_registration_matches
+        from qbalance.transpile._target_operations import (
+            _is_fixed_array_gate,
+            target_registration_matches,
+        )
 
         registered = get_operation(name)
         if not target_registration_matches(instruction, name, registered):
@@ -220,18 +243,13 @@ def _gate_registration_supported(
             if len(parameters) != len(instruction.params):
                 return False
             if parameters and isinstance(parameters[0], np.ndarray):
-                from qiskit.circuit.library import (
-                    HamiltonianGate,
-                    Isometry,
-                    UnitaryGate,
-                )
+                from qiskit.circuit.library import HamiltonianGate
 
                 # Qiskit's scalar parameter lookup rejects ndarray parameters.
                 # The identity check above compares these gates' actual parameters.
-                gate_class = getattr(registered, "base_class", None)
-                if gate_class in (Isometry, UnitaryGate):
+                if _is_fixed_array_gate(registered):
                     return True
-                if gate_class is HamiltonianGate:
+                if getattr(registered, "base_class", None) is HamiltonianGate:
                     has_bounds = getattr(target, "gate_has_angle_bounds", None)
                     if not callable(has_bounds) or not has_bounds(name):
                         return True
@@ -517,7 +535,12 @@ def _log_survival(
             )
             if e is None:
                 e = _legacy_gate_error(backend, name, outer)
-            fallback = 0.01 if len(qargs) == 2 else 0.001
+            if len(qargs) == 1 and isinstance(inst, Measure):
+                if e is None:
+                    e = _legacy_qubit_readout_error(backend, outer[0])
+                fallback = 0.02
+            else:
+                fallback = 0.01 if len(qargs) == 2 else 0.001
             total_log_survival += _instruction_log_survival(
                 fallback if e is None else e
             )
@@ -889,17 +912,33 @@ def _qubit_eligibility(
         return aliases or {}
     from qiskit.circuit import Measure, Operation, Reset
 
+    from qbalance.transpile._target_operations import target_alias_name_is_safe
+
     native_operations = {"measure": Measure, "reset": Reset}
+    registrations = _registered_gate_names(target)
     masks = {}
+    instruction_types = dict(native_operations)
     for name, operation_type in native_operations.items():
         instruction = operation_type()
-        supported = np.asarray(
-            [
-                _gate_registration_supported(target, name, instruction, (q,))
-                for q in range(num_physical)
-            ],
-            dtype=bool,
-        )
+        supported = np.zeros(num_physical, dtype=bool)
+        for registration in registrations.get(name, [name]):
+            if registration != name and not target_alias_name_is_safe(
+                registration, instruction
+            ):
+                continue
+            available = np.asarray(
+                [
+                    _gate_registration_supported(
+                        target, registration, instruction, (q,)
+                    )
+                    for q in range(num_physical)
+                ],
+                dtype=bool,
+            )
+            if registration != name and not available.all():
+                masks[registration] = available
+                instruction_types[registration] = operation_type
+            supported |= available
         # A wholly absent reset may be translated by a backend plugin.
         if not supported.all() and (name == "measure" or supported.any()):
             masks[name] = supported
@@ -911,7 +950,7 @@ def _qubit_eligibility(
         circuit, lambda bit: bit_index(circuit, bit), masks
     ):
         if isinstance(operation, Operation) and not isinstance(
-            operation, native_operations[operation.name]
+            operation, instruction_types[operation.name]
         ):
             continue
         previous = eligible.get(qubit)
@@ -973,12 +1012,15 @@ def _local_alias_eligibility(
     include_sparse_native: bool = False,
 ) -> dict[int, np.ndarray]:
     """Find suitable wires for local aliases and verified named pulses."""
+    registrations = _registered_gate_names(target)
+    if not registrations:
+        return {}
+
     from qbalance.transpile._target_operations import (
         sx_alias_names,
         target_alias_source,
     )
 
-    registrations = _registered_gate_names(target)
     aliases = {
         native: names
         for native, names in registrations.items()
@@ -1732,7 +1774,22 @@ def noise_aware_initial_layout(backend: Any, circuit: Any) -> Optional[Any]:
     if phys_n is None or phys_n < n:
         return None
 
-    readout = [_safe_get_qubit_readout_error(backend, q) for q in range(phys_n)]
+    readout_aliases = _registered_gate_names(target).get("measure", [])
+    if readout_aliases:
+        from qiskit.circuit import Measure
+
+        from qbalance.transpile._target_operations import target_alias_name_is_safe
+
+        measurement = Measure()
+        readout_aliases = [
+            name
+            for name in readout_aliases
+            if name == "measure" or target_alias_name_is_safe(name, measurement)
+        ]
+    readout = [
+        _safe_get_qubit_readout_error(backend, q, aliases=readout_aliases)
+        for q in range(phys_n)
+    ]
     t1s = [_safe_get_t1(backend, q) for q in range(phys_n)]
     t2s = [_safe_get_t2(backend, q) for q in range(phys_n)]
 

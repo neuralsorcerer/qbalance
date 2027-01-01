@@ -31,10 +31,12 @@ def _qpy_operation_classes() -> tuple[tuple[Any, ...], type[Any], Any]:
 
 
 def _preserves_operation_class(operation: Any) -> bool:
-    namespaces, clifford, mcmt_gate = _qpy_operation_classes()
     cls = type(operation)
     if cls.__module__ is not None and not cls.__module__.startswith("qiskit."):
-        return False
+        from qbalance._named_instructions import native_base_of_named_instruction
+
+        return native_base_of_named_instruction(operation) is not None
+    namespaces, clifford, mcmt_gate = _qpy_operation_classes()
     base = getattr(operation, "base_class", cls)
     if not isinstance(base, type):
         return False

@@ -470,6 +470,18 @@ def _value_paths(
             return None, state
         if isinstance(value.operand.type, types.Bool):
             return _value_paths(value.operand, 1 - expected, state)
+    if (
+        isinstance(value, expr.Unary)
+        and value.op == expr.Unary.Op.BIT_NOT
+        and isinstance(value.type, types.Uint)
+        and value.operand.type == value.type
+    ):
+        # Complement is its own inverse at the declared width. Keep that
+        # width through casts so a widened register's padding is also checked.
+        width = value.type.width
+        if expected < 0 or expected.bit_length() > width:
+            return None, state
+        return _value_paths(value.operand, _truncate_uint(~expected, width), state)
     if isinstance(value, expr.Binary) and value.op in _COMPARISONS:
         if expected not in (0, 1):
             return None, state

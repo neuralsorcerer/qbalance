@@ -830,6 +830,54 @@ def test_shifted_register_switch_resolves_conditional_readout():
     )
 
 
+@pytest.mark.parametrize("control", ["if", "switch"])
+@pytest.mark.parametrize("width", [2, 4], ids=["same-width", "widened"])
+def test_unsigned_complement_refines_the_conditional_readout(control, width):
+    aer = pytest.importorskip("qiskit_aer")
+    from qiskit import ClassicalRegister, QuantumCircuit
+    from qiskit.circuit.classical import expr, types
+
+    from qbalance.execution.ensemble import run_ensemble
+
+    circuit = QuantumCircuit(3)
+    selector = ClassicalRegister(2, "selector")
+    output = ClassicalRegister(1, "output")
+    circuit.add_register(selector, output)
+    circuit.h(0)
+    circuit.h(1)
+    circuit.x(2)
+    circuit.measure([0, 1], selector)
+    operand = (
+        selector if width == len(selector) else expr.cast(selector, types.Uint(width))
+    )
+    complement = expr.bit_not(operand)
+    all_ones = (1 << width) - 1
+    if control == "if":
+        with circuit.if_test(expr.equal(complement, all_ones)) as otherwise:
+            circuit.store(output[0], selector[1])
+        with otherwise:
+            circuit.measure(2, output[0])
+    else:
+        with circuit.switch(complement) as case:
+            with case(all_ones):
+                circuit.store(output[0], selector[1])
+            with case(case.DEFAULT):
+                circuit.measure(2, output[0])
+
+    result = run_ensemble(
+        aer.AerSimulator(max_parallel_threads=1), [circuit], {}, shots=256, seed=4
+    )
+
+    assert set(result.counts) == {"0 00", "1 01", "1 10", "1 11"}
+    assert result.parity_error is None
+    assert result.parity_clbits is None
+    expected = (256 - 2 * result.counts["1 11"]) / 256
+    assert (
+        zne.parity_expectation_value(result.counts, clbits=result.parity_clbits)
+        == expected
+    )
+
+
 @pytest.mark.parametrize("widened", [False, True], ids=["same-width", "widened"])
 def test_left_shift_store_keeps_zero_padding_out_of_conditional_readout(widened):
     aer = pytest.importorskip("qiskit_aer")
@@ -1308,6 +1356,66 @@ def test_zne_rejects_nonidentity_store_inside_folded_loop():
 
     with pytest.raises(CircuitError, match="inverse.*not implemented for store"):
         zne.fold_global(circuit, 3)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_zne_folds_reversible_boxes_and_keeps_their_timing(nested):
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import BoxOp
+    from qiskit.quantum_info import Operator
+
+    body = QuantumCircuit(2, global_phase=0.3, metadata={"role": "preparation"})
+    body.h(0)
+    body.cx(0, 1)
+    body.t(1)
+    box = BoxOp(body, duration=12, unit="dt", label="pulse")
+    if nested:
+        outer = QuantumCircuit(2)
+        outer.append(box, [1, 0])
+        outer.s(1)
+        box = BoxOp(outer, duration=28, unit="dt", label="group")
+    circuit = QuantumCircuit(2, 2)
+    circuit.append(box, [1, 0])
+    circuit.measure([0, 1], [0, 1])
+
+    def flatten_boxes(circuit):
+        flattened = circuit.copy_empty_like()
+        for entry in circuit.data:
+            if isinstance(entry.operation, BoxOp):
+                flattened.compose(
+                    flatten_boxes(entry.operation.body),
+                    qubits=entry.qubits,
+                    inplace=True,
+                )
+            else:
+                flattened.append(entry)
+        return flattened
+
+    folded = zne.fold_global(circuit, 3)
+    assert [entry.operation.name for entry in folded.data] == ["box"] * 3 + [
+        "measure",
+        "measure",
+    ]
+    for entry in folded.data[:3]:
+        operation = entry.operation
+        assert isinstance(operation, BoxOp)
+        assert (operation.label, operation.duration, operation.unit) == (
+            box.label,
+            box.duration,
+            box.unit,
+        )
+        assert entry.qubits == (folded.qubits[1], folded.qubits[0])
+    inverse = folded.data[1].operation.body
+    if nested:
+        adjoint, enclosed = inverse.data
+        assert adjoint.operation.name == "sdg"
+        assert (enclosed.operation.label, enclosed.operation.duration) == ("pulse", 12)
+        inverse = enclosed.operation.body
+    assert inverse.metadata == body.metadata
+    assert [entry.operation.name for entry in inverse.data] == ["tdg", "cx", "h"]
+    assert Operator(flatten_boxes(without_final_measurements(folded))) == Operator(
+        flatten_boxes(without_final_measurements(circuit))
+    )
 
 
 @pytest.mark.parametrize(

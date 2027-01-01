@@ -29,6 +29,8 @@ from qiskit.circuit.library import (
     DiagonalGate,
     HamiltonianGate,
     Isometry,
+    LinearFunction,
+    PermutationGate,
     SXGate,
     UCRXGate,
     UCRYGate,
@@ -38,9 +40,15 @@ from qiskit.circuit.library import (
 )
 from qiskit.circuit.library.standard_gates import get_standard_gate_name_mapping
 from qiskit.converters import circuit_to_dag, dag_to_circuit
+from qiskit.exceptions import QiskitError
+from qiskit.quantum_info import Operator
 from qiskit.transpiler import TransformationPass
 from qiskit.transpiler.exceptions import TranspilerError
 
+from qbalance._named_instructions import (
+    native_base_of_named_instruction,
+    native_instruction_name,
+)
 from qbalance.utils import _replace_control_flow_blocks
 
 _BUILTIN_DIRECTIVES = CONTROL_FLOW_OP_NAMES | {
@@ -83,12 +91,33 @@ def _standard_operation_classes() -> frozenset[type]:
     )
 
 
+def _is_controlled_unitary(operation: Any) -> bool:
+    return (
+        type(operation) is ControlledGate
+        and getattr(operation.base_gate, "base_class", None) is UnitaryGate
+    )
+
+
+def _is_fixed_array_gate(operation: Any) -> bool:
+    return getattr(operation, "base_class", None) in (
+        Isometry,
+        LinearFunction,
+        PermutationGate,
+        UnitaryGate,
+    ) or _is_controlled_unitary(operation)
+
+
 def target_operation_matches(operation: Any, registered: Any) -> bool:
     """Check the identity of an operation independently of its target name."""
     if isinstance(registered, type):
         return isinstance(operation, registered)
-    registered_class = getattr(registered, "base_class", type(registered))
-    if getattr(operation, "base_class", type(operation)) is not registered_class:
+    registered_class = native_base_of_named_instruction(registered) or getattr(
+        registered, "base_class", type(registered)
+    )
+    operation_class = native_base_of_named_instruction(operation) or getattr(
+        operation, "base_class", type(operation)
+    )
+    if operation_class is not registered_class:
         return False
     if registered_class in (Isometry, UnitaryGate):
         if registered_class is Isometry and (
@@ -100,6 +129,18 @@ def target_operation_matches(operation: Any, registered: Any) -> bool:
             operation.num_qubits == registered.num_qubits
             and len(operation.params) == len(registered.params) == 1
             and _same_parameter(operation.params[0], registered.params[0])
+        )
+    if registered_class in (LinearFunction, PermutationGate):
+        # LinearFunction can keep the source circuit as non-semantic metadata.
+        return (
+            operation.num_qubits == registered.num_qubits
+            and bool(operation.params)
+            and len(operation.params) == len(registered.params)
+            and _same_parameter(operation.params[0], registered.params[0])
+            and (
+                operation._definition is registered._definition
+                or bool(operation.definition == registered.definition)
+            )
         )
     if registered_class is HamiltonianGate:
         if (
@@ -178,16 +219,44 @@ def target_operation_matches(operation: Any, registered: Any) -> bool:
     }
     if bindings:
         expected = expected.assign_parameters(bindings, strict=False)
-    return bool(actual == expected)
+    if actual == expected:
+        return True
+    if not _is_controlled_unitary(registered):
+        return False
+    # Older synthesis embeds independently named operations in this definition.
+    # Compare the stored implementations, including any authored overrides.
+    try:
+        return bool(np.array_equal(Operator(actual).data, Operator(expected).data))
+    except QiskitError:
+        return False
+
+
+def _supports_typed_alias(operation: Any) -> bool:
+    """Whether an array-valued instruction can carry an alias as its native type."""
+    return (
+        isinstance(operation, (Gate, Isometry))
+        and operation.base_class is type(operation)
+        and (type(operation) is HamiltonianGate or _is_fixed_array_gate(operation))
+        # Qiskit appends a control-state suffix to the name of open controls.
+        and (
+            not isinstance(operation, ControlledGate)
+            or operation.ctrl_state.bit_count() == operation.num_ctrl_qubits
+        )
+    )
 
 
 def target_alias_name_is_safe(name: str, operation: Any) -> bool:
     """Check whether a durable alias can use this name and parameter list."""
-    if not isinstance(operation, Gate) or name in _BUILTIN_DIRECTIVES:
+    native = native_instruction_name(operation)
+    if (
+        not isinstance(operation, (Gate, Isometry)) and native is None
+    ) or name in _BUILTIN_DIRECTIVES:
         return False
     standard = _standard_operations().get(name)
     if standard is not None and not target_operation_matches(operation, standard):
         return False
+    if native is not None or _supports_typed_alias(operation):
+        return True
     try:
         Gate(name, operation.num_qubits, operation.params)
     except CircuitError:
@@ -195,10 +264,12 @@ def target_alias_name_is_safe(name: str, operation: Any) -> bool:
     return True
 
 
-def make_target_alias_gate(name: str, operation: Gate) -> Gate:
+def make_target_alias_gate(name: str, operation: Gate | Isometry) -> Gate | Isometry:
     """Carry the target's physical name with the original gate's semantics."""
     if not target_alias_name_is_safe(name, operation):
         raise TranspilerError(f"Unable to translate {operation.name!r} under {name!r}.")
+    if _supports_typed_alias(operation):
+        return operation.copy(name)
     alias = Gate(name, operation.num_qubits, operation.params, label=operation.label)
     definition = QuantumCircuit(operation.num_qubits, name="unnamed")
     if (
@@ -389,16 +460,20 @@ class ExpandConflictingDefinitions(TransformationPass):
         self._aliases: dict[str, list[str]] = {}
         if defer_gate_aliases:
             for name, operation in registrations.items():
-                if isinstance(operation, Gate) and name != operation.name:
-                    self._aliases.setdefault(operation.name, []).append(name)
+                native = native_instruction_name(operation)
+                if isinstance(operation, (Gate, Isometry)) or native is not None:
+                    intrinsic = native or operation.name
+                    if name != intrinsic:
+                        self._aliases.setdefault(intrinsic, []).append(name)
 
     def _has_alias(self, operation: Any, qubits: tuple[int, ...] | None) -> bool:
         from qbalance.transpile.noise_aware_layout import _gate_registration_supported
 
-        return isinstance(operation, Gate) and any(
+        native = native_instruction_name(operation)
+        return (isinstance(operation, (Gate, Isometry)) or native is not None) and any(
             target_alias_name_is_safe(name, operation)
             and _gate_registration_supported(self._target, name, operation, qubits)
-            for name in self._aliases.get(operation.name, ())
+            for name in self._aliases.get(native or operation.name, ())
         )
 
     def _conflicts(self, operation: Any, *, annotated: bool) -> bool:

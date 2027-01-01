@@ -26,6 +26,7 @@ from qiskit.circuit import Measure, Parameter
 from qiskit.circuit.library import (
     CXGate,
     DiagonalGate,
+    QFTGate,
     RXGate,
     RZGate,
     SXGate,
@@ -145,6 +146,64 @@ def test_workload_does_not_score_when_cached_twirls_are_incomplete(
     assert warm["raw_parity_expval"] == cold["raw_parity_expval"]
     assert warm["twirl_instances"] == num_twirls
     assert warm["measurement_flip_maps"] == cold["measurement_flip_maps"]
+
+
+@pytest.mark.parametrize("damage", ["disabled", "idle-slot", "missing-flips"])
+def test_workload_rejects_cached_flips_that_do_not_match_the_requested_trial(
+    tmp_path, damage
+):
+    pytest.importorskip("qiskit_aer")
+    twirling = damage != "disabled"
+    circuit = QuantumCircuit(1, 2, name="measured")
+    circuit.x(0)
+    circuit.measure(0, 0)
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    work = workload.Workload.from_dataset(dataset).set_target("aer:simulator")
+    spec = StrategySpec(
+        optimization_level=1, routing_method="sabre", measurement_twirling=twirling
+    )
+    cache_root = tmp_path / "cache"
+
+    def run():
+        balanced = work.adjust(
+            strategies=[spec],
+            objective={"raw_parity_expval": 1},
+            execute=True,
+            shots=8,
+            cache_root=cache_root,
+        )
+        return balanced.selections["measured"].metrics
+
+    cold = run()
+    assert cold["raw_parity_expval"] == -1.0
+    (metadata,) = [
+        path
+        for path in cache_root.rglob("meta.json")
+        if bool(json.loads(path.read_bytes())[1]["measurement_flip_map"]) is twirling
+    ]
+    if damage == "missing-flips":
+        # A valid JSON edit changes only the sidecar and leaves its digest intact.
+        stored = json.loads(metadata.read_bytes())
+        wrong = {}
+        stored[1]["measurement_flip_map"] = wrong
+        stored[1]["measurement_flip_maps"] = [wrong]
+        metadata.write_text(json.dumps(stored), encoding="utf-8")
+    else:
+        # Write a valid cache artifact whose flips are incompatible with this trial.
+        entry = CacheEntry(metadata.parent.name, metadata.parent)
+        hit = load_compiled_ensemble(entry)
+        assert hit is not None
+        instances, metrics = hit
+        wrong = {"1" if twirling else "0": 1}
+        metrics["measurement_flip_map"] = wrong
+        metrics["measurement_flip_maps"] = [wrong]
+        save_compiled(entry, instances, metrics)
+
+    warm = run()
+
+    assert warm["raw_parity_expval"] == cold["raw_parity_expval"]
+    assert warm["measurement_flip_maps"] == cold["measurement_flip_maps"]
+    assert json.loads(metadata.read_bytes())[1]["measurement_flip_map"] != wrong
 
 
 def test_workload_export_rejects_colliding_json_flip_map_keys(tmp_path):
@@ -2030,9 +2089,11 @@ def test_changed_backend_inputs_invalidate_cached_metrics(
     assert estimated_error("shared") == after
 
 
-@pytest.mark.parametrize("width_from_configuration", [False, True])
+@pytest.mark.parametrize(
+    "width_source", ["attribute", "configuration", "interrupted_configuration"]
+)
 def test_backend_available_width_invalidates_cached_layouts(
-    tmp_path, monkeypatch, width_from_configuration
+    tmp_path, monkeypatch, width_source
 ):
     circuit = QuantumCircuit(1, 1, name="measured")
     circuit.x(0)
@@ -2041,7 +2102,9 @@ def test_backend_available_width_invalidates_cached_layouts(
     target = Target(num_qubits=None)
     target.add_instruction(XGate())
     target.add_instruction(Measure())
-    available = SimpleNamespace(num_qubits=1)
+    interrupted = width_source == "interrupted_configuration"
+    available = SimpleNamespace(num_qubits=None if interrupted else 1)
+    fail_next = False
     readout_errors = (0.4, 0.01)
 
     class Calibration:
@@ -2057,10 +2120,18 @@ def test_backend_available_width_invalidates_cached_layouts(
             return {"readout_errors": readout_errors}
 
     backend = SimpleNamespace(name="backend", target=target, properties=Calibration)
-    if width_from_configuration:
-        backend.configuration = lambda: available
-    else:
+
+    def configuration():
+        nonlocal fail_next
+        if fail_next:
+            fail_next = False
+            raise OSError("Configuration is temporarily unavailable")
+        return available
+
+    if width_source == "attribute":
         backend.num_qubits = available.num_qubits
+    else:
+        backend.configuration = configuration
     monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
     work = workload.Workload.from_dataset(dataset).set_target("backend")
     candidate = StrategySpec(optimization_level=0, layout_method="qbalance_noise_aware")
@@ -2081,12 +2152,15 @@ def test_backend_available_width_invalidates_cached_layouts(
     assert adjust("shared") == first
 
     available.num_qubits = 2
-    if not width_from_configuration:
+    if width_source == "attribute":
         backend.num_qubits = available.num_qubits
     fresh = adjust("fresh")
     assert fresh["estimated_error"] == pytest.approx(0.01)
+    fail_next = interrupted
     updated = adjust("shared")
     assert updated["estimated_error"] == fresh["estimated_error"]
+    if interrupted:
+        updated = adjust("shared")
     assert adjust("shared") == updated
 
 
@@ -2398,6 +2472,7 @@ def test_workload_cache_tracks_generic_target_gate_definitions(tmp_path, monkeyp
     [
         pytest.param(DiagonalGate, [1, 1, -1, -1], id="diagonal"),
         pytest.param(UCRXGate, [0.2, 0.43], id="ucrx"),
+        pytest.param(QFTGate, 2, id="qft"),
     ],
 )
 def test_workload_cache_tracks_native_target_gate_definitions(
@@ -2463,6 +2538,65 @@ def test_workload_cache_tracks_native_target_gate_definitions(
     assert fresh != pytest.approx(0.23)
     assert estimated_error("shared") == pytest.approx(fresh)
     assert compiled.count(spec) == 3
+
+
+def test_workload_fingerprinting_preserves_lazy_target_definitions():
+    target = Target(num_qubits=2)
+    target.add_instruction(QFTGate(2), {(0, 1): None})
+    backend = SimpleNamespace(target=target)
+    registered = target.operation_from_name("qft")
+    assert registered._definition is None
+
+    assert workload._calibration_fingerprint(backend) not in {"unknown", "none"}
+    assert registered._definition is None
+    assert target.operation_from_name("qft")._definition is None
+
+
+def test_workload_cache_tracks_a_native_permutation_definition(tmp_path, monkeypatch):
+    from qiskit.circuit.library import PermutationGate, SwapGate
+    from qiskit.transpiler import InstructionProperties
+
+    def permutation_pulse(append_z=False):
+        operation = PermutationGate([1, 0]).copy("permutation_pulse")
+        definition = QuantumCircuit(2)
+        definition.swap(0, 1)
+        if append_z:
+            definition.z(0)
+        operation.definition = definition
+        return operation
+
+    def build_target(append_z=False):
+        target = Target(num_qubits=2)
+        target.add_instruction(
+            permutation_pulse(append_z), {(0, 1): InstructionProperties(error=0.23)}
+        )
+        target.add_instruction(SwapGate(), {(0, 1): InstructionProperties(error=0.15)})
+        return target
+
+    circuit = QuantumCircuit(2, name="probe")
+    circuit.append(permutation_pulse(), [0, 1])
+    dataset = save_dataset(tmp_path / "dataset", [circuit])
+    backend = SimpleNamespace(name="native", target=build_target())
+    monkeypatch.setattr(workload, "resolve_backend", lambda _: backend)
+    work = workload.Workload.from_dataset(dataset).set_target("native")
+    spec = StrategySpec(optimization_level=0, layout_method="trivial")
+
+    def estimated_error(cache):
+        adjusted = work.adjust(
+            strategies=[spec],
+            objective={"estimated_error": 1},
+            cache_root=tmp_path / cache,
+        )
+        return adjusted.selections["probe"].metrics["estimated_error"]
+
+    assert estimated_error("shared") == pytest.approx(0.23)
+    first_key = workload._calibration_fingerprint(backend)
+    assert first_key not in {"unknown", "none"}
+    backend.target = build_target()
+    assert workload._calibration_fingerprint(backend) == first_key
+    backend.target = build_target(append_z=True)
+    assert estimated_error("fresh") == pytest.approx(0.15)
+    assert estimated_error("shared") == pytest.approx(0.15)
 
 
 def test_workload_cache_tracks_the_target_pauli_evolution_operator(
@@ -3248,6 +3382,81 @@ def test_workload_cache_respects_equivalence_changes(tmp_path, change_standard):
             str(tmp_path),
             str(change_standard),
         ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("callback", ["execution", "scoring"])
+def test_workload_refreshes_compiler_inputs_after_trial_callbacks(tmp_path, callback):
+    # Keep the changed session equivalence local to this workload process.
+    script = dedent("""
+        import sys
+        from pathlib import Path
+
+        from qiskit import QuantumCircuit
+        from qiskit.circuit import SessionEquivalenceLibrary
+        from qiskit.circuit.library import XGate
+        from qiskit.providers.fake_provider import GenericBackendV2
+
+        from qbalance.dataset import save_dataset
+        from qbalance.execution.ensemble import EnsembleRun
+        from qbalance.objectives import Objective
+        from qbalance.strategies import StrategySpec
+        from qbalance.workflow import workload
+
+        root, callback = Path(sys.argv[1]), sys.argv[2]
+        circuit = QuantumCircuit(1, 1, name="probe")
+        circuit.x(0)
+        circuit.measure(0, 0)
+        dataset = save_dataset(root / "dataset", [circuit])
+        backend = GenericBackendV2(1, basis_gates=["sx", "rz"], seed=1)
+        workload.resolve_backend = lambda _: backend
+        work = workload.Workload.from_dataset(dataset).set_target("refreshable")
+        spec = StrategySpec(optimization_level=0)
+
+        replacement = QuantumCircuit(1)
+        replacement.rz(0.7, 0)
+        replacement.sx(0)
+        replacement.sx(0)
+        replacement.rz(0.7, 0)
+
+        def refresh_equivalences():
+            SessionEquivalenceLibrary.set_entry(XGate(), [replacement])
+
+        def run_ensemble(*args, shots, **kwargs):
+            refresh_equivalences()
+            return EnsembleRun({"1": shots})
+
+        class RefreshingObjective(Objective):
+            def score(self, metrics):
+                refresh_equivalences()
+                return super().score(metrics)
+
+        workload.run_ensemble = run_ensemble
+
+        def depth(directory, refresh=False):
+            objective = {"depth": 1}
+            if refresh and callback == "scoring":
+                objective = RefreshingObjective(objective)
+            result = work.adjust(
+                strategies=[spec],
+                objective=objective,
+                execute=refresh and callback == "execution",
+                cache_root=root / directory,
+            )
+            return result.evaluation_history["probe"][0].metrics["depth"]
+
+        before = depth("shared")
+        updated = depth("shared", refresh=True)
+        fresh = depth("fresh")
+        assert before != fresh, (before, fresh)
+        assert updated == fresh, (updated, fresh)
+        """)
+    result = subprocess.run(
+        [sys.executable, "-W", "error", "-c", script, str(tmp_path), callback],
         capture_output=True,
         text=True,
         timeout=60,

@@ -464,6 +464,13 @@ def strategy_key(spec: Dict[str, Any]) -> str:
     return ",".join(part.replace("\\", "\\\\").replace(",", "\\,") for part in parts)
 
 
+def _metric_scalar(value: Any) -> Any:
+    """Read the value in an unmasked zero-dimensional array."""
+    if isinstance(value, np.ndarray) and value.ndim == 0 and not _has_numpy_mask(value):
+        return value[()]
+    return value
+
+
 def sort_value(value: Any) -> float:
     """Return a total-order sort key: non-finite/missing values sort last.
 
@@ -472,6 +479,8 @@ def sort_value(value: Any) -> float:
     input order. Mapping NaN (and any unparsable value) to +inf keeps report
     tables deterministic.
     """
+    if isinstance(_metric_scalar(value), (bool, np.bool_)):
+        return float("inf")
     number = finite_float_or_none(value)
     return number if number is not None else float("inf")
 
@@ -505,12 +514,13 @@ def aggregate(rows: List[Dict[str, Any]]) -> Dict[str, float]:
     """Return the mean depth, two-qubit ops, estimated error and compile time.
 
     These are the means of ``depth``, ``two_qubit_ops``, ``estimated_error``
-    and ``compile_time_s``, each over the rows whose metric is present and
-    finite, and NaN when no row has one. A mean outside the float range
-    is returned as signed infinity.
+    and ``compile_time_s``, each over the rows with a finite numeric metric.
+    Boolean flags are skipped. A field with no samples has mean NaN, and a
+    mean outside the float range is returned as signed infinity.
 
     Args:
-        rows: Matrix result rows, each with a ``metrics`` mapping.
+        rows: Matrix result rows, each with a ``metrics`` mapping. Numeric
+            text can also be supplied as ASCII bytes.
 
     Returns:
         The four means, keyed by metric name.
@@ -520,9 +530,15 @@ def aggregate(rows: List[Dict[str, Any]]) -> Dict[str, float]:
 
 def _metric_ratio(raw: Any) -> tuple[int, int] | None:
     """Keep the precision of supported numeric metrics."""
-    scalar = raw
-    if isinstance(raw, np.ndarray) and raw.ndim == 0 and not _has_numpy_mask(raw):
-        scalar = raw[()]
+    scalar = _metric_scalar(raw)
+    if isinstance(scalar, (bool, np.bool_)):
+        return None
+    if isinstance(scalar, (bytes, bytearray)):
+        try:
+            scalar = scalar.decode("ascii")
+        except UnicodeDecodeError:
+            return None
+        raw = scalar
     if isinstance(scalar, Rational) and not isinstance(scalar, np.timedelta64):
         return int(scalar.numerator), int(scalar.denominator)
     if isinstance(scalar, np.floating):

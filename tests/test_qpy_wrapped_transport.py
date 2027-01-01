@@ -105,6 +105,42 @@ def test_qpy_preserves_wide_physical_delays_behind_annotations(tmp_path, duratio
     assert plain.data[0].operation.base_op.params == [float(authored.duration), "ns"]
 
 
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "annotated"])
+@pytest.mark.parametrize(
+    ("duration", "unit"),
+    [(20, "ns"), (2**53 + 1, "ns"), (2**63 + 1, "ps")],
+    ids=["whole", "beyond-binary64", "beyond-signed-int64"],
+)
+def test_dataset_preserves_exact_physical_delay_integers(
+    tmp_path, wrapped, duration, unit
+):
+    def program(value):
+        circuit = QuantumCircuit(1, name="timed")
+        delay = Delay(0, unit)
+        # Exercise a physical integer already stored on a duration, even on
+        # Qiskit versions whose Delay constructor converts it to a float.
+        delay.duration = value
+        delay.label = "calibrated idle"
+        circuit.append(AnnotatedOperation(delay, []) if wrapped else delay, [0])
+        return circuit
+
+    source = program(duration)
+    dataset = save_dataset(tmp_path / "dataset", [source])
+    (restored,) = dataset.load_circuits()
+
+    operation = restored.data[0].operation
+    delay = operation.base_op if wrapped else operation
+    assert type(delay) is Delay
+    assert type(delay.duration) is int
+    assert (delay.duration, delay.unit, delay.label) == (
+        duration,
+        unit,
+        "calibrated idle",
+    )
+    assert fingerprint_circuit(restored) == fingerprint_circuit(source)
+    assert fingerprint_circuit(source) != fingerprint_circuit(program(duration - 1))
+
+
 def test_dataset_restores_vector_loop_in_annotated_instruction(tmp_path):
     index = ParameterVector("index", 1)[0]
     definition = QuantumCircuit(1, name="loop_body", metadata={"scope": "loop"})

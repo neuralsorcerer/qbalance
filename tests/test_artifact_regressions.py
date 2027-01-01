@@ -693,6 +693,7 @@ def test_compiled_cache_rejects_schedule_for_a_different_instruction_count(tmp_p
     save_compiled(entry, scheduled, {})
     meta_path = entry.dir / "meta.json"
     stored = json.loads(meta_path.read_bytes())
+    stored[0] = stored[0].partition(":")[0]
     stored[2][0]["start_times"].pop()
     meta_path.write_text(json.dumps(stored), encoding="utf-8")
 
@@ -724,6 +725,7 @@ def test_artifact_rejects_inconsistent_schedule(tmp_path, storage, starts, durat
         save_compiled(entry, circuit, {})
         metadata = entry.dir / "meta.json"
         payload = json.loads(metadata.read_bytes())
+        payload[0] = payload[0].partition(":")[0]
         schedule = payload[2][0]
     else:
         dataset = save_dataset(tmp_path / "dataset", [circuit])
@@ -841,6 +843,7 @@ def test_cache_rejects_conflicting_spellings_for_the_same_measurement_flip(tmp_p
     save_compiled(entry, circuit, {"measurement_flip_map": {0: 1}})
     metadata = entry.dir / "meta.json"
     payload = json.loads(metadata.read_bytes())
+    payload[0] = payload[0].partition(":")[0]
     payload[1]["measurement_flip_map"]["00"] = 0
     metadata.write_text(json.dumps(payload), encoding="utf-8")
 
@@ -3180,11 +3183,44 @@ def test_invalid_cache_update_keeps_previous_entry(tmp_path, invalid_field):
     assert metrics == {"depth": 1}
 
 
-def test_cache_preserves_previous_entry_when_metadata_keys_alias_in_json(tmp_path):
+def test_cache_round_trips_mixed_json_metadata_keys(tmp_path):
+    entry = get_entry("mixed-json-keys", tmp_path)
+    circuit = QuantumCircuit(1, 1, name="mixed")
+    circuit.measure(0, 0)
+    metadata = {
+        "annotations": {2: "physical wire", "summary": "connected", None: "unknown"},
+        "measurement_flip_map": {0: 1},
+    }
+
+    save_compiled(entry, circuit, metadata)
+
+    loaded, restored = load_compiled(entry)
+    assert loaded == circuit
+    assert restored == {
+        "annotations": {
+            "2": "physical wire",
+            "summary": "connected",
+            "null": "unknown",
+        },
+        "measurement_flip_map": {0: 1},
+    }
+
+
+@pytest.mark.parametrize(
+    "annotations",
+    [
+        {"\ud83d\ude00": "surrogate pair", "\U0001f600": "scalar"},
+        {1: "numeric key", "1": "string key"},
+        {None: "null key", "null": "string key"},
+    ],
+    ids=["unicode", "integer", "null"],
+)
+def test_cache_preserves_previous_entry_when_metadata_keys_alias_in_json(
+    tmp_path, annotations
+):
     entry = get_entry("distinct-json-keys", tmp_path)
     original = QuantumCircuit(1, name="original")
     save_compiled(entry, original, {"depth": 1})
-    annotations = {"\ud83d\ude00": "surrogate pair", "\U0001f600": "scalar"}
 
     with pytest.raises(ValueError, match="Duplicate key.*cache metadata"):
         save_compiled(
@@ -3337,9 +3373,30 @@ def test_cache_accepts_uppercase_hex_digest(tmp_path):
     assert load_compiled(entry) == (circuit, metrics)
 
 
+@pytest.mark.parametrize("changed", ["metrics", "schedule"])
+def test_cache_rejects_changed_sidecar_with_intact_qpy(tmp_path, changed):
+    entry = get_entry("changed-sidecar", tmp_path)
+    circuit = QuantumCircuit(1, name="sample")
+    circuit.delay(10, 0)
+    circuit.x(0)
+    circuit._op_start_times = [0, 10]
+    circuit._duration = 20
+    circuit._unit = "dt"
+    save_compiled(entry, circuit, {"depth": 1})
+    metadata = entry.dir / "meta.json"
+    payload = json.loads(metadata.read_bytes())
+    if changed == "metrics":
+        payload[1]["depth"] = 2
+    else:
+        payload[2][0]["duration"] = 24
+    metadata.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert load_compiled(entry) is None
+
+
 @pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16", "utf-32"])
-@pytest.mark.parametrize("legacy", [False, True], ids=["digest", "legacy"])
-def test_cache_loads_bom_tagged_metadata(tmp_path, encoding, legacy):
+@pytest.mark.parametrize("stored_format", ["both-digests", "circuit-digest", "legacy"])
+def test_cache_loads_bom_tagged_metadata(tmp_path, encoding, stored_format):
     entry = get_entry("encoded-metadata", tmp_path)
     circuit = QuantumCircuit(1, name="sample")
     circuit.delay(10, 0)
@@ -3352,7 +3409,9 @@ def test_cache_loads_bom_tagged_metadata(tmp_path, encoding, legacy):
 
     path = entry.dir / "meta.json"
     stored = json.loads(path.read_bytes())
-    payload = stored[1] if legacy else stored
+    if stored_format == "circuit-digest":
+        stored[0] = stored[0].partition(":")[0]
+    payload = stored[1] if stored_format == "legacy" else stored
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding=encoding)
 
     restored, restored_metrics = load_compiled(entry)
@@ -3360,7 +3419,7 @@ def test_cache_loads_bom_tagged_metadata(tmp_path, encoding, legacy):
     assert restored == circuit
     assert restored_metrics == metrics
     assert getattr(restored, "op_start_times", None) == (
-        None if legacy else circuit.op_start_times
+        None if stored_format == "legacy" else circuit.op_start_times
     )
 
 

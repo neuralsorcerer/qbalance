@@ -90,7 +90,7 @@ from qbalance.diagnostics.distribution import (
     ks_1d,
 )
 from qbalance.errors import QBalanceError, error_message
-from qbalance.execution.ensemble import run_ensemble
+from qbalance.execution.ensemble import instance_flip_maps, run_ensemble
 from qbalance.logging import get_logger
 from qbalance.mitigation.zne import parity_expectation_value
 from qbalance.objectives import Objective, _custom_term_totals, default_objective
@@ -110,6 +110,7 @@ from qbalance.utils import (
     _HARD_LINK_UNAVAILABLE,
     _grant_directory_owner_access,
     _has_numpy_mask,
+    _is_measurement,
     _published_output_path,
     _resolve_output_directory,
     _try_posix_rename_noreplace,
@@ -1484,16 +1485,18 @@ class Workload:
             )
         evaluated_records = _evaluated_record_snapshot(dataset)
 
-        # Candidate iteration and dataset loading can run caller code that
-        # refreshes calibration or changes transpiler settings. Identify
-        # those inputs after the callbacks, before using the compile cache.
-        calibration: str | None = _calibration_fingerprint(backend)
-        plugins = _transpiler_plugin_fingerprint()
+        # Candidate iteration and dataset loading can run caller code. Take
+        # the first compiler snapshot only when a trial needs compilation.
+        compile_inputs: tuple[str, str | None] | None = None
 
         def evaluate(circuit: Any, spec: StrategySpec) -> Dict[str, Any]:
-            nonlocal calibration
-            if calibration is None:
-                calibration = _calibration_fingerprint(backend)
+            nonlocal compile_inputs
+            if compile_inputs is None:
+                compile_inputs = (
+                    _calibration_fingerprint(backend),
+                    _transpiler_plugin_fingerprint(),
+                )
+            calibration, plugins = compile_inputs
             backend_key = (
                 None
                 if calibration == "unknown" or plugins is None
@@ -1511,10 +1514,10 @@ class Workload:
                 cache_root=cache_root,
                 backend_key=backend_key,
             )
-            # A provider submission can refresh calibration. Take another
-            # snapshot only if a later trial needs compilation.
-            if execute or spec.mthree or spec.zne:
-                calibration = None
+            # A provider submission or custom scorer can change calibration
+            # and compiler settings before the next trial.
+            if execute or spec.mthree or spec.zne or type(obj) is not Objective:
+                compile_inputs = None
             return metrics
 
         # Run the baseline through the same pipeline so the regression guard
@@ -2324,7 +2327,7 @@ def _objective_score(metrics: Mapping[str, Any] | None, objective: Objective) ->
 
 
 # Bump when compilation output, cache keys, or artifact transport changes.
-_COMPILE_CACHE_VERSION = 126
+_COMPILE_CACHE_VERSION = 136
 
 
 def _target_operation_key(operation: Any) -> tuple[Any, ...]:
@@ -2339,12 +2342,17 @@ def _target_operation_key(operation: Any) -> tuple[Any, ...]:
     )
     from qiskit.circuit.library import (
         DiagonalGate,
+        HamiltonianGate,
         Isometry,
         PauliEvolutionGate,
+        PermutationGate,
         UCRXGate,
         UCRYGate,
         UCRZGate,
+        UnitaryGate,
     )
+
+    from qbalance.transpile._target_operations import _standard_operation_classes
 
     if isinstance(operation, type):
         return operation.__module__, operation.__qualname__
@@ -2421,19 +2429,32 @@ def _target_operation_key(operation: Any) -> tuple[Any, ...]:
             getattr(operation, "rot_axes", None),
             fingerprint_circuit(definition.copy(name="qbalance_target_definition")),
         )
-    if base_class in (Gate, Instruction, ControlledGate):
-        if base_class is ControlledGate:
+    # Target matching uses the definitions of native nonstandard gates too.
+    uses_definition = (
+        isinstance(operation, Gate)
+        and base_class not in (HamiltonianGate, UnitaryGate)
+        and base_class not in _standard_operation_classes()
+    )
+    if (
+        base_class in (Gate, Instruction, ControlledGate, PermutationGate)
+        or uses_definition
+    ):
+        if isinstance(operation, ControlledGate):
             base_gate = operation.base_gate
             key = (
                 *key,
                 _target_operation_key(base_gate) if base_gate is not None else None,
             )
-            definition = operation._definition
-        else:
-            definition = operation.definition
+        definition = (
+            operation._definition
+            if isinstance(operation, ControlledGate) or base_class is PermutationGate
+            else operation.copy().definition
+        )
         if definition is not None:
             if not cache_safe_circuit(definition):
                 raise TypeError("Unsupported target operation definition")
+            if base_class not in (Gate, Instruction, ControlledGate):
+                definition = definition.copy(name="qbalance_target_definition")
             return (*key, fingerprint_circuit(definition))
     return key
 
@@ -2504,7 +2525,7 @@ def _calibration_fingerprint(backend: Any) -> str:
             edges = get_edges() if callable(get_edges) else coupling_map
             # Equal-length routes can be resolved by edge insertion order.
             items.append(("coupling_map", tuple(tuple(edge) for edge in edges)))
-        width = _physical_qubit_count(backend, target)
+        width = _physical_qubit_count(backend, target, strict=True)
         if width is not None:
             items.append(("physical_qubit_count", width))
         if target is not None:
@@ -2849,6 +2870,25 @@ def _compile_cached(
                 raise ValueError(
                     "missing measurement flip maps for the requested ensemble"
                 )
+            for instance, flips in zip(
+                instances, instance_flip_maps(metrics, expected), strict=True
+            ):
+                if not flips:
+                    continue
+                if not spec.measurement_twirling:
+                    raise ValueError(
+                        "unexpected flips with measurement twirling disabled"
+                    )
+                measured_slots = {
+                    instance.find_bit(bit).index
+                    for entry in instance.data
+                    if _is_measurement(entry.operation)
+                    for bit in entry.clbits
+                }
+                if not measured_slots.issuperset(flips):
+                    raise ValueError(
+                        "measurement flip map refers to an unmeasured slot"
+                    )
     except Exception as e:
         # An entry left corrupt by an interrupted run (or written by an
         # incompatible qiskit) must not abort this one; recompiling is always

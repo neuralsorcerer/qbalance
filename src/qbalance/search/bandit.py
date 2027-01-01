@@ -56,6 +56,13 @@ _MIN_NOISE_VARIANCE = 1e-6
 _RELATIVE_ROUNDING_TOLERANCE = math.sqrt(np.finfo(float).eps)
 
 
+def _scaled_sqrt(value: Fraction) -> Fraction:
+    """Round the significand of a square root independently of its scale."""
+    exponent = (value.numerator.bit_length() - value.denominator.bit_length()) // 2
+    scale = Fraction(2) ** exponent
+    return Fraction(math.sqrt(float(value / scale**2))) * scale
+
+
 def _cancelled_observation_rhs(
     X: np.ndarray, y: np.ndarray, normalized: np.ndarray, scale: float
 ) -> tuple[np.ndarray, float] | None:
@@ -127,7 +134,7 @@ class BanditSearcher:
             self.sigma2 = sigma2
 
         self._feature_dim = len(_featurize(StrategySpec()))
-        self._X: List[np.ndarray] = []
+        self._X: List[tuple[int, ...]] = []
         self._y: List[float] = []
 
     def observe(self, spec: StrategySpec, score: float) -> None:
@@ -144,7 +151,7 @@ class BanditSearcher:
         if score_value is None:
             raise ValueError("score must be finite")
 
-        self._X.append(_featurize(spec))
+        self._X.append(_feature_values(spec))
         self._y.append(score_value)
 
     def _posterior(self) -> Tuple[np.ndarray, np.ndarray]:
@@ -159,7 +166,7 @@ class BanditSearcher:
             precision = np.eye(self._feature_dim) * self.alpha
             return mean, precision
 
-        X = np.vstack(self._X)
+        X = np.asarray(self._X, dtype=float)
         y = np.asarray(self._y)
         inverse_std = self._inverse_noise_std()
         weighted_X = X * inverse_std
@@ -241,10 +248,8 @@ class BanditSearcher:
         center = np.asarray(list(mean), dtype=object)
         projected = np.zeros(center.shape, dtype=object)
         basis: list[tuple[np.ndarray, Fraction]] = []
-        for row in dict.fromkeys(map(tuple, self._X)):
-            direction = np.asarray(
-                [Fraction(float(value)) for value in row], dtype=object
-            )
+        for row in dict.fromkeys(self._X):
+            direction = np.asarray(list(map(Fraction, row)), dtype=object)
             for axis, squared_length in basis:
                 direction -= axis * ((direction @ axis) / squared_length)
             squared_length = direction @ direction
@@ -258,10 +263,49 @@ class BanditSearcher:
 
         return projected + np.asarray(list(deviation), dtype=object)
 
+    def _draw_exact_features(self, z: np.ndarray) -> np.ndarray:
+        """Preserve the exact geometry of widely separated feature scales."""
+        features = np.asarray(self._X, dtype=object)
+        variance = (
+            Fraction(self.sigma2)
+            if self.sigma2 is not None
+            else Fraction(self._inverse_noise_std()) ** -2
+        )
+        regularization = Fraction(self.alpha) * variance
+        gram = features.T @ features
+        gram += np.eye(self._feature_dim, dtype=object) * regularization
+        rhs = features.T @ np.asarray(list(map(Fraction, self._y)), dtype=object)
+
+        # Factor the regularized Gram matrix as L D L.T, storing L below
+        # the diagonal. The prior makes every exact pivot strictly positive.
+        for index in range(self._feature_dim):
+            later = slice(index + 1, None)
+            pivot = gram[index, index]
+            column = gram[later, index]
+            multipliers = column / pivot
+            gram[later, later] -= np.outer(multipliers, column)
+            gram[later, index] = multipliers
+            # Forward solve the mean, then add independent draws in the
+            # diagonal coordinates. Both use the same final L.T solve.
+            rhs[later] -= multipliers * rhs[index]
+            rhs[index] /= pivot
+            if z[index]:
+                rhs[index] += Fraction(float(z[index])) * _scaled_sqrt(variance / pivot)
+
+        for index in reversed(range(self._feature_dim)):
+            rhs[index] -= gram[index + 1 :, index] @ rhs[index + 1 :]
+        return rhs
+
     def _draw_weights(self, z: np.ndarray) -> np.ndarray:
         """Draw posterior weights, scaled when necessary to rank candidates."""
         if not self._X:
             return z  # A positive common scale of the prior cannot affect the rank.
+        # Even a balanced design can lose a unit contrast below NumPy's
+        # rank tolerance. Bound its scaled spectral norm by the design size
+        # before relying on the floating-point rank test.
+        design_size = max(len(self._X), self._feature_dim)
+        if max(map(max, self._X)) * design_size**2 >= 2**52:
+            return self._draw_exact_features(z)
 
         # A solve can silently overflow on subnormal precision coefficients,
         # even when the matrix is well-conditioned relative to its scale.
@@ -283,7 +327,7 @@ class BanditSearcher:
         # In the right-singular basis the likelihood only contributes to
         # observed directions. The other directions retain the original prior
         # even when it is too small to survive addition to a dense precision.
-        X = np.vstack(self._X)
+        X = np.asarray(self._X, dtype=float)
         left, singular_values, right = np.linalg.svd(
             X, full_matrices=X.shape[0] < X.shape[1]
         )

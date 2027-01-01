@@ -16,7 +16,15 @@ from operator import and_, or_, xor
 from typing import Any, Dict, Optional, Self
 
 import numpy as np
-from qiskit.circuit import Clbit, ControlFlowOp, ForLoopOp, Measure, Parameter, Store
+from qiskit.circuit import (
+    Clbit,
+    ControlFlowOp,
+    ForLoopOp,
+    Measure,
+    Parameter,
+    Reset,
+    Store,
+)
 
 from qbalance._readout_provenance import (
     _is_boolean_negation,
@@ -160,6 +168,7 @@ def _prepare_aer_pulse_aliases(backend: Any, circuits: Iterable[Any]) -> list[An
         CXGate,
         CYGate,
         CZGate,
+        HamiltonianGate,
         UnitaryGate,
         XGate,
         YGate,
@@ -167,29 +176,42 @@ def _prepare_aer_pulse_aliases(backend: Any, circuits: Iterable[Any]) -> list[An
     )
     from qiskit.exceptions import QiskitError
     from qiskit.quantum_info import Operator
-    from qiskit_aer.backends.backend_utils import BASIS_GATES
+    from qiskit_aer.backends.backend_utils import BASIS_GATES, MAX_QUBITS_STATEVECTOR
 
     from qbalance.transpile._target_aliases import _uses_legacy_open_cx_registration
-    from qbalance.transpile._target_operations import target_alias_source
+    from qbalance.transpile._target_operations import (
+        _is_fixed_array_gate,
+        target_alias_source,
+    )
     from qbalance.transpile.noise_aware_layout import (
         _gate_registration_supported,
         _registered_gate_names,
     )
 
+    def is_array_pulse(operation: Any) -> bool:
+        return type(operation) is HamiltonianGate or _is_fixed_array_gate(operation)
+
     target = backend.target
     aliases = _registered_gate_names(target)
-    registered = {
-        name: target.operation_from_name(name)
-        for intrinsic, names in aliases.items()
-        for name in names
-        if name != intrinsic
-    }
+    registered = {}
+    for intrinsic, names in aliases.items():
+        for name in names:
+            pulse = target.operation_from_name(name)
+            if name != intrinsic or (name != "unitary" and is_array_pulse(pulse)):
+                registered[name] = pulse
     noise_model = getattr(backend.options, "noise_model", None)
     noise_instructions = set(getattr(noise_model, "noise_instructions", ()))
     if not registered and not noise_instructions:
         return prepared
     method_basis = set(BASIS_GATES[backend.options.method])
     native_basis = method_basis.intersection(backend.configuration().basis_gates)
+    matrix_qubit_limit = MAX_QUBITS_STATEVECTOR // 2
+    configured_memory = getattr(backend.options, "max_memory_mb", None)
+    memory_mb = int(configured_memory) if isinstance(configured_memory, Integral) else 0
+    if memory_mb > 0:
+        # A dense complex matrix needs 16 * 4**n bytes, compared with
+        # 16 * 2**n for the statevector from which Aer derives its limit.
+        matrix_qubit_limit = min(matrix_qubit_limit, (memory_mb.bit_length() + 15) // 2)
     ideal_label = "qbalance_ideal_correction"
     while ideal_label in noise_instructions:
         ideal_label += "_"
@@ -246,30 +268,41 @@ def _prepare_aer_pulse_aliases(backend: Any, circuits: Iterable[Any]) -> list[An
             )
             if not native_open_control and operation.name not in registered:
                 continue
+            calibration = registered.get(operation.name)
+            typed_array = (
+                operation.name != "unitary"
+                and is_array_pulse(operation)
+                and is_array_pulse(calibration)
+            )
             native = (
                 operation
-                if native_open_control
-                else target_alias_source(
-                    operation, operation.name, registered[operation.name]
-                )
+                if native_open_control or typed_array
+                else target_alias_source(operation, operation.name, calibration)
             )
             if native is None or (
-                not native_open_control
+                (typed_array or not native_open_control)
                 and not _gate_registration_supported(
                     target, operation.name, native, qubits
                 )
             ):
                 continue
-            label = operation.label if operation.label is not None else native.label
+            native_label = (
+                registered[operation.name].label if typed_array else native.label
+            )
+            label = operation.label if operation.label is not None else native_label
             if not label and operation.name in noise_instructions:
                 # Aer dispatches by the intrinsic name and applies
                 # label-specific noise. It treats an empty label as absent.
                 label = operation.name
-            name = (
-                native.name.partition("_o")[0]
-                if isinstance(native, ControlledGate)
-                else native.name
-            )
+            if typed_array and type(native) is UnitaryGate:
+                if "unitary" in method_basis:
+                    unitary = native.copy("unitary")
+                    unitary.label = label
+                    replacements[index] = (entry.replace(operation=unitary),)
+                continue
+            name = registered[operation.name].name if typed_array else native.name
+            if isinstance(native, ControlledGate):
+                name = name.partition("_o")[0]
             open_control_noise = has_open_control(native) and (
                 (label or name) in noise_instructions or "x" in noise_instructions
             )
@@ -288,10 +321,15 @@ def _prepare_aer_pulse_aliases(backend: Any, circuits: Iterable[Any]) -> list[An
                         entry.replace(operation=native.base_class(label=label)),
                     )
                     continue
-            if open_control_noise or name not in native_basis:
+            if typed_array or open_control_noise or name not in native_basis:
                 # Some target gates, such as iSWAP, have no Aer opcode. A
                 # single unitary keeps their exact action and noise label.
                 if "unitary" in method_basis and not native.is_parameterized():
+                    if typed_array and native.num_qubits > matrix_qubit_limit:
+                        raise ValueError(
+                            f"Dense Aer lowering of {operation.name!r} exceeds "
+                            "the simulator memory limit."
+                        )
                     try:
                         unitary = UnitaryGate(Operator(native), label=label or name)
                     except (QiskitError, TypeError, ValueError):
@@ -349,15 +387,23 @@ def _prepare_aer_classical_circuits(backend: Any, circuits: Iterable[Any]) -> li
     if not release or tuple(map(int, release.groups())) > (0, 18, 4):
         return prepared
 
+    noise_model = getattr(getattr(backend, "options", None), "noise_model", None)
+    noise_labels = frozenset(getattr(noise_model, "noise_instructions", ()))
+    if not noise_labels:
+        noise_model = None
     for index, circuit in enumerate(prepared):
-        has_bool, reads, rewrite = _aer_classical_requirements(circuit)
+        has_bool, reads, rewrite = _aer_classical_requirements(
+            circuit, noise_labels=noise_labels
+        )
         if reads:
             raise ValueError(
                 f"Aer {aer_version} cannot safely execute reads of standalone "
                 "classical variables in conditions or stores."
             )
         if has_bool or rewrite:
-            prepared[index] = _copy_aer_classical_circuit(circuit, drop_vars=has_bool)
+            prepared[index] = _copy_aer_classical_circuit(
+                circuit, drop_vars=has_bool, noise_model=noise_model
+            )
     return prepared
 
 
@@ -372,16 +418,21 @@ def _has_symbolic_global_phase(circuit: Any) -> bool:
 
 
 def _aer_classical_name(operation: Any) -> str | None:
-    """Find a native readout or store whose authored name Aer cannot dispatch."""
+    """Find a native readout, reset, or store that Aer dispatches by name."""
     if isinstance(operation, Measure) and operation.name != "measure":
         return "measure"
+    if isinstance(operation, Reset) and operation.name != "reset":
+        return "reset"
     if isinstance(operation, Store) and operation.name != "store":
         return "store"
     return None
 
 
 def _aer_classical_requirements(
-    circuit: Any, clbit_map: Mapping[Any, Any] | None = None
+    circuit: Any,
+    clbit_map: Mapping[Any, Any] | None = None,
+    *,
+    noise_labels: frozenset[str] = frozenset(),
 ) -> tuple[bool, bool, bool]:
     """Find unsupported declarations, unsafe reads, and instructions to rewrite."""
     nested = clbit_map is not None
@@ -402,6 +453,7 @@ def _aer_classical_requirements(
                 and (not nested or "initialize" not in names)
                 and not any(
                     _aer_classical_name(entry.operation) is not None
+                    or _aer_readout_noise_label(entry.operation) in noise_labels
                     for entry in circuit.data
                 )
             ):
@@ -456,11 +508,14 @@ def _aer_classical_requirements(
             or _aer_wide_register_store(operation) is not None
             or _aer_indexed_register_store(operation) is not None
             or _lower_aer_classical_operation(operation) is not operation
+            or _aer_readout_noise_label(operation) in noise_labels
         )
         physical_clbits = tuple(clbit_map.get(bit, bit) for bit in clbits)
         for block in blocks:
             block_has_bool, block_reads, block_rewrite = _aer_classical_requirements(
-                block, dict(zip(block.clbits, physical_clbits))
+                block,
+                dict(zip(block.clbits, physical_clbits)),
+                noise_labels=noise_labels,
             )
             has_bool = has_bool or block_has_bool
             rewrite = rewrite or block_rewrite
@@ -1447,12 +1502,40 @@ def _lower_aer_for_loop(operation: Any) -> Iterable[Any]:
     yield ForLoopOp(indices[start:], binder, body, label=operation.label)
 
 
+def _aer_readout_noise_label(operation: Any) -> str | None:
+    """Find a reset or measurement noise label omitted by Aer's opcode."""
+    if isinstance(operation, Reset):
+        native = "reset"
+    elif isinstance(operation, Measure):
+        native = "measure"
+    else:
+        return None
+    label = str(operation.label or operation.name)
+    return label if label != native else None
+
+
+def _aer_quantum_error(noise_model: Any, label: str, qubit: int) -> Any:
+    local = getattr(noise_model, "_local_quantum_errors", {}).get(label, {})
+    error = local.get((qubit,))
+    if error is None:
+        error = getattr(noise_model, "_default_quantum_errors", {}).get(label)
+    return error
+
+
 def _copy_aer_classical_circuit(
-    circuit: Any, *, drop_vars: bool, nested: bool = False
+    circuit: Any,
+    *,
+    drop_vars: bool,
+    nested: bool = False,
+    noise_model: Any = None,
+    physical_qubits: tuple[int, ...] | None = None,
 ) -> Any:
     """Copy a circuit with compatible classical storage and branch wiring for Aer."""
     from qiskit.circuit import Qubit
     from qiskit.circuit.classical import expr
+
+    if physical_qubits is None and noise_model is not None:
+        physical_qubits = tuple(range(circuit.num_qubits))
 
     # Aer allocates Bool declarations using a type width that Bool lacks.
     # Since no standalone values are read, their writes can also be omitted.
@@ -1500,6 +1583,11 @@ def _copy_aer_classical_circuit(
                 and _control_flow_kind(operation) == "if_else"
             ):
                 selected = 0 if literal_condition else 1
+            child_qubits = (
+                tuple(physical_qubits[circuit.find_bit(bit).index] for bit in qubits)
+                if physical_qubits is not None
+                else None
+            )
             copies = []
             for index, block in enumerate(blocks):
                 if selected is not None and index != selected:
@@ -1509,7 +1597,11 @@ def _copy_aer_classical_circuit(
                     child.global_phase = 0
                 else:
                     child = _copy_aer_classical_circuit(
-                        block, drop_vars=drop_vars, nested=True
+                        block,
+                        drop_vars=drop_vars,
+                        nested=True,
+                        noise_model=noise_model,
+                        physical_qubits=child_qubits,
                     )
                 copies.append(child)
             if not qubits and (
@@ -1530,6 +1622,28 @@ def _copy_aer_classical_circuit(
             operation.label = label
         if _is_aer_uint_switch_expression(operation):
             operation, clbits = _lower_aer_uint_switch(operation, qubits, clbits)
+        noise_label = _aer_readout_noise_label(operation)
+        if physical_qubits is not None and noise_label is not None:
+            physical_qubit = physical_qubits[circuit.find_bit(qubits[0]).index]
+            error = _aer_quantum_error(noise_model, noise_label, physical_qubit)
+            if error is not None:
+                if isinstance(operation, Reset):
+                    from qiskit_aer.noise import QuantumError
+
+                    # The channel resets before applying the labeled error and
+                    # bypasses any noise on the native reset opcode.
+                    operation = QuantumError(Reset()).compose(error).to_instruction()
+                else:
+                    native_error = _aer_quantum_error(
+                        noise_model, "measure", physical_qubit
+                    )
+                    if native_error is None:
+                        prepared.append(error.to_instruction(), qubits)
+                    elif native_error != error:
+                        raise ValueError(
+                            "Aer cannot select between native measurement noise "
+                            f"and {noise_label!r} on qubit {physical_qubit}."
+                        )
         operation = _lower_aer_classical_operation(operation)
         for lowered in _lower_aer_for_loop(operation):
             prepared.append(lowered, qubits, clbits)
@@ -1989,8 +2103,8 @@ def run_counts(
         ValueError: If ``shots`` is not a positive integer, a seed is not an
             integer or ``None`` (booleans are rejected), or the circuit
             measures nothing, or uses standalone classical reads on an
-            affected Aer simulator, or if the backend returns ambiguous results
-            or invalid counts.
+            affected Aer simulator, or Aer has conflicting quantum errors for
+            a measurement, or the backend returns ambiguous results or invalid counts.
         OptionalDependencyError: If the backend has no ``run`` and
             qiskit-aer is not installed.
     """

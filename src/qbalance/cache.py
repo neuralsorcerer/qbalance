@@ -162,6 +162,14 @@ def _decode_cache_metadata(payload: str | bytes) -> Any:
     )
 
 
+def _cache_metadata_digest(fields: list[Any]) -> str:
+    """Identify the decoded metadata independently of JSON formatting."""
+    canonical = json.dumps(
+        fields, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+    return stable_hash_bytes(canonical.encode("utf-8"))
+
+
 def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]]:
     """Load every cached circuit of an entry, with its metadata.
 
@@ -169,8 +177,8 @@ def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]
         entry: CacheEntry describing where cached circuit artifacts are stored.
 
     Returns:
-        ``(circuits, meta)``, or ``None`` when the entry is incomplete or its
-        digest does not match. Digest hex digits may use either case. JSON
+        ``(circuits, meta)``, or ``None`` when the entry is incomplete or a
+        recorded digest does not match. Digest hex digits may use either case. JSON
         metadata can include a UTF-8, UTF-16, or UTF-32 byte-order mark.
         Both files are read from the same resolved cache directory.
 
@@ -205,8 +213,15 @@ def load_compiled_ensemble(entry: CacheEntry) -> Optional[Tuple[List[Any], Dict]
     if isinstance(stored, list):
         if len(stored) not in (2, 3) or not isinstance(stored[1], dict):
             raise ValueError(f"Invalid cache metadata in {meta}")
-        digest, stored, *schedule_section = stored
-        if not isinstance(digest, str) or digest.lower() != stable_hash_bytes(payload):
+        digests, stored, *schedule_section = stored
+        if not isinstance(digests, str):
+            return None
+        digest, separator, metadata_digest = digests.lower().partition(":")
+        if digest != stable_hash_bytes(payload):
+            return None
+        if separator and metadata_digest != _cache_metadata_digest(
+            [digest, stored, *schedule_section]
+        ):
             return None
         if schedule_section:
             schedules = schedule_section[0]
@@ -342,11 +357,11 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
     """Persist a compiled circuit, or a list of them, with its metadata.
 
     Both files are serialized before publication and published in one resolved
-    cache directory. The metadata records circuit schedules and the digest of
-    the circuit bytes, so a reader that observes mismatched files during an
-    update treats the entry as a miss. On failure, the previous files are
-    restored when possible. Identical owned QPY bytes are reused. Identical
-    linked bytes are replaced before metadata commits.
+    cache directory. Digests cover the circuit bytes, metrics, and schedules.
+    A reader that observes mismatched files during an update treats the entry
+    as a miss. On failure, the previous files are restored when possible.
+    Identical owned QPY bytes are reused. Identical linked bytes are replaced
+    before metadata commits.
 
     Args:
         entry: Where to store the circuits.
@@ -387,8 +402,11 @@ def save_compiled(entry: CacheEntry, circuit: Any, meta: Dict) -> None:
     stored: list[Any] = [digest, metadata_values]
     if any(schedule is not None for schedule in schedules):
         stored.append(schedules)
-    metadata = json.dumps(stored, indent=2, sort_keys=True, allow_nan=False)
-    _decode_cache_metadata(metadata)
+    # Sort the encoded object keys so mixed Python key types can be stored.
+    # The decoder rejects aliases that collapse to the same JSON key.
+    normalized = _decode_cache_metadata(json.dumps(stored, allow_nan=False))
+    normalized[0] = f"{digest}:{_cache_metadata_digest(normalized)}"
+    metadata = json.dumps(normalized, indent=2, sort_keys=True, allow_nan=False)
 
     # Serialize publication only. QPY and metadata encoding can run concurrently.
     entry.dir.mkdir(parents=True, exist_ok=True)
